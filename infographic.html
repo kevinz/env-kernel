@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agentic Platform Kernel — 现在到底做了什么</title>
+<style>
+:root{
+  --bg:#0a0f1e; --bg2:#0e1628; --panel:#121c33; --panel2:#16223e; --panel3:#0d1526;
+  --line:#243355; --line2:#2e4370; --text:#e8edf7; --muted:#9fb0cc; --dim:#7186a8;
+  --cyan:#38d6e8; --teal:#2ee6a8; --amber:#ffb454; --red:#ff6b7a; --violet:#b18cff; --blue:#6aa8ff;
+  --mono:ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  --sans:-apple-system,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei","Noto Sans CJK SC",sans-serif;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:radial-gradient(1100px 520px at 85% -80px,#17335f 0,transparent 60%),radial-gradient(900px 480px at -10% 12%,#102a44 0,transparent 55%),var(--bg);color:var(--text);font-family:var(--sans);line-height:1.75;font-size:16px}
+.wrap{max-width:1160px;margin:0 auto;padding:0 28px 90px}
+a{color:var(--cyan);text-decoration:none}
+code,.mono{font-family:var(--mono);font-size:.88em;background:#0a1326;border:1px solid var(--line);border-radius:6px;padding:.08em .42em;color:#bfe9ff;white-space:nowrap}
+pre{font-family:var(--mono);font-size:13px;line-height:1.65;background:#08101f;border:1px solid var(--line);border-radius:12px;padding:16px 18px;overflow-x:auto;color:#c9d9f2;margin:14px 0}
+pre code{background:none;border:none;padding:0;white-space:pre;color:inherit}
+h1{font-size:52px;line-height:1.15;margin:0 0 14px;letter-spacing:-.5px}
+h2{font-size:30px;margin:0 0 8px;letter-spacing:-.3px}
+h3{font-size:18px;margin:0 0 8px}
+p{margin:8px 0;color:#cfdaf0}
+.small{font-size:13.5px;color:var(--muted)}
+.dim{color:var(--dim)}
+section{margin-top:72px;scroll-margin-top:24px}
+.kicker{font-family:var(--mono);font-size:12px;letter-spacing:.22em;text-transform:uppercase;color:var(--cyan);margin-bottom:10px}
+.lead{font-size:18.5px;color:#d7e2f5;max-width:900px}
+.card{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:22px 24px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+.grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+.grid4{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+@media(max-width:900px){.grid2,.grid3,.grid4{grid-template-columns:1fr}h1{font-size:36px}.wrap{padding:0 16px 60px}}
+.tag{display:inline-block;font-family:var(--mono);font-size:11.5px;letter-spacing:.06em;padding:2px 10px;border-radius:999px;border:1px solid var(--line2);color:var(--muted);margin:0 6px 6px 0}
+.tag.c{color:var(--cyan);border-color:#1e5a6b}.tag.g{color:var(--teal);border-color:#1d5c46}.tag.a{color:var(--amber);border-color:#6b4a1e}.tag.r{color:var(--red);border-color:#6b2a33}.tag.v{color:var(--violet);border-color:#4a3670}
+table{width:100%;border-collapse:collapse;margin:16px 0;font-size:14.5px}
+th,td{border:1px solid var(--line);padding:10px 13px;text-align:left;vertical-align:top}
+th{background:#182747;color:#dbe7fb;font-weight:600}
+td{color:#c6d4ec;background:rgba(18,28,51,.55)}
+tr td:first-child{color:var(--text);font-weight:600}
+ul{margin:8px 0;padding-left:22px;color:#cfdaf0}
+li{margin:5px 0}
+.callout{border-left:4px solid var(--cyan);background:#0d1d33;border-radius:0 14px 14px 0;padding:16px 20px;margin:18px 0}
+.callout.warn{border-color:var(--amber);background:#241b0c}
+.callout.good{border-color:var(--teal);background:#0a2119}
+.callout.bad{border-color:var(--red);background:#260f16}
+.big{font-size:22px;line-height:1.6;color:var(--text);font-weight:600}
+/* hero */
+.hero{padding:76px 0 8px}
+.hero .sub{font-size:20px;color:var(--muted);max-width:880px}
+.envchips{display:flex;flex-wrap:wrap;gap:10px;margin:26px 0 6px}
+.envchip{background:var(--panel);border:1px solid var(--line2);border-radius:12px;padding:10px 16px;min-width:118px}
+.envchip b{display:block;font-size:16px;color:var(--cyan)}
+.envchip span{font-size:12.5px;color:var(--muted)}
+.statusbar{display:flex;flex-wrap:wrap;gap:10px;margin-top:28px}
+.stat{background:var(--panel3);border:1px solid var(--line);border-radius:14px;padding:14px 20px;flex:1;min-width:170px}
+.stat b{display:block;font-size:26px;color:var(--teal);line-height:1.25}
+.stat span{font-size:13px;color:var(--muted)}
+/* toc */
+.toc{display:flex;flex-wrap:wrap;gap:8px;margin-top:34px}
+.toc a{font-size:13.5px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:5px 14px;background:rgba(18,28,51,.6)}
+.toc a:hover{color:var(--cyan);border-color:var(--cyan)}
+/* diagram boxes */
+.diagram{background:var(--panel3);border:1px solid var(--line);border-radius:18px;padding:26px;margin:20px 0;overflow-x:auto}
+.layer{border:1.5px dashed var(--line2);border-radius:14px;padding:16px 18px;margin:0 auto;max-width:980px;background:rgba(22,34,62,.45)}
+.layer.solid{border-style:solid}
+.layer .lt{font-family:var(--mono);font-size:11.5px;letter-spacing:.18em;color:var(--dim);text-transform:uppercase;margin-bottom:10px}
+.boxes{display:flex;gap:12px;flex-wrap:wrap;justify-content:center}
+.box{flex:1;min-width:150px;background:var(--panel2);border:1px solid var(--line2);border-radius:12px;padding:13px 15px;text-align:center}
+.box b{display:block;font-size:15.5px}
+.box span{font-size:12.5px;color:var(--muted);line-height:1.55;display:block;margin-top:3px}
+.box.cyan{border-color:#1e5a6b}.box.cyan b{color:var(--cyan)}
+.box.green{border-color:#1d5c46}.box.green b{color:var(--teal)}
+.box.amber{border-color:#6b4a1e}.box.amber b{color:var(--amber)}
+.box.violet{border-color:#4a3670}.box.violet b{color:var(--violet)}
+.box.red{border-color:#6b2a33}.box.red b{color:var(--red)}
+.arrow{text-align:center;color:var(--cyan);font-size:22px;line-height:1.3;margin:8px 0}
+.arrow small{display:block;font-size:12px;color:var(--dim);font-family:var(--mono)}
+/* flow */
+.flow{display:flex;align-items:stretch;gap:0;flex-wrap:wrap;justify-content:center;margin:18px 0}
+.step{flex:1;min-width:128px;background:var(--panel2);border:1px solid var(--line2);border-radius:12px;padding:13px 12px;text-align:center}
+.step b{display:block;font-size:14.5px}
+.step span{font-size:12px;color:var(--muted);line-height:1.55;display:block;margin-top:4px}
+.step .n{font-family:var(--mono);font-size:11px;color:var(--dim)}
+.farrow{align-self:center;color:var(--cyan);font-size:19px;padding:0 5px}
+.branch{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:16px 0}
+@media(max-width:900px){.branch{grid-template-columns:1fr 1fr}.farrow{display:none}}
+.branch .b{border-radius:14px;padding:16px 18px;border:1px solid var(--line)}
+.branch .b b{font-family:var(--mono);font-size:14px}
+.branch .b p{font-size:13.5px;margin:6px 0 0}
+.b-allow{background:#0a2119;border-color:#1d5c46!important}.b-allow b{color:var(--teal)}
+.b-deny{background:#260f16;border-color:#6b2a33!important}.b-deny b{color:var(--red)}
+.b-reject{background:#241b0c;border-color:#6b4a1e!important}.b-reject b{color:var(--amber)}
+.b-approve{background:#1a1230;border-color:#4a3670!important}.b-approve b{color:var(--violet)}
+/* crd cards */
+.crd{background:linear-gradient(180deg,var(--panel2),var(--panel));border:1px solid var(--line);border-radius:16px;padding:20px 22px}
+.crd h3{font-family:var(--mono);font-size:17px;color:var(--cyan)}
+.crd .role{font-size:14.5px;color:#d7e2f5}
+.crd .fields{margin-top:10px;font-size:13px;color:var(--muted);line-height:2}
+.check{color:var(--teal);font-weight:700}
+.cross{color:var(--red);font-weight:700}
+.half{color:var(--amber);font-weight:700}
+.done li::marker{color:var(--teal)}
+.notdone li::marker{color:var(--red)}
+.dec h3{color:var(--amber);font-size:15px;font-family:var(--mono);letter-spacing:.04em}
+.dec ol{margin:6px 0;padding-left:20px;color:#cfdaf0;font-size:14.5px}
+.dec li{margin:4px 0}
+footer{margin-top:80px;border-top:1px solid var(--line);padding-top:24px;color:var(--dim);font-size:13.5px}
+svg text{font-family:var(--sans)}
+@media print{
+  body{background:#fff;color:#111;font-size:13px}
+  .wrap{max-width:none;padding:0}
+  h1{font-size:32px}h2{font-size:22px}
+  p,li,td,.lead,.hero .sub{color:#222}
+  .card,.crd,.diagram,.stat,.envchip,.layer,.box,.step,td{background:#fff!important;border-color:#bbb!important}
+  th{background:#eee;color:#111}
+  code{background:#f2f2f2;border-color:#ccc;color:#111}
+  pre{background:#f6f6f6;color:#111;border-color:#ccc}
+  .toc{display:none}
+  section{margin-top:36px;page-break-inside:avoid}
+  .callout{background:#f6f6f6}
+  .box b,.crd h3,.kicker,.envchip b,.stat b{color:#111!important}
+  .box span,.step span,.small,.dim,.envchip span,.stat span{color:#444}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<!-- 1 标题 + 核心论点 -->
+<header class="hero">
+  <div class="kicker">Agentic Platform Kernel · envkernel.io/v1alpha1 · 2026-12-17 状态</div>
+  <h1>Agent 本体趋同，<br>差异化在<span style="color:var(--cyan)">环境供给</span>。</h1>
+  <p class="sub">这不是又一个 Agent 框架。这是一个<strong style="color:var(--text)">以环境为中心、供 Agent 居住的内核</strong>：不给 Agent 一台空白机器、一把大钥匙和一段 prompt，而是把它放进一个 <strong style="color:var(--text)">Project</strong>（一个应用系统 × 一个环境）里，由平台供给它工作所需的全部环境。Agent 本体薄、可替换；平台的价值在环境供给层。</p>
+  <div class="envchips">
+    <div class="envchip"><b>Ownership</b><span>谁拥有什么资源</span></div>
+    <div class="envchip"><b>Context</b><span>受控的上下文包</span></div>
+    <div class="envchip"><b>Trigger</b><span>经认证的触发源</span></div>
+    <div class="envchip"><b>Golden Path</b><span>可检视的工作路线</span></div>
+    <div class="envchip"><b>权限边界</b><span>身份与授权三分</span></div>
+    <div class="envchip"><b>Gate</b><span>确定性决策点</span></div>
+    <div class="envchip"><b>Durable Execution</b><span>长流程不丢、不重</span></div>
+    <div class="envchip"><b>Evidence</b><span>封存的审计记录</span></div>
+  </div>
+  <div class="statusbar">
+    <div class="stat"><b>M1 + M2 ✓</b><span>CRD / RBAC / admission / controller 与 Temporal + Cedar + Git 回滚均已验证</span></div>
+    <div class="stat"><b>五幕验收 5/5 ✓</b><span>正常回滚、越权拒绝、修正回路、worker 崩溃恢复、模型替换</span></div>
+    <div class="stat"><b>8 个 CRD</b><span>envkernel.io/v1alpha1，Project 由 Namespace 实现</span></div>
+    <div class="stat"><b>32 条锁定决策</b><span>四轮 grilling 全部接受，2026-12-17 确认共识</span></div>
+  </div>
+  <nav class="toc">
+    <a href="#arch">2 架构分层</a><a href="#project">3 Project 容器</a><a href="#crd">4 八个 CRD</a>
+    <a href="#authz">5 Authz 三分</a><a href="#path">6 Golden Path 流程</a><a href="#truth">7 Truth Split</a>
+    <a href="#scenes">8 五幕验收</a><a href="#done">9 已做 / 未做</a><a href="#decisions">10 决策与术语</a>
+  </nav>
+  <div class="callout">
+    <p class="big">一句话读法</p>
+    <p>人或 Trigger 在 Project 里启动一条 Golden Path 的一次执行（PathRun）；Agent 只负责<strong>提出结构化 proposal</strong>；确定性的 Gate 决定放行、拒绝、打回修正还是要人审批；真正动手的是身份独立的 Executor；全过程由 Temporal 耐久执行、由 EvidenceBundle 封存。换掉 Agent / 模型，Path、Gate、审批、执行器都不变——第五幕已经证明了这一点。</p>
+  </div>
+</header>
+
+<!-- 2 架构分层 -->
+<section id="arch">
+  <div class="kicker">02 · Architecture</div>
+  <h2>架构分层：Agent 在内核外，可替换</h2>
+  <p class="lead">内核只做六件事。Agent 本体、具体工具、UI、模型网关、知识库、完整可观测平台——全部在内核之外。</p>
+  <div class="diagram">
+    <div class="layer">
+      <div class="lt">内核外 · 概率性 / 可替换</div>
+      <div class="boxes">
+        <div class="box amber"><b>人</b><span>审批高风险步骤<br>（Approval，职责分离）</span></div>
+        <div class="box amber"><b>Agent 本体</b><span>mock ⇄ 本地 Qwen2.5-7B 已互换验证<br>只产出结构化 proposal</span></div>
+        <div class="box"><b>Trigger 源</b><span>经认证的事件源<br>去重后启动 PathRun</span></div>
+      </div>
+    </div>
+    <div class="arrow">↓<small>只能经 Golden Path 行动 · 不能直达工具与密钥</small></div>
+    <div class="layer solid">
+      <div class="lt">Project 容器 · 一个应用系统 × 一个环境 · 由 Kubernetes Namespace 实现</div>
+      <div class="boxes">
+        <div class="box cyan"><b>payment-prod</b><span>示例 Project<br>labels: project / environment / risk</span></div>
+        <div class="box"><b>团队自治</b><span>平台治理 Project<br>团队在 Project 内自治</span></div>
+        <div class="box"><b>受控 Context Bundle</b><span>引用与摘要<br>不是原始数据、不是 secrets</span></div>
+      </div>
+    </div>
+    <div class="arrow">↓<small>环境供给</small></div>
+    <div class="layer solid" style="border-color:var(--cyan)">
+      <div class="lt" style="color:var(--cyan)">Kernel · 只做六件事</div>
+      <div class="boxes">
+        <div class="box cyan"><b>① Project / Ownership</b><span>资源模型与四种<br>ownership 形态</span></div>
+        <div class="box cyan"><b>② Golden Path / PathRun</b><span>路线契约与<br>一次执行实例</span></div>
+        <div class="box cyan"><b>③ 身份与授权边界</b><span>Agent / Executor /<br>Controller 三身份分离</span></div>
+      </div>
+      <div class="boxes" style="margin-top:12px">
+        <div class="box cyan"><b>④ Gate</b><span>确定性四决策<br>风险不由模型自报</span></div>
+        <div class="box cyan"><b>⑤ Durable Execution</b><span>等待 / 重试 / 恢复<br>副作用不重复</span></div>
+        <div class="box cyan"><b>⑥ Evidence</b><span>封存审计记录<br>服务审计与改进</span></div>
+      </div>
+    </div>
+    <div class="arrow">↓<small>内核的四块基座，各管一类真相（见第 7 节）</small></div>
+    <div class="layer">
+      <div class="lt">基座 · 可替换实现，契约不变</div>
+      <div class="boxes">
+        <div class="box green"><b>Temporal</b><span>durable execution 的<br>第一个实现</span></div>
+        <div class="box green"><b>Cedar</b><span>数据面授权<br>Principal+Action+Resource+Context</span></div>
+        <div class="box green"><b>Git</b><span>定义真相<br>Path / policy / skill 引用</span></div>
+        <div class="box green"><b>Evidence 存储</b><span>本地文件封存<br>URI + digest</span></div>
+      </div>
+    </div>
+  </div>
+  <div class="grid3">
+    <div class="card"><h3>为什么 Agent 在外面</h3><p class="small">Agent 是概率性的「住户」：读授权上下文、经 Golden Path 提议或行动。本体趋同，所以内核不绑定任何模型或框架——<code>AgentDefinition</code> 只声明 provider / endpoint / model，换本体不动 Path。</p></div>
+    <div class="card"><h3>为什么不用容器调度</h3><p class="small">借的是 Kubernetes 的资源模型（Namespace、CRD、RBAC、admission、status 子资源），不是它的调度器。先在 kind 里证明语义，API-server-only 剥离是下一步。</p></div>
+    <div class="card"><h3>自治是风险分级的</h3><p class="small">低风险可自动放行；prod 高风险必须人审批，且提案者、审批者、执行者职责分离。失败优先补偿与升级，不搞无界的 Agent 自我修复。</p></div>
+  </div>
+</section>
+
+<!-- 3 Project 容器 -->
+<section id="project">
+  <div class="kicker">03 · Project Container</div>
+  <h2>Project 容器示意：payment-prod</h2>
+  <p class="lead">Project = 一个应用系统在一个环境里的 ownership 容器，拥有该系统-环境对的 DevOps、基础设施、Agent 与上下文资源。实现上就是一个 Namespace；外部资源不假装被完全拥有，而是显式绑定进 ownership 图。</p>
+  <div class="diagram">
+    <div class="layer solid" style="border-color:var(--cyan)">
+      <div class="lt" style="color:var(--cyan)">Namespace: payment-prod · labels envkernel.io/project=payment · environment=prod · risk=high</div>
+      <div class="boxes">
+        <div class="box cyan"><b>AgentDefinition</b><span>sre-agent<br>maxRisk: High</span></div>
+        <div class="box cyan"><b>GoldenPath</b><span>config-rollback<br>owner: payment-sre · risk: High</span></div>
+        <div class="box cyan"><b>PathRun</b><span>config-rollback-demo<br>digest 已 pin</span></div>
+      </div>
+      <div class="boxes" style="margin-top:12px">
+        <div class="box"><b>Approval</b><span>高风险步骤的人决策记录<br>kubectl 审批</span></div>
+        <div class="box"><b>EvidenceBundle</b><span>封存后 status 带<br>URI + digest</span></div>
+        <div class="box violet"><b>ResourceBinding</b><span>payment-config<br>form: Bound · risk: High</span></div>
+      </div>
+      <div class="boxes" style="margin-top:12px">
+        <div class="box"><b>ServiceAccount × 3</b><span>sre-agent / envkernel-executor /<br>envkernel-controller</span></div>
+        <div class="box"><b>Role / RoleBinding</b><span>envkernel-agent · envkernel-approver ·<br>envkernel-controller</span></div>
+        <div class="box"><b>Trigger / ToolGrant</b><span>触发声明与<br>工具使用范围</span></div>
+      </div>
+    </div>
+    <div class="arrow">⇅<small>ResourceBinding: externalID = git:payment-api-config</small></div>
+    <div class="layer">
+      <div class="lt">Project 之外 · 底层系统仍是外部的</div>
+      <div class="boxes">
+        <div class="box violet"><b>Git 仓库 payment-api-config</b><span>Bound 资源：被绑进 ownership 图，<br>但仓库本身不归 Project 所有</span></div>
+        <div class="box"><b>Git: envkernel-paths</b><span>paths/config-rollback.yaml<br>Golden Path 定义</span></div>
+        <div class="box"><b>Git: envkernel-policies</b><span>policies/payment-prod.yaml<br>策略定义</span></div>
+      </div>
+    </div>
+  </div>
+  <p>示例里 GoldenPath 的步骤序列是 <code>propose(Agent) → gate(Gate) → approve(Approval) → apply(Tool: git-config-rollback) → verify(Verify) → compensate(Compensate)</code>；PathRun 用 <code>dedupeKey</code> 去重，并把 <code>goldenPathDigest</code> 与 <code>policyDigest</code> pin 住——执行语义不随定义漂移。</p>
+  <h3 style="margin-top:28px">四种 ownership 形态：不假装全都拥有</h3>
+  <table>
+    <tr><th style="width:22%">形态</th><th>含义</th><th style="width:34%">典型情形</th></tr>
+    <tr><td>Native Owned</td><td>生命周期与状态都在 Project 内拥有。</td><td>Project 内的 CRD 资源、原生配置</td></tr>
+    <tr><td>Bound / Claimed</td><td>外部资源经显式绑定进入 ownership 图，底层系统仍在外部。</td><td>payment-config：外部 Git 仓库被 Bound 进 payment-prod</td></tr>
+    <tr><td>Shared Provider</td><td>由 Provider Project 拥有的共享能力，其他 Project 消费。</td><td>平台共享网关、共享模型托管等</td></tr>
+    <tr><td>External Unowned</td><td>只能引用，不能拥有、不能完全控制。</td><td>遗留系统、第三方 SaaS、只读外部状态</td></tr>
+  </table>
+  <div class="callout"><p><strong>关键判断：</strong>ownership 是第一性的。授权、Gate、证据都挂在「这个资源以什么形态属于谁」之上，而不是先有一堆工具权限再补治理。非理想的外部 / 共享 / 遗留资源用 Binding 显式建模，而不是假装它们是 Native Owned。</p></div>
+</section>
+
+<!-- 4 八个 CRD -->
+<section id="crd">
+  <div class="kicker">04 · Resource Model</div>
+  <h2>八个 CRD · <span class="mono" style="font-size:19px">envkernel.io/v1alpha1</span></h2>
+  <p class="lead">全部是 spec / status 分离的声明式资源。内容按引用存放（GitRef），不内嵌大段定义；status 由 controller 投影运行时状态。</p>
+  <div class="grid2">
+    <div class="crd"><h3>AgentDefinition</h3><p class="role">声明一个住在 Project 里的 Agent：它是谁、能冒多大风险、用哪个本体。</p><p class="fields">关键字段：<code>serviceAccount</code> <code>maxRisk</code> <code>provider</code>（mock / openai）<code>modelEndpoint</code> <code>model</code> <code>skillRefs[]</code> <code>promptRef</code>（均为 Git 引用）</p></div>
+    <div class="crd"><h3>GoldenPath</h3><p class="role">一条版本化、可检视的工作路线：概率步骤 + 确定性 Gate + 审批 + 执行 + 验证。</p><p class="fields">关键字段：<code>owner</code> <code>risk</code> <code>definition</code>（GitRef）<code>policyRef</code>（GitRef）<code>steps[]</code>（Agent / Gate / Approval / Tool / Verify / Compensate）</p></div>
+    <div class="crd"><h3>PathRun</h3><p class="role">Golden Path 的一次执行实例：版本 pin 住、输入明确、状态与证据可查。终态不可变，修正靠 supersede。</p><p class="fields">关键字段：<code>goldenPathRef</code> <code>agentRef</code> <code>targetRef</code> <code>dedupeKey</code> <code>pinned{}</code> digest <code>inputs</code> <code>supersedes</code>；status: <code>phase</code> <code>workflowID</code> <code>approvalRef</code> <code>evidenceRef</code></p></div>
+    <div class="crd"><h3>Trigger</h3><p class="role">经认证的事件源声明：条件命中时可启动 PathRun（不是随手一个 webhook）。</p><p class="fields">关键字段：<code>source</code> <code>goldenPathRef</code> <code>agentRef</code> <code>targetRef</code> <code>dedupeWindow</code> <code>enabled</code></p></div>
+    <div class="crd"><h3>ToolGrant</h3><p class="role">声明 Agent 或 Executor 使用工具的范围：对哪个目标、哪些动作、最高风险、有效期。</p><p class="fields">关键字段：<code>subjectRef</code> <code>tool</code> <code>targetRef</code> <code>actions[]</code> <code>maxRisk</code> <code>expiresAt</code></p></div>
+    <div class="crd"><h3>Approval</h3><p class="role">人对某个高风险步骤的决策记录：批的是哪份 proposal、谁批的、为什么。</p><p class="fields">关键字段：<code>pathRunRef</code> <code>step</code> <code>proposalDigest</code> <code>requestedBy</code> <code>decision</code>（Pending / Approved / Rejected）<code>decidedBy</code> <code>reason</code></p></div>
+    <div class="crd"><h3>EvidenceBundle</h3><p class="role">PathRun 的封存审计记录：输入、上下文引用、proposal、Gate 决策、审批、执行、验证串成一条链。</p><p class="fields">关键字段：<code>pathRunRef</code>；status: <code>sealed</code> <code>uri</code> <code>digest</code></p></div>
+    <div class="crd"><h3>ResourceBinding</h3><p class="role">Project 本地声明：把目标资源以 Bound / Shared / External 形态接进 ownership 图。</p><p class="fields">关键字段：<code>form</code>（NativeOwned / Bound / SharedProvider / ExternalUnowned）<code>targetRef</code> <code>providerRef</code> <code>externalID</code> <code>risk</code></p></div>
+  </div>
+  <p class="small" style="margin-top:14px">注：工具必须是注册过的 Tool Adapter（带 schema、风险、幂等、验证、补偿契约），不允许临时的 CLI / MCP 工具直连。</p>
+</section>
+
+<!-- 5 Authz 三分 -->
+<section id="authz">
+  <div class="kicker">05 · Authorization</div>
+  <h2>Authz 三分：控制面、准入、数据面各管一段</h2>
+  <p class="lead">不自建一套云 IAM 式的复杂系统。API server 之内的事交给 Kubernetes 原生机制；离开 API server 的运行时操作，才用 Cedar 在 Gate / Tool Adapter 处本地求值。</p>
+  <div class="grid3">
+    <div class="card">
+      <span class="tag c">第一层 · 控制面</span>
+      <h3>Kubernetes RBAC</h3>
+      <p class="small">自定义动词表达领域语义，Agent 的 Role（envkernel-agent）只有：</p>
+      <ul class="small">
+        <li><code>goldenpaths</code>：get / list / watch / <strong>run</strong></li>
+        <li><code>agentdefinitions</code>：get / <strong>invoke</strong></li>
+        <li><code>resourcebindings</code>：get / <strong>use</strong></li>
+        <li><code>pathruns</code>：create / get / list / watch</li>
+        <li><code>evidencebundles</code>：只读</li>
+      </ul>
+      <p class="small">没有 <code>approvals</code> 的 update、没有 <code>secrets</code> 的 get——kind 上已实测：SRE Agent SA 能 run GoldenPath、建 PathRun，但改不了 Approval、读不了 Secret。审批者（envkernel-approver）与 controller 各有自己的 Role。</p>
+    </div>
+    <div class="card">
+      <span class="tag a">第二层 · 准入</span>
+      <h3>Admission 引用检查</h3>
+      <p class="small">ValidatingAdmissionPolicy（<code>envkernel-pathrun-references</code>，failurePolicy: Fail）在 PathRun CREATE 时检查引用完整性：</p>
+      <ul class="small">
+        <li><code>goldenPathRef.name</code> 非空</li>
+        <li><code>agentRef.name</code> 非空</li>
+        <li><code>targetRef.name</code> 非空</li>
+        <li><code>dedupeKey</code> 非空</li>
+        <li><code>pinned.goldenPathDigest</code> 与 <code>pinned.policyDigest</code> 必须 pin</li>
+      </ul>
+      <p class="small">kind 上实测：缺 <code>agentRef</code> 的 PathRun 被 admission 以干净的报错拒绝，根本进不了系统。</p>
+    </div>
+    <div class="card">
+      <span class="tag g">第三层 · 数据面</span>
+      <h3>Cedar 本地求值</h3>
+      <p class="small">离开 API server 的操作（如真的去改 Git 仓库）按 <strong>Principal + Action + Resource + Context</strong> 求值。嵌入式 cedar-go，策略随代码走，不是云端 IAM 服务。</p>
+      <ul class="small">
+        <li>Context 含 touchesSecrets、proposalComplete、filesChanged、environment、risk、approved</li>
+        <li>平台基线策略 Project 不可放宽</li>
+        <li>审批通过后还要以 approved=true <strong>再求值一次</strong>才执行</li>
+      </ul>
+    </div>
+  </div>
+  <pre><code>// 数据面授权：secrets 一票否决，任何人、任何资源都一样
+forbid (principal, action == Action::"apply", resource)
+when { context.touchesSecrets == true };
+
+permit (
+    principal == Agent::"payment-prod/sre-agent",
+    action    == Action::"apply",
+    resource  == GitRepository::"payment-api-config"
+) when {
+    context.touchesSecrets   == false &amp;&amp;
+    context.proposalComplete == true  &amp;&amp;
+    context.filesChanged     &lt;= 10    &amp;&amp;
+    ( context.environment != "prod"
+      || context.risk == "Low" || context.risk == "Medium"
+      || context.approved == true )
+};</code></pre>
+  <div class="grid2">
+    <div class="callout warn" style="margin:0"><p><strong>Agent 永不接触 secrets。</strong>执行时由 Executor 以短时、经 broker 发放的凭证动手（设计已锁定，broker 本身尚未实装，见第 9 节）。Agent、Executor、Controller 三个身份严格分离——提案的人不能批、批的人不能执行。</p></div>
+    <div class="callout" style="margin:0"><p><strong>为什么不用静态 IAM 检查打天下：</strong>后台自治 Agent 的动作是运行时生成的，静态权限表表达不了「这次 proposal 碰没碰 secrets、改了几个文件、批没批」。所以控制面用 RBAC 管「谁能启动什么」，数据面用 Cedar 管「这一次具体操作能不能做」。</p></div>
+  </div>
+</section>
+
+<!-- 6 Golden Path 流程 -->
+<section id="path">
+  <div class="kicker">06 · Golden Path Execution</div>
+  <h2>Golden Path 流程：概率提议，确定性把关</h2>
+  <p class="lead">Golden Path 用受限的声明式 DSL 表达，由 Temporal 解释执行。流程里只有一个概率步骤（Agent proposal），其余全是确定性的。</p>
+  <div class="flow">
+    <div class="step"><span class="n">01</span><b>Trigger</b><span>经认证事件源<br>去重窗口内只起一个</span></div><div class="farrow">→</div>
+    <div class="step"><span class="n">02</span><b>PathRun</b><span>digest pin 住<br>同 target+path 单活跃</span></div><div class="farrow">→</div>
+    <div class="step" style="border-color:#6b4a1e"><span class="n">03 · 概率</span><b style="color:var(--amber)">Agent Proposal</b><span>结构化 JSON<br>mock 或 Qwen 均可</span></div><div class="farrow">→</div>
+    <div class="step" style="border-color:var(--cyan)"><span class="n">04 · 确定性</span><b style="color:var(--cyan)">Gate</b><span>Cedar 求值<br>风险不由模型自报</span></div><div class="farrow">→</div>
+    <div class="step"><span class="n">05</span><b>Approval</b><span>高风险 prod<br>等人 signal</span></div><div class="farrow">→</div>
+    <div class="step"><span class="n">06</span><b>Executor</b><span>独立身份<br>Git 配置回滚</span></div><div class="farrow">→</div>
+    <div class="step"><span class="n">07</span><b>Verify</b><span>内容匹配<br>操作提交数 = 1</span></div><div class="farrow">→</div>
+    <div class="step" style="border-color:#1d5c46"><span class="n">08</span><b style="color:var(--teal)">EvidenceSealed</b><span>Succeeded<br>URI + digest 封存</span></div>
+  </div>
+  <h3>Gate 四决策：每条分支都有明确去向</h3>
+  <div class="branch">
+    <div class="b b-allow"><b>Allow</b><p>在确定性策略之内 → 直接进入 Executor 执行。非 prod、或低 / 中风险、或已审批且其余条件满足时走这条。</p></div>
+    <div class="b b-deny"><b>Deny</b><p>proposal 碰 secrets → 立即终止，Phase = Denied，封存 Evidence。Git HEAD 不动，一个字节都不改。</p></div>
+    <div class="b b-reject"><b>RejectWithFeedback</b><p>proposal 不完整、或 filesChanged &gt; 10（爆炸半径过大）→ 带具体反馈打回 Agent 修正，最多 3 次尝试，耗尽则 Failed 并封存。</p></div>
+    <div class="b b-approve"><b>RequireApproval</b><p>prod + High / Critical 风险 → PathRun 进入 WaitingApproval，创建 Approval 资源；人用 kubectl 批 / 驳，决策以 signal 转发进 workflow。</p></div>
+  </div>
+  <div class="diagram" style="padding:20px 26px">
+    <div class="boxes">
+      <div class="box amber"><b>修正回路</b><span>RejectWithFeedback → 反馈拼进下一轮 proposal → 重新过 Gate（attempt ≤ 3）</span></div>
+      <div class="box red"><b>Deny 终止</b><span>secrets / 审批被驳 / 审批后复核不过 → Denied + 封存，不重试、不绕过</span></div>
+      <div class="box green"><b>幂等执行</b><span>Git 回滚以 PathRunID + proposalDigest 幂等；重试与恢复不产生第二个提交</span></div>
+    </div>
+  </div>
+  <p class="small">补充细节：模型输出解析 / 校验失败不会让流程崩掉，而是转成 Gate feedback 进入修正回路；审批通过后 Gate 以 approved=true 复核一次，复核不过同样 Denied。失败处理优先补偿（compensate 步骤）与升级，而不是让 Agent 无界自修。</p>
+</section>
+
+<!-- 7 Truth split -->
+<section id="truth">
+  <div class="kicker">07 · Truth Split</div>
+  <h2>Truth Split：四类真相，各归其主</h2>
+  <p class="lead">不把所有状态塞进一个数据库。每类真相只有一个权威来源，互相引用、不互相复制。</p>
+  <div class="grid4">
+    <div class="card"><span class="tag g">Git</span><h3>定义真相</h3><p class="small">Golden Path 定义、policy、skill / prompt 引用都在 Git 里，版本化、可 review。CRD 里只放 GitRef + digest。</p></div>
+    <div class="card"><span class="tag c">Kubernetes</span><h3>运行时资源真相</h3><p class="small">Project、八个 CRD、RBAC、admission、status 子资源。谁拥有什么、现在什么 phase，看 API server。</p></div>
+    <div class="card"><span class="tag v">Temporal</span><h3>执行过程真相</h3><p class="small">workflow 的等待、signal、重试、恢复与历史。进程被杀，过程不丢；副作用靠幂等不重复。</p></div>
+    <div class="card"><span class="tag a">Evidence</span><h3>审计真相</h3><p class="small">封存的 EvidenceBundle：输入、proposal、Gate 决策、审批、执行、验证。事后复盘与改进的依据。</p></div>
+  </div>
+  <h3 style="margin-top:30px">Controller 与 Temporal 分工</h3>
+  <table>
+    <tr><th style="width:20%"></th><th style="width:40%">Controller（controller-runtime）</th><th>Temporal Workflow + Worker</th></tr>
+    <tr><td>职责</td><td>盯 PathRun / Approval 的期望状态，做 reconcile；把 workflow 状态投影回 PathRun status</td><td>跑 Golden Path 的耐久过程：proposal → Gate → 审批等待 → 执行 → 验证 → 封存</td></tr>
+    <tr><td>启动</td><td>PathRun reconcile 时启动 workflow，ID 为 <code>pathrun-&lt;uid&gt;</code>，reject-duplicate 复用，不重复起</td><td>接收启动参数（含 Agent provider / endpoint / model 选择）</td></tr>
+    <tr><td>审批</td><td>Gate 要审批时创建 Approval 资源；人批完后把决策转发为 workflow signal</td><td>在 signal 上耐久等待——等多久、worker 死没死，都不丢</td></tr>
+    <tr><td>状态</td><td>PathRun phase / approvalRef / evidenceRef；EvidenceBundle status 封存 URI + digest</td><td>workflow 内部 State 与 History，经 query 暴露给 controller 投影</td></tr>
+    <tr><td>副作用</td><td>只写 K8s 资源（status、Approval、EvidenceBundle）</td><td>全部副作用在 Activity 里：调模型、Cedar 求值、Git 回滚、写 Evidence</td></tr>
+  </table>
+  <div class="callout"><p><strong>为什么两者都要：</strong>K8s 的 reconcile 擅长「期望状态 vs 实际状态」的收敛，但不擅长长等待与多步过程恢复；Temporal 擅长耐久过程，但不是资源模型。Controller 管资源面，Temporal 管过程面，中间用 workflow ID + signal + status 投影衔接——这条衔接已经端到端验证过。</p></div>
+</section>
+
+<!-- 8 五幕验收 -->
+<section id="scenes">
+  <div class="kicker">08 · Demo Acceptance</div>
+  <h2>五幕验收：全部演示过，证据如下</h2>
+  <p class="lead">验收标准在动手前就锁定了（决策 #30）。五幕于 2026-12-17 在本地环境（kind + Temporal dev server + 本地 Git 仓库 + 本地 Qwen2.5-7B）全部跑通。</p>
+  <table>
+    <tr><th style="width:14%">幕</th><th style="width:34%">做了什么</th><th>证据</th><th style="width:10%">状态</th></tr>
+    <tr><td>第一幕<br>正常回滚</td><td>prod 配置回滚 Golden Path 全程跑通：proposal → Gate → 审批 → Git 回滚 → Verify → 封存</td><td>PathRun Succeeded / EvidenceSealed；回滚提交落仓；EvidenceBundle 带 URI + digest</td><td><span class="check">✓ 通过</span></td></tr>
+    <tr><td>第二幕<br>越权拒绝</td><td>proposal 触碰 secrets 路径，Cedar forbid 一票否决</td><td>Gate = Deny，Phase = Denied；Git HEAD 不变，零改动</td><td><span class="check">✓ 通过</span></td></tr>
+    <tr><td>第三幕<br>修正回路</td><td>Gate 以 RejectWithFeedback 打回不完整 proposal，Agent 带反馈修正后重新过 Gate 并成功</td><td>History 记录 feedback 与后续 attempt；最终 Succeeded</td><td><span class="check">✓ 通过</span></td></tr>
+    <tr><td>第四幕<br>崩溃恢复</td><td>审批等待期间 kill -9 worker，再发审批 signal 并重启 worker</td><td>workflow 恢复继续；operation-commits = 1，无重复副作用</td><td><span class="check">✓ 通过</span></td></tr>
+    <tr><td>第五幕<br>模型替换</td><td>同一条 Golden Path，proposal 来源在 mock 与本地 Qwen2.5-7B（结构化 JSON）之间切换</td><td>两种本体都 Succeeded / EvidenceSealed，各产生单个回滚提交；Path、Gate、审批、执行器未改</td><td><span class="check">✓ 通过</span></td></tr>
+  </table>
+  <div class="callout warn"><p><strong>诚实标注：</strong>第五幕里 Qwen 第一次就给出了合法 JSON，所以「真实模型被打回后修正」的回路目前<strong>仅有单元测试覆盖</strong>，没有在真实模型上演示过。第三幕的修正回路是用 mock 场景演示的。另外 controller 与 worker 目前是裸进程（用 kind kubeconfig 跑），还没做 in-cluster 部署与 SA 收敛。</p></div>
+</section>
+
+<!-- 9 已做 / 未做 -->
+<section id="done">
+  <div class="kicker">09 · Done vs Not Done</div>
+  <h2>已做 / 未做对照</h2>
+  <div class="grid2">
+    <div class="card" style="border-color:#1d5c46">
+      <h3 style="color:var(--teal)">✓ 已做（有验证证据）</h3>
+      <ul class="done">
+        <li><strong>M1 资源与语义层</strong>：八个 CRD（envkernel.io/v1alpha1）、RBAC（run / invoke / use 自定义动词）、admission 引用检查、payment-prod 示例</li>
+        <li><strong>kind 实测</strong>：八个 CRD 全部 Established；SRE Agent SA 能 run / 建 PathRun，不能改 Approval、不能读 Secret；缺 agentRef 被 admission 拒绝；status 子资源 patch 到 WaitingApproval 可行</li>
+        <li><strong>controller-runtime reconcile</strong>：PathRun Pending → Running → Gate RequireApproval → 创建 Approval → kubectl 审批 → Succeeded / EvidenceSealed</li>
+        <li><strong>M2 执行层</strong>：Temporal 耐久执行、嵌入式 Cedar 数据面授权、真实 Git 配置回滚（PathRunID + proposalDigest 幂等）</li>
+        <li><strong>Controller ↔ Temporal 衔接</strong>：reconcile 自动起 workflow（reject-duplicate 复用）、Approval 决策转发 signal、workflow 状态投影回 PathRun、EvidenceBundle 封存</li>
+        <li><strong>模型替换</strong>：Agent 选择在 AgentDefinition（provider / modelEndpoint / model），可经 PathRun inputs 覆盖；mock ⇄ Qwen2.5-7B 同 Path 跑通</li>
+        <li><strong>工程卫生</strong>：go test / vet / build 通过；Apache-2.0；仓库英文、叙事中文</li>
+      </ul>
+    </div>
+    <div class="card" style="border-color:#6b2a33">
+      <h3 style="color:var(--red)">✗ 未做（明确列出，不假装）</h3>
+      <ul class="notdone">
+        <li><strong>in-cluster 部署与 SA 收敛</strong>：controller / worker 仍是裸进程 + kind kubeconfig，未做集群内部署与最小权限收敛</li>
+        <li><strong>API-server-only 剥离</strong>：语义已在 kind 证明；只留 API server、不带调度器的形态是第二步，未做</li>
+        <li><strong>Credential Broker 实装</strong>：「Agent 不碰 secrets、Executor 用短时 broker 凭证」是锁定设计，broker 本身未实装</li>
+        <li><strong>真实模型修正回路演示</strong>：Qwen 一次给对 JSON，该回路仅单测覆盖（见第 8 节）</li>
+        <li><strong>对真实生产系统执行</strong>：v1 非目标；当前只对本地 Git 仓库执行</li>
+      </ul>
+      <h3 style="margin-top:18px">v1 明确不做（非目标）</h3>
+      <p class="small">Web UI / console、通用 Agent 框架、通用 MCP 网关、多集群联邦、容器调度 / sandbox 运行时、复杂 ontology / 知识图谱、skill / 插件市场、多租户计费 / FinOps / 配额、完整可观测平台（内核只做 status / events / evidence / 基础指标 / trace 引用）、自动生成 Golden Path 的 meta-agent。</p>
+    </div>
+  </div>
+  <div class="callout good"><p><strong>定位提醒：</strong>首要成功标准是面试证据，其次才是可复用内核（决策 #1）。所以「未做」清单里多数是刻意划掉的非目标，不是欠债；真正欠的是 in-cluster 部署、API-server-only、Credential Broker 这三件已承诺方向上的事。</p></div>
+</section>
+
+<!-- 10 决策速览 + 术语 -->
+<section id="decisions">
+  <div class="kicker">10 · Locked Decisions &amp; Glossary</div>
+  <h2>关键决策速览：32 条锁定，分组浓缩</h2>
+  <p class="lead">四轮 grilling（2026-12-17）全部接受。编号与 ALIGNMENT.md 一致，方便回查原文。</p>
+  <div class="grid2">
+    <div class="card dec"><h3>定位与边界</h3><ol>
+      <li value="1">首要成功标准：面试证据；其次可复用内核</li>
+      <li value="9">内核只做六件事（Project/ownership、Path/PathRun、身份授权、Gate、durable execution、Evidence）</li>
+      <li value="24">先私有、做到可演示为止；按公开开源标准写</li>
+      <li value="32">名：Agentic Platform Kernel；API 组 envkernel.io；仓库英文、叙事中文；Apache-2.0</li>
+    </ol></div>
+    <div class="card dec"><h3>Project 与 ownership</h3><ol>
+      <li value="2">Project = 一个应用系统 × 一个环境，Namespace 实现</li>
+      <li value="7">外部资源四形态：Native Owned / Bound / Shared Provider / External Unowned</li>
+      <li value="17">八个内核资源（见第 4 节）</li>
+      <li value="18">平台治理 Project，团队在 Project 内自治</li>
+    </ol></div>
+    <div class="card dec"><h3>Golden Path 与执行语义</h3><ol>
+      <li value="4">Path 作者权联邦给应用 / SRE 团队；平台管内核、Gate、策略模型、安全边界</li>
+      <li value="8">第一条垂直切片：生产配置回滚</li>
+      <li value="11">Path 用受限声明式 DSL，由 Temporal 解释</li>
+      <li value="19">Trigger 去重；同 target + path 默认单活跃 PathRun</li>
+      <li value="20">终态 PathRun 不可变，修正靠 supersede</li>
+      <li value="21">工具必须是注册过的 Tool Adapter，无临时 CLI / MCP</li>
+      <li value="29">API v1alpha1；PathRun 语义由 digest pin 住</li>
+    </ol></div>
+    <div class="card dec"><h3>Gate、风险与失败</h3><ol>
+      <li value="3">自治风险分级；prod 高风险必须人审批</li>
+      <li value="12">Gate 四决策 Allow / Deny / RejectWithFeedback / RequireApproval；风险确定性判定，不由模型自报</li>
+      <li value="14">高风险工作强制职责分离</li>
+      <li value="15">失败优先补偿与升级，不搞无界自修</li>
+      <li value="16">Evidence 服务审计与改进；离线 eval 与在线 Gate 分离</li>
+    </ol></div>
+    <div class="card dec"><h3>身份与授权</h3><ol>
+      <li value="10">Agent / Executor / Controller 三身份分离</li>
+      <li value="13">Agent 只拿受控 Context Bundle，不拿原始数据与 secrets</li>
+      <li value="25">Authz 三分：RBAC 控制面、admission 引用检查、Cedar 数据面</li>
+      <li value="26">平台基线策略 Project 不可放宽</li>
+      <li value="27">Agent 永不拿 secrets；Executor 用短时 broker 凭证</li>
+    </ol></div>
+    <div class="card dec"><h3>真相、基座与验收</h3><ol>
+      <li value="5">Truth split：Git 定义 / K8s 运行时 / Temporal 过程 / Evidence 审计</li>
+      <li value="6">Durable execution 是内核能力，Temporal 是第一个实现</li>
+      <li value="22">先 mock Agent、后本地 Qwen；只收结构化 proposal</li>
+      <li value="23">先 kind 证明语义，再 API-server-only</li>
+      <li value="28">内核可观测只做 status / events / evidence / 基础指标 / trace 引用</li>
+      <li value="30">五幕验收：正常回滚、越权拒绝、修正回路、崩溃恢复不重复、模型替换</li>
+      <li value="31">M1 骨架与语义，M2 Temporal + Cedar + 回滚执行</li>
+    </ol></div>
+  </div>
+
+  <h3 style="margin-top:36px">术语表节选（GLOSSARY.md）</h3>
+  <table>
+    <tr><th style="width:22%">术语</th><th>定义</th><th style="width:26%">不要叫它</th></tr>
+    <tr><td>Project</td><td>一个应用系统在一个环境里的 ownership 容器，拥有其 DevOps、基础设施、Agent 与上下文资源</td><td>Workspace、tenant、namespace（领域词义上）</td></tr>
+    <tr><td>Agent</td><td>Project 的概率性住户：读授权上下文，只经 Golden Path 提议或行动</td><td>Bot、assistant、worker</td></tr>
+    <tr><td>Golden Path</td><td>版本化、可检视的工作路线：概率步骤 + 确定性 Gate、审批、执行、验证</td><td>Workflow、pipeline、playbook（作同义词时）</td></tr>
+    <tr><td>PathRun</td><td>Golden Path 的一次执行实例：版本 pin 住、输入 / 状态 / 决策 / 证据齐全</td><td>Job、task、workflow instance</td></tr>
+    <tr><td>Gate</td><td>确定性决策点：放行、拒绝、打回修正、或要求审批</td><td>Guardrail（作同义词时）</td></tr>
+    <tr><td>Executor</td><td>不提议、只执行已批准工具动作的角色，与 Agent 身份分离</td><td>Worker（领域词义上）</td></tr>
+    <tr><td>Context Bundle</td><td>为一次 PathRun 供给 Agent 的受控引用、摘要与证据集合</td><td>Prompt context、raw context</td></tr>
+    <tr><td>EvidenceBundle</td><td>PathRun 的封存审计记录，串联输入、上下文引用、proposal、Gate 决策、审批、执行、验证</td><td>Log bundle、trace dump</td></tr>
+    <tr><td>Tool Adapter</td><td>注册过的执行边界：一个工具能力 + schema、风险、幂等、验证、补偿契约</td><td>Plugin、connector（作同义词时）</td></tr>
+    <tr><td>ResourceBinding</td><td>Project 本地声明，把目标资源以 bound / shared / external 形态接进 ownership 图</td><td>把 ExternalRef 当唯一类别</td></tr>
+  </table>
+</section>
+
+<footer>
+  <p>Agentic Platform Kernel · envkernel.io/v1alpha1 · Apache-2.0。本页内容依据仓库 README.md、ALIGNMENT.md、GLOSSARY.md、config/samples/payment-prod.yaml 及 RBAC / admission / Cedar 策略原文整理，状态截至 2026-12-17（M1、M2、Controller↔Temporal、五幕验收均已验证；未做项见第 9 节）。单文件、零外部资源，可离线打开与打印。</p>
+</footer>
+
+</div>
+</body>
+</html>

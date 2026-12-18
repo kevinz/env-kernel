@@ -1,0 +1,115 @@
+{
+  "apiVersion": "envkernel.io/v1alpha1",
+  "kind": "AgentDefinition",
+  "metadata": {
+    "name": "sre-agent",
+    "namespace": "payment-prod"
+  },
+  "spec": {
+    "displayName": "SRE Agent",
+    "serviceAccount": "sre-agent",
+    "maxRisk": "High",
+    "modelEndpoint": "http://127.0.0.1:8080/v1",
+    "provider": "mock",
+    "model": "qwen2.5-7b-instruct"
+  }
+}
+---
+{
+  "apiVersion": "envkernel.io/v1alpha1",
+  "kind": "ResourceBinding",
+  "metadata": {
+    "name": "payment-config",
+    "namespace": "payment-prod"
+  },
+  "spec": {
+    "form": "Bound",
+    "targetRef": {
+      "kind": "GitRepository",
+      "name": "payment-api-config"
+    },
+    "externalID": "git:payment-api-config",
+    "risk": "High"
+  }
+}
+---
+{
+  "apiVersion": "envkernel.io/v1alpha1",
+  "kind": "GoldenPath",
+  "metadata": {
+    "name": "config-rollback",
+    "namespace": "payment-prod"
+  },
+  "spec": {
+    "displayName": "Production config rollback",
+    "owner": "payment-sre",
+    "risk": "High",
+    "definition": {
+      "repository": "git:envkernel-paths",
+      "revision": "main",
+      "path": "paths/config-rollback.yaml",
+      "digest": "sha256:demo-path"
+    },
+    "policyRef": {
+      "repository": "git:envkernel-policies",
+      "revision": "main",
+      "path": "policies/payment-prod.yaml",
+      "digest": "sha256:demo-policy"
+    },
+    "steps": [
+      {
+        "name": "propose",
+        "type": "Agent"
+      },
+      {
+        "name": "gate",
+        "type": "Gate"
+      },
+      {
+        "name": "approve",
+        "type": "Approval"
+      },
+      {
+        "name": "apply",
+        "type": "Tool",
+        "ref": "git-config-rollback"
+      },
+      {
+        "name": "verify",
+        "type": "Verify"
+      },
+      {
+        "name": "compensate",
+        "type": "Compensate"
+      }
+    ]
+  }
+}
+---
+{
+  "apiVersion": "envkernel.io/v1alpha1",
+  "kind": "PathRun",
+  "metadata": {
+    "name": "config-rollback-demo",
+    "namespace": "payment-prod"
+  },
+  "spec": {
+    "goldenPathRef": {
+      "kind": "GoldenPath",
+      "name": "config-rollback"
+    },
+    "agentRef": {
+      "kind": "AgentDefinition",
+      "name": "sre-agent"
+    },
+    "targetRef": {
+      "kind": "ResourceBinding",
+      "name": "payment-config"
+    },
+    "dedupeKey": "demo:payment-prod:config-rollback",
+    "pinned": {
+      "goldenPathDigest": "sha256:demo-path",
+      "policyDigest": "sha256:demo-policy"
+    }
+  }
+}
