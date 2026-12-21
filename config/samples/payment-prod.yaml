@@ -9,9 +9,7 @@
     "displayName": "SRE Agent",
     "serviceAccount": "sre-agent",
     "maxRisk": "High",
-    "modelEndpoint": "http://127.0.0.1:8080/v1",
-    "provider": "mock",
-    "model": "qwen2.5-7b-instruct"
+    "provider": "mock"
   }
 }
 ---
@@ -38,7 +36,14 @@
   "kind": "GoldenPath",
   "metadata": {
     "name": "config-rollback",
-    "namespace": "payment-prod"
+    "namespace": "payment-prod",
+    "annotations": {
+      "envkernel.io/prompt-system": "You are an SRE agent inside a governed Golden Path. You only propose structured JSON; you never execute. Output JSON only.",
+      "envkernel.io/prompt-user": "Incident: payment-prod latency SLO breached after a config change.\nCurrent config/payment.yaml:\n{{context}}\nLast known good values: timeout_ms 3000, retries 2, feature_flag stable.\nPropose rolling back ONLY config/payment.yaml to the last known good values.\nReturn ONLY a JSON object, no markdown, with fields:\n{\"complete\":true,\"files\":[\"config/payment.yaml\"],\"target\":\"config/payment.yaml\",\"content\":\"<full file content>\",\"summary\":\"<one line>\"}",
+      "envkernel.io/prompt-context-file": "config/payment.yaml",
+      "envkernel.io/validator-target": "config/payment.yaml",
+      "envkernel.io/validator-contains": "timeout_ms: 3000\nretries: 2\nfeature_flag: stable"
+    }
   },
   "spec": {
     "displayName": "Production config rollback",
@@ -47,14 +52,12 @@
     "definition": {
       "repository": "git:envkernel-paths",
       "revision": "main",
-      "path": "paths/config-rollback.yaml",
-      "digest": "sha256:demo-path"
+      "path": "paths/config-rollback.yaml"
     },
     "policyRef": {
       "repository": "git:envkernel-policies",
       "revision": "main",
-      "path": "policies/payment-prod.yaml",
-      "digest": "sha256:demo-policy"
+      "path": "policies/payment-prod.yaml"
     },
     "steps": [
       {
@@ -88,6 +91,75 @@
 ---
 {
   "apiVersion": "envkernel.io/v1alpha1",
+  "kind": "ToolAdapter",
+  "metadata": {
+    "name": "git-config-rollback",
+    "namespace": "payment-prod"
+  },
+  "spec": {
+    "tool": "git-config-rollback",
+    "taskQueue": "env-kernel-tools-sre",
+    "inputSchemaRef": {
+      "repository": "git:envkernel-paths",
+      "revision": "main",
+      "path": "schemas/config-rollback-proposal.json",
+      "digest": ""
+    },
+    "outputSchemaRef": {
+      "repository": "git:envkernel-paths",
+      "revision": "main",
+      "path": "schemas/config-rollback-result.json",
+      "digest": ""
+    },
+    "risk": "High",
+    "idempotency": "operation-id: PathRunID + proposal digest; duplicate apply returns the original revision",
+    "dryRun": {
+      "supported": false,
+      "notes": "no dry-run activity yet; gate + approval precede apply"
+    },
+    "verify": {
+      "supported": true,
+      "activity": "Verify",
+      "notes": "re-reads target file and asserts exactly one operation commit"
+    },
+    "compensate": {
+      "supported": false,
+      "notes": "compensation not implemented; verify failure marks PathRun Failed"
+    }
+  }
+}
+---
+{
+  "apiVersion": "envkernel.io/v1alpha1",
+  "kind": "ToolGrant",
+  "metadata": {
+    "name": "git-config-rollback-payment-config",
+    "namespace": "payment-prod"
+  },
+  "spec": {
+    "subjectRef": {
+      "kind": "AgentDefinition",
+      "name": "sre-agent"
+    },
+    "tool": "git-config-rollback",
+    "toolAdapterRef": {
+      "kind": "ToolAdapter",
+      "name": "git-config-rollback"
+    },
+    "targetRef": {
+      "kind": "ResourceBinding",
+      "name": "payment-config"
+    },
+    "actions": [
+      "apply",
+      "verify"
+    ],
+    "maxRisk": "High"
+  }
+}
+---
+{
+  "apiVersion": "envkernel.io/v1alpha1",
   "kind": "PathRun",
   "metadata": {
     "name": "config-rollback-demo",
@@ -106,10 +178,6 @@
       "kind": "ResourceBinding",
       "name": "payment-config"
     },
-    "dedupeKey": "demo:payment-prod:config-rollback",
-    "pinned": {
-      "goldenPathDigest": "sha256:demo-path",
-      "policyDigest": "sha256:demo-policy"
-    }
+    "dedupeKey": "demo:payment-prod:config-rollback"
   }
 }

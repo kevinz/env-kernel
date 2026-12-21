@@ -1,0 +1,73 @@
+package adapter
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"envkernel.io/kernel/pkg/contract"
+)
+
+const corrected = "date,orders,revenue\n2026-12-16,1180,96410.25\n2026-12-17,1204,98231.50\n"
+
+func TestValidateDataset(t *testing.T) {
+	if err := ValidateDataset(corrected); err != nil {
+		t.Fatal(err)
+	}
+	dup := "date,orders,revenue\n2026-12-17,1204,98231.50\n2026-12-17,1204,98231.50\n"
+	if err := ValidateDataset(dup); err == nil {
+		t.Fatal("duplicate date must be rejected")
+	}
+	if err := ValidateDataset("date,orders\n2026-12-17,1204\n"); err == nil {
+		t.Fatal("wrong header must be rejected")
+	}
+}
+
+func TestApplyIdempotentAndVerified(t *testing.T) {
+	repo := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	run("init", "-b", "main")
+	if err := os.MkdirAll(filepath.Join(repo, "data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bad := "date,orders,revenue\n2026-12-17,2408,196463.00\n2026-12-17,2408,196463.00\n"
+	if err := os.WriteFile(filepath.Join(repo, "data/orders_daily.csv"), []byte(bad), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "-A")
+	run("-c", "user.name=demo", "-c", "user.email=demo@envkernel.io", "commit", "-m", "bad duplicated row")
+
+	in := contract.Input{PathRunID: "test-dataset-1", Params: map[string]string{"targetDir": repo}, Tool: "dataset-correction"}
+	p := contract.Proposal{Complete: true, Files: []string{"data/orders_daily.csv"},
+		Target: "data/orders_daily.csv", Content: corrected, Summary: "dedupe 2026-12-17", Digest: "sha256:test"}
+	act := Activities{}
+	first, err := act.Apply(context.Background(), in, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := act.Apply(context.Background(), in, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Revision != second.Revision || !second.Duplicate {
+		t.Fatalf("first=%+v second=%+v", first, second)
+	}
+	ok, err := act.Verify(context.Background(), in, p, first)
+	if err != nil || !ok {
+		t.Fatalf("verify ok=%v err=%v", ok, err)
+	}
+	// A malformed correction never lands.
+	bad2 := p
+	bad2.Content = "date,orders,revenue\n2026-12-17,1204,98231.50\n2026-12-17,1204,98231.50\n"
+	bad2.Digest = "sha256:bad"
+	if _, err := act.Apply(context.Background(), in, bad2); err == nil {
+		t.Fatal("duplicate-date proposal must be rejected by the adapter")
+	}
+}

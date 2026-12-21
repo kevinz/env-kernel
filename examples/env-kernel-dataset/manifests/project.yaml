@@ -1,0 +1,156 @@
+# Business-layer Project for the dataset extension. Same kernel contracts as
+# payment-prod; only the resource layer changes (Dataset instead of
+# GitRepository). Nothing here requires a kernel change.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: analytics-prod
+  labels:
+    envkernel.io/project: analytics
+    envkernel.io/environment: prod
+    envkernel.io/risk: high
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: data-agent, namespace: analytics-prod}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: env-kernel-dataset-executor, namespace: analytics-prod}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: envkernel-agent, namespace: analytics-prod}
+rules:
+  - apiGroups: ["envkernel.io"]
+    resources: ["goldenpaths"]
+    verbs: ["get", "list", "watch", "run"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["agentdefinitions"]
+    verbs: ["get", "invoke"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["resourcebindings"]
+    verbs: ["get", "use"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["tooladapters"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["pathruns"]
+    verbs: ["create", "get", "list", "watch"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["evidencebundles"]
+    verbs: ["get", "list", "watch"]
+  # Deliberately absent: approvals update (no self-approval), secrets,
+  # tooladapters write (registration is a platform/provider act).
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: envkernel-approver, namespace: analytics-prod}
+rules:
+  - apiGroups: ["envkernel.io"]
+    resources: ["approvals"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["pathruns", "evidencebundles"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: data-agent, namespace: analytics-prod}
+subjects:
+  - {kind: ServiceAccount, name: data-agent, namespace: analytics-prod}
+roleRef: {kind: Role, name: envkernel-agent, apiGroup: rbac.authorization.k8s.io}
+---
+# The kernel envkernel-pathrun-references ValidatingAdmissionPolicyBinding
+# selects namespaces with label envkernel.io/project (Exists), so analytics-prod
+# is covered automatically without a per-project binding.
+---
+apiVersion: envkernel.io/v1alpha1
+kind: AgentDefinition
+metadata: {name: data-agent, namespace: analytics-prod}
+spec:
+  displayName: Data Agent
+  serviceAccount: data-agent
+  maxRisk: High
+  provider: mock
+---
+apiVersion: envkernel.io/v1alpha1
+kind: ResourceBinding
+metadata: {name: orders-daily, namespace: analytics-prod}
+spec:
+  form: Bound
+  targetRef: {kind: Dataset, name: orders-daily}
+  externalID: "dataset:orders-daily"
+  risk: High
+---
+apiVersion: envkernel.io/v1alpha1
+kind: ToolGrant
+metadata: {name: dataset-correction-orders-daily, namespace: analytics-prod}
+spec:
+  subjectRef: {kind: AgentDefinition, name: data-agent}
+  tool: dataset-correction
+  toolAdapterRef: {kind: ToolAdapter, name: dataset-correction}
+  targetRef: {kind: ResourceBinding, name: orders-daily}
+  actions: ["apply", "verify"]
+  maxRisk: High
+---
+apiVersion: envkernel.io/v1alpha1
+kind: GoldenPath
+metadata:
+  name: dataset-correction
+  namespace: analytics-prod
+  annotations:
+    envkernel.io/prompt-user: |
+      Incident: orders-daily dataset double-counted a date row.
+      Current data/orders_daily.csv:
+      {{context}}
+      Propose a corrected CSV with header date,orders,revenue and one row per date.
+      Return ONLY a JSON object with fields:
+      {"complete":true,"files":["data/orders_daily.csv"],"target":"data/orders_daily.csv","content":"<full csv>","summary":"<one line>"}
+    envkernel.io/prompt-context-file: "data/orders_daily.csv"
+    envkernel.io/validator-target: "data/orders_daily.csv"
+    envkernel.io/validator-contains: "date,orders,revenue"
+spec:
+  displayName: Production dataset correction
+  owner: analytics-data
+  risk: High
+  definition:
+    repository: "git:env-kernel-dataset-paths"
+    revision: main
+    path: paths/dataset-correction.yaml
+  policyRef:
+    repository: "git:envkernel-policies"
+    revision: main
+    path: policies/analytics-prod.yaml
+  steps:
+    - {name: propose, type: Agent}
+    - {name: gate, type: Gate}
+    - {name: approve, type: Approval}
+    - {name: apply, type: Tool, ref: dataset-correction}
+    - {name: verify, type: Verify}
+    - {name: compensate, type: Compensate}
+---
+# ToolAdapter registration for the dataset-correction tool (ADR-0005 C1).
+# Platform/provider-managed; routing comes from here, never PathRun inputs.
+apiVersion: envkernel.io/v1alpha1
+kind: ToolAdapter
+metadata: {name: dataset-correction, namespace: analytics-prod}
+spec:
+  tool: dataset-correction
+  taskQueue: env-kernel-tools-dataset
+  inputSchemaRef:
+    repository: "git:env-kernel-dataset-paths"
+    revision: main
+    path: schemas/dataset-correction-proposal.json
+    digest: ""
+  outputSchemaRef:
+    repository: "git:env-kernel-dataset-paths"
+    revision: main
+    path: schemas/dataset-correction-result.json
+    digest: ""
+  risk: High
+  idempotency: "operation-id: PathRunID + proposal digest; duplicate apply returns the original revision"
+  dryRun: {supported: false, notes: "no dry-run activity yet; gate + approval precede apply"}
+  verify: {supported: true, activity: Verify, notes: "re-reads corrected dataset and asserts one operation commit"}
+  compensate: {supported: false, notes: "compensation not implemented; verify failure marks PathRun Failed"}

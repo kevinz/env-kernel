@@ -1,0 +1,28 @@
+# ToolAdapter registration for the SRE config-rollback slice (ADR-0005 C1).
+# Platform/provider-managed: the agent can read it but cannot create or
+# change it, and PathRun submitters cannot override its task queue.
+# The same resource is part of config/samples/payment-prod.yaml, which
+# scripts/up.sh applies; keep the two in sync.
+apiVersion: envkernel.io/v1alpha1
+kind: ToolAdapter
+metadata:
+  name: git-config-rollback
+  namespace: payment-prod
+spec:
+  tool: git-config-rollback
+  taskQueue: env-kernel-tools-sre
+  inputSchemaRef:
+    repository: "git:envkernel-paths"
+    revision: main
+    path: schemas/config-rollback-proposal.json
+    digest: ""
+  outputSchemaRef:
+    repository: "git:envkernel-paths"
+    revision: main
+    path: schemas/config-rollback-result.json
+    digest: ""
+  risk: High
+  idempotency: "operation-id: PathRunID + proposal digest; duplicate apply returns the original revision"
+  dryRun: {supported: false, notes: "no dry-run activity yet; gate + approval precede apply"}
+  verify: {supported: true, activity: Verify, notes: "re-reads target file and asserts exactly one operation commit"}
+  compensate: {supported: false, notes: "compensation not implemented; verify failure marks PathRun Failed"}

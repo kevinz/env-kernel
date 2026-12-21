@@ -18,6 +18,7 @@ func init() {
 		&PathRun{}, &PathRunList{},
 		&Trigger{}, &TriggerList{},
 		&ToolGrant{}, &ToolGrantList{},
+		&ToolAdapter{}, &ToolAdapterList{},
 		&Approval{}, &ApprovalList{},
 		&EvidenceBundle{}, &EvidenceBundleList{},
 		&ResourceBinding{}, &ResourceBindingList{},

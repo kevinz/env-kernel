@@ -1,0 +1,152 @@
+// Package contract defines the stable, domain-free contract shared between
+// the env-kernel runtime and out-of-kernel tool adapter extensions.
+//
+// Extensions import only this package (never internal/*); the kernel never
+// imports examples/*.
+package contract
+
+import "context"
+
+const (
+	TaskQueue      = "envkernel-pathruns"
+	ApprovalSignal = "approval"
+	StatusQuery    = "status"
+
+	// Generic activity names dispatched by the kernel workflow to whichever
+	// executor queue handles the tool step.
+	ActivityApply  = "Apply"
+	ActivityVerify = "Verify"
+)
+
+// PromptBundle carries the model prompt and optional context file reference
+// supplied by the GoldenPath / context bundle.
+type PromptBundle struct {
+	SystemPrompt string `json:"systemPrompt,omitempty"`
+	UserPrompt   string `json:"userPrompt,omitempty"`
+	ContextFile  string `json:"contextFile,omitempty"`
+}
+
+// ValidationSpec carries declarative checks applied to a model proposal
+// before it can be marked complete. Failures enter the gate correction loop.
+type ValidationSpec struct {
+	RequiredTarget     string   `json:"requiredTarget,omitempty"`
+	RequiredSubstrings []string `json:"requiredSubstrings,omitempty"`
+}
+
+// ProposalValidator is an optional domain validator injected by a caller or
+// host runtime. Returning a non-nil error marks the proposal incomplete so
+// the gate returns RejectWithFeedback.
+type ProposalValidator func(in Input, p Proposal) error
+
+// Input is the domain-free workflow input passed from the controller to the
+// durable execution workflow and forwarded to tool adapter activities.
+type Input struct {
+	PathRunID   string
+	EvidenceDir string
+	Environment string
+	Risk        string
+
+	// Agent body selection. The Golden Path, gate, approval and executor are
+	// unchanged when this switches between mock and an OpenAI-compatible
+	// model endpoint.
+	AgentProvider string // mock | openai
+	ModelEndpoint string
+	Model         string
+
+	// Extension-point identity for the data-plane gate. The controller
+	// derives these from AgentDefinition + ResourceBinding; the kernel
+	// policy stays domain-free.
+	Principal    string
+	Resource     string
+	ResourceKind string
+
+	// Tool adapter routing, resolved by the controller from the GoldenPath
+	// Tool step and its ToolAdapter registration (ADR-0005 C1). Submitters
+	// cannot choose it. Empty ToolTaskQueue falls back to the kernel queue.
+	Tool          string
+	ToolAdapter   string
+	ToolTaskQueue string
+
+	// Control-plane-locked definition digests (ADR-0005 C2), recorded in
+	// evidence. Never submitter-supplied.
+	LockedGoldenPathDigest string
+	LockedPolicyDigest     string
+
+	// Generic domain parameters forwarded to prompt context lookup and tool
+	// adapters (for example targetDir).
+	Params map[string]string
+
+	// Prompt and declarative validation injected via the GoldenPath /
+	// context bundle for model-backed proposals.
+	Prompt     PromptBundle
+	Validation ValidationSpec
+
+	// Structured proposal supplied by the context bundle for the mock body.
+	// A real agent body generates the same Proposal shape; the kernel never
+	// learns domain content.
+	ProposalTarget  string
+	ProposalFiles   []string
+	ProposalContent string
+	ProposalSummary string
+
+	// Optional mock-body settings to exercise the gate correction loop.
+	MockIncompleteAttempts    int
+	ProposalIncompleteSummary string
+}
+
+// Proposal is the structured change proposed by an agent body.
+type Proposal struct {
+	Attempt  int
+	Complete bool
+	Files    []string
+	Target   string
+	Content  string
+	Summary  string
+	Digest   string
+	Source   string // mock | openai:<model>
+}
+
+// GateResult is the deterministic gate outcome for a proposal.
+type GateResult struct {
+	Decision string
+	Reasons  []string
+}
+
+// ApplyResult is returned by an adapter's Apply activity.
+type ApplyResult struct {
+	Revision  string
+	Operation string
+	Duplicate bool
+}
+
+// Output is the terminal workflow output sealed into evidence.
+type Output struct {
+	PathRunID string
+	Phase     string // Succeeded | Failed | Denied
+	History   []string
+	Revision  string
+	Duplicate bool
+	Evidence  string
+	Digest    string
+}
+
+// Approval is the human approval signal forwarded from an Approval resource.
+type Approval struct {
+	Approved bool
+	By       string
+	Reason   string
+}
+
+// State is the live workflow state exposed via StatusQuery.
+type State struct {
+	Phase   string
+	Step    string
+	History []string
+}
+
+// ToolAdapter is the contract implemented by every out-of-kernel tool
+// executor registered under ActivityApply / ActivityVerify.
+type ToolAdapter interface {
+	Apply(ctx context.Context, in Input, p Proposal) (ApplyResult, error)
+	Verify(ctx context.Context, in Input, p Proposal, apply ApplyResult) (bool, error)
+}

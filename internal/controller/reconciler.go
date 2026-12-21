@@ -2,11 +2,12 @@ package controller
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"time"
 
 	temporalclient "go.temporal.io/sdk/client"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -15,22 +16,37 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	"envkernel.io/kernel/api/v1alpha1"
-	"envkernel.io/kernel/internal/gate"
+	"envkernel.io/kernel/internal/cedarpolicy"
 )
+
+// ExecutionDriver advances a validated PathRun once its GoldenPath and
+// Project environment have been resolved.
+type ExecutionDriver interface {
+	ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, resolved *resolvedRefs, environment string) (ctrl.Result, error)
+}
 
 type PathRunReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	// Driver, when set, overrides the default Temporal/mock driver selection.
+	Driver ExecutionDriver
 	// Temporal, when non-nil, makes reconcile drive durable workflow
-	// execution. Nil keeps the M1 in-controller semantic skeleton.
+	// execution. Nil keeps the in-controller semantic skeleton.
 	Temporal    temporalclient.Client
-	RepoPath    string
 	EvidenceDir string
 }
 
-func (r *PathRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
+func (r *PathRunReconciler) executionDriver() ExecutionDriver {
+	if r.Driver != nil {
+		return r.Driver
+	}
+	if r.Temporal != nil {
+		return &temporalDriver{r: r}
+	}
+	return &mockDriver{r: r}
+}
 
+func (r *PathRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var run v1alpha1.PathRun
 	if err := r.Get(ctx, req.NamespacedName, &run); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
@@ -39,108 +55,211 @@ func (r *PathRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 	if err := ValidatePathRunSpec(run.Spec); err != nil {
-		run.Status.Phase = v1alpha1.PathRunFailed
-		run.Status.CurrentStep = "Validation"
-		run.Status.Conditions = []v1alpha1.Condition{{Type: "Ready", Status: "False", Reason: "InvalidSpec", Message: err.Error()}}
-		return ctrl.Result{}, r.Status().Update(ctx, &run)
+		return r.failPathRun(ctx, &run, "Validation", "InvalidSpec", err.Error())
 	}
 	if run.Spec.Suspended {
 		run.Status.Phase = v1alpha1.PathRunPending
 		run.Status.CurrentStep = "Suspended"
-		return ctrl.Result{}, r.Status().Update(ctx, &run)
+		return r.updatePathRunStatus(ctx, &run, 0)
 	}
 
-	var path v1alpha1.GoldenPath
-	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.GoldenPathRef.Name}, &path); err != nil {
-		if errors.IsNotFound(err) {
-			run.Status.Phase = v1alpha1.PathRunFailed
-			run.Status.CurrentStep = "GoldenPathLookup"
-			run.Status.Conditions = []v1alpha1.Condition{{Type: "Ready", Status: "False", Reason: "GoldenPathNotFound", Message: err.Error()}}
-			return ctrl.Result{}, r.Status().Update(ctx, &run)
+	// Reference existence/kind/same-Project checks and ToolAdapter
+	// resolution belong to the controller (ADR-0005 C1/C3): Admission CEL
+	// only validates field shape. Missing references fail the PathRun
+	// before any workflow starts.
+	resolved, err := r.resolveRefs(ctx, &run)
+	if err != nil {
+		var lookupErr *refLookupError
+		if errors.As(err, &lookupErr) {
+			return r.failPathRun(ctx, &run, lookupErr.step, lookupErr.reason, lookupErr.Error())
 		}
 		return ctrl.Result{}, err
 	}
 
-	environment := "prod"
-	var ns corev1.Namespace
-	if err := r.Get(ctx, types.NamespacedName{Name: run.Namespace}, &ns); err == nil {
-		if v := ns.Labels["envkernel.io/environment"]; v != "" {
-			environment = v
+	// Lock control-plane digests + resolved routing into status exactly
+	// once, persisted before the driver starts any workflow (ADR-0005 C2).
+	if lockDigests(&run, resolved) {
+		if _, err := r.updatePathRunStatus(ctx, &run, 0); err != nil {
+			return ctrl.Result{}, err
 		}
+		return ctrl.Result{Requeue: true}, nil
 	}
 
-	if r.Temporal != nil {
-		return r.reconcileTemporal(ctx, &run, &path)
+	environment, err := r.projectEnvironment(ctx, run.Namespace)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
+
+	return r.executionDriver().ReconcileRun(ctx, &run, resolved, environment)
+}
+
+func (r *PathRunReconciler) projectEnvironment(ctx context.Context, namespace string) (string, error) {
+	environment := "prod"
+	var ns corev1.Namespace
+	if err := r.Get(ctx, types.NamespacedName{Name: namespace}, &ns); err != nil {
+		if kerrors.IsNotFound(err) {
+			return environment, nil
+		}
+		return "", err
+	}
+	if v := ns.Labels["envkernel.io/environment"]; v != "" {
+		environment = v
+	}
+	return environment, nil
+}
+
+func (r *PathRunReconciler) failPathRun(ctx context.Context, run *v1alpha1.PathRun, step, reason, message string) (ctrl.Result, error) {
+	run.Status.Phase = v1alpha1.PathRunFailed
+	run.Status.CurrentStep = step
+	setCondition(run, v1alpha1.Condition{Type: "Ready", Status: "False", Reason: reason, Message: message})
+	// Record the failure in an EvidenceBundle so reference/validation
+	// rejections are auditable even though no workflow ran (ADR-0005 C3).
+	if err := r.ensureEvidence(ctx, run); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.recordEvidenceCondition(ctx, run, reason, message); err != nil {
+		return ctrl.Result{}, err
+	}
+	return r.updatePathRunStatus(ctx, run, 0)
+}
+
+// recordEvidenceCondition stamps the failure reason onto the PathRun's
+// EvidenceBundle status. Best-effort on cache lag/conflict: the PathRun
+// condition already carries the reason.
+func (r *PathRunReconciler) recordEvidenceCondition(ctx context.Context, run *v1alpha1.PathRun, reason, message string) error {
+	if run.Status.EvidenceRef == nil {
+		return nil
+	}
+	var ev v1alpha1.EvidenceBundle
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.EvidenceRef.Name}, &ev); err != nil {
+		if kerrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if ev.Status.Sealed {
+		return nil
+	}
+	ev.Status.Conditions = []v1alpha1.Condition{{Type: "Recorded", Status: "True", Reason: reason, Message: message}}
+	if err := r.Status().Update(ctx, &ev); err != nil && !kerrors.IsConflict(err) {
+		return err
+	}
+	return nil
+}
+
+func (r *PathRunReconciler) updatePathRunStatus(ctx context.Context, run *v1alpha1.PathRun, requeueAfter time.Duration) (ctrl.Result, error) {
+	run.Status.ObservedGeneration = run.Generation
+	if err := r.Status().Update(ctx, run); err != nil {
+		if kerrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	if requeueAfter > 0 {
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	}
+	return ctrl.Result{}, nil
+}
+
+type mockDriver struct {
+	r *PathRunReconciler
+}
+
+func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, resolved *resolvedRefs, environment string) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	r := d.r
 
 	// WaitingApproval is a stable state until the Approval decision changes.
 	if run.Status.Phase == v1alpha1.PathRunWaitingApproval && run.Status.ApprovalRef != nil {
 		var approval v1alpha1.Approval
-		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.ApprovalRef.Name}, &approval); err == nil {
-			switch approval.Spec.Decision {
-			case v1alpha1.ApprovalApproved:
-				run.Status.Phase = v1alpha1.PathRunSucceeded
-				run.Status.CurrentStep = "EvidenceSealed"
-				if err := r.ensureEvidence(ctx, &run); err != nil {
-					return ctrl.Result{}, err
-				}
-				return ctrl.Result{}, r.Status().Update(ctx, &run)
-			case v1alpha1.ApprovalRejected:
-				run.Status.Phase = v1alpha1.PathRunFailed
-				run.Status.CurrentStep = "ApprovalRejected"
-				if err := r.ensureEvidence(ctx, &run); err != nil {
-					return ctrl.Result{}, err
-				}
-				return ctrl.Result{}, r.Status().Update(ctx, &run)
-			default:
+		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.ApprovalRef.Name}, &approval); err != nil {
+			if kerrors.IsNotFound(err) {
 				return ctrl.Result{}, nil
 			}
+			return ctrl.Result{}, err
+		}
+		switch approval.Spec.Decision {
+		case v1alpha1.ApprovalApproved:
+			run.Status.Phase = v1alpha1.PathRunSucceeded
+			run.Status.CurrentStep = "EvidenceSealed"
+			if err := r.ensureEvidence(ctx, run); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.updatePathRunStatus(ctx, run, 0)
+		case v1alpha1.ApprovalRejected:
+			run.Status.Phase = v1alpha1.PathRunFailed
+			run.Status.CurrentStep = "ApprovalRejected"
+			if err := r.ensureEvidence(ctx, run); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.updatePathRunStatus(ctx, run, 0)
+		default:
+			return ctrl.Result{}, nil
 		}
 	}
 
 	if run.Status.Phase == "" || run.Status.Phase == v1alpha1.PathRunPending {
 		run.Status.Phase = v1alpha1.PathRunRunning
 		run.Status.CurrentStep = "AgentProposal"
-		run.Status.WorkflowID = fmt.Sprintf("pathrun-%s", run.UID)
-		if err := r.Status().Update(ctx, &run); err != nil {
+		run.Status.WorkflowID = "pathrun-" + string(run.UID)
+		if _, err := r.updatePathRunStatus(ctx, run, 0); err != nil {
 			return ctrl.Result{}, err
 		}
 		// Requeue so the next reconcile evaluates the deterministic gate.
 		return ctrl.Result{Requeue: true}, nil
 	}
 
-	result := gate.Evaluate(gate.Input{
-		Risk:             path.Spec.Risk,
+	path := resolved.Path
+	principal := run.Namespace + "/" + run.Spec.AgentRef.Name
+	if resolved.Agent.Spec.ServiceAccount != "" {
+		principal = run.Namespace + "/" + resolved.Agent.Spec.ServiceAccount
+	}
+	resource := run.Spec.TargetRef.Name
+	if resolved.Binding.Spec.TargetRef.Name != "" {
+		resource = resolved.Binding.Spec.TargetRef.Name
+	}
+	resourceKind := resolved.Binding.Spec.TargetRef.Kind
+	if resourceKind == "" {
+		resourceKind = run.Spec.TargetRef.Kind
+	}
+
+	result, err := cedarpolicy.Evaluate(cedarpolicy.Input{
+		Principal:        principal,
+		Resource:         resource,
+		ResourceKind:     resourceKind,
+		Risk:             string(path.Spec.Risk),
 		Environment:      environment,
 		ProposalComplete: true,
 		FilesChanged:     1,
 	})
+	if err != nil {
+		return r.failPathRun(ctx, run, "Gate", "GateEvaluationError", err.Error())
+	}
 	logger.Info("gate evaluated", "pathrun", run.Name, "decision", result.Decision, "reasons", result.Reasons)
 
 	switch result.Decision {
-	case gate.Allow:
+	case cedarpolicy.Allow:
 		run.Status.Phase = v1alpha1.PathRunSucceeded
 		run.Status.CurrentStep = "EvidenceSealed"
-		if err := r.ensureEvidence(ctx, &run); err != nil {
+		if err := r.ensureEvidence(ctx, run); err != nil {
 			return ctrl.Result{}, err
 		}
-	case gate.RequireApproval:
-		approval, err := r.ensureApproval(ctx, &run)
+	case cedarpolicy.RequireApproval:
+		approval, err := r.ensureApproval(ctx, run)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		run.Status.Phase = v1alpha1.PathRunWaitingApproval
 		run.Status.CurrentStep = "Approval"
 		run.Status.ApprovalRef = &v1alpha1.ResourceRef{Kind: "Approval", Name: approval.Name, Namespace: approval.Namespace, UID: string(approval.UID)}
-	case gate.Deny, gate.RejectWithFeedback:
+	case cedarpolicy.Deny, cedarpolicy.RejectWithFeedback:
 		run.Status.Phase = v1alpha1.PathRunFailed
 		run.Status.CurrentStep = "Gate"
-		if err := r.ensureEvidence(ctx, &run); err != nil {
+		if err := r.ensureEvidence(ctx, run); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	run.Status.ObservedGeneration = run.Generation
-	return ctrl.Result{}, r.Status().Update(ctx, &run)
+	return r.updatePathRunStatus(ctx, run, 0)
 }
 
 func (r *PathRunReconciler) ensureApproval(ctx context.Context, run *v1alpha1.PathRun) (*v1alpha1.Approval, error) {
@@ -160,16 +279,18 @@ func (r *PathRunReconciler) ensureApproval(ctx context.Context, run *v1alpha1.Pa
 		Spec: v1alpha1.ApprovalSpec{
 			PathRunRef:     v1alpha1.ResourceRef{Kind: "PathRun", Name: run.Name, Namespace: run.Namespace, UID: string(run.UID)},
 			Step:           "Approval",
-			ProposalDigest: run.Spec.Pinned.GoldenPathDigest,
+			ProposalDigest: lockedGoldenPathDigest(run),
 			RequestedBy:    run.Spec.AgentRef.Name,
 			Decision:       v1alpha1.ApprovalPending,
 		},
 	}
-	if err := r.Create(ctx, approval); err != nil && !errors.IsAlreadyExists(err) {
+	if err := r.Create(ctx, approval); err != nil && !kerrors.IsAlreadyExists(err) {
 		return nil, err
 	}
-	// Cache may lag right after Create; the constructed object is enough.
-	_ = r.Get(ctx, types.NamespacedName{Namespace: approval.Namespace, Name: approval.Name}, approval)
+	// Cache may lag right after Create; ignore only NotFound.
+	if err := r.Get(ctx, types.NamespacedName{Namespace: approval.Namespace, Name: approval.Name}, approval); err != nil && !kerrors.IsNotFound(err) {
+		return nil, err
+	}
 	return approval, nil
 }
 
@@ -191,7 +312,7 @@ func (r *PathRunReconciler) ensureEvidence(ctx context.Context, run *v1alpha1.Pa
 			PathRunRef: v1alpha1.ResourceRef{Kind: "PathRun", Name: run.Name, Namespace: run.Namespace, UID: string(run.UID)},
 		},
 	}
-	if err := r.Create(ctx, evidence); err != nil && !errors.IsAlreadyExists(err) {
+	if err := r.Create(ctx, evidence); err != nil && !kerrors.IsAlreadyExists(err) {
 		return err
 	}
 	run.Status.EvidenceRef = &v1alpha1.ResourceRef{Kind: "EvidenceBundle", Name: evidence.Name, Namespace: evidence.Namespace}
@@ -207,3 +328,12 @@ func (r *PathRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 func boolPtr(v bool) *bool { return &v }
+
+// lockedGoldenPathDigest returns the control-plane-locked GoldenPath digest
+// (empty until lockDigests has run).
+func lockedGoldenPathDigest(run *v1alpha1.PathRun) string {
+	if run.Status.Pinned == nil {
+		return ""
+	}
+	return run.Status.Pinned.GoldenPathDigest
+}

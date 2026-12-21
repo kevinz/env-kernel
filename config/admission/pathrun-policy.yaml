@@ -16,7 +16,8 @@
             "v1alpha1"
           ],
           "operations": [
-            "CREATE"
+            "CREATE",
+            "UPDATE"
           ],
           "resources": [
             "pathruns"
@@ -26,24 +27,32 @@
     },
     "validations": [
       {
-        "expression": "has(object.spec.goldenPathRef) && has(object.spec.goldenPathRef.name) && object.spec.goldenPathRef.name != ''",
+        "expression": "has(object.spec) && has(object.spec.goldenPathRef) && has(object.spec.goldenPathRef.name) && object.spec.goldenPathRef.name != ''",
         "message": "goldenPathRef.name is required"
       },
       {
-        "expression": "has(object.spec.agentRef) && has(object.spec.agentRef.name) && object.spec.agentRef.name != ''",
+        "expression": "has(object.spec) && has(object.spec.agentRef) && has(object.spec.agentRef.name) && object.spec.agentRef.name != ''",
         "message": "agentRef.name is required"
       },
       {
-        "expression": "has(object.spec.targetRef) && has(object.spec.targetRef.name) && object.spec.targetRef.name != ''",
+        "expression": "has(object.spec) && has(object.spec.targetRef) && has(object.spec.targetRef.name) && object.spec.targetRef.name != ''",
         "message": "targetRef.name is required"
       },
       {
-        "expression": "has(object.spec.dedupeKey) && object.spec.dedupeKey != ''",
+        "expression": "has(object.spec) && has(object.spec.dedupeKey) && object.spec.dedupeKey != ''",
         "message": "dedupeKey is required"
       },
       {
-        "expression": "has(object.spec.pinned) && has(object.spec.pinned.goldenPathDigest) && has(object.spec.pinned.policyDigest)",
-        "message": "golden path and policy digests must be pinned"
+        "expression": "!(has(object.spec) && has(object.spec.inputs) && ('toolTaskQueue' in object.spec.inputs || 'tool' in object.spec.inputs))",
+        "message": "inputs.toolTaskQueue/inputs.tool are not allowed: tool routing is resolved from the ToolAdapter registration (ADR-0005)"
+      },
+      {
+        "expression": "request.operation != 'UPDATE' || oldObject == null || (has(oldObject.spec) && has(object.spec) && oldObject.spec.all(k, k == 'suspended' || (k in object.spec && object.spec[k] == oldObject.spec[k])) && object.spec.all(k, k == 'suspended' || (k in oldObject.spec && object.spec[k] == oldObject.spec[k])))",
+        "message": "PathRun spec is immutable after creation except spec.suspended"
+      },
+      {
+        "expression": "request.operation != 'UPDATE' || oldObject == null || !(has(oldObject.status) && has(oldObject.status.phase) && oldObject.status.phase in ['Succeeded', 'Failed', 'Cancelled', 'Superseded']) || (has(oldObject.spec) && has(object.spec) && object.spec == oldObject.spec)",
+        "message": "terminal PathRun spec cannot be modified"
       }
     ]
   }
@@ -62,9 +71,12 @@
     ],
     "matchResources": {
       "namespaceSelector": {
-        "matchLabels": {
-          "envkernel.io/project": "payment"
-        }
+        "matchExpressions": [
+          {
+            "key": "envkernel.io/project",
+            "operator": "Exists"
+          }
+        ]
       }
     }
   }

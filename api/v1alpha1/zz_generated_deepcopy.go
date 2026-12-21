@@ -68,6 +68,16 @@ func (in *ToolGrantList) DeepCopyObject() runtime.Object {
 	deepCopyViaJSON(in, out)
 	return out
 }
+func (in *ToolAdapter) DeepCopyObject() runtime.Object {
+	out := &ToolAdapter{}
+	deepCopyViaJSON(in, out)
+	return out
+}
+func (in *ToolAdapterList) DeepCopyObject() runtime.Object {
+	out := &ToolAdapterList{}
+	deepCopyViaJSON(in, out)
+	return out
+}
 func (in *Approval) DeepCopyObject() runtime.Object {
 	out := &Approval{}
 	deepCopyViaJSON(in, out)

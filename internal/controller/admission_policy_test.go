@@ -1,0 +1,101 @@
+package controller
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+func TestPathRunAdmissionPolicyStructure(t *testing.T) {
+	path := filepath.Join("..", "..", "config", "admission", "pathrun-policy.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	docs := bytes.Split(raw, []byte("\n---\n"))
+	if len(docs) != 2 {
+		t.Fatalf("expected 2 YAML/JSON documents in %s, got %d", path, len(docs))
+	}
+
+	var policy admissionregistrationv1.ValidatingAdmissionPolicy
+	if err := json.Unmarshal(bytes.TrimSpace(docs[0]), &policy); err != nil {
+		t.Fatalf("unmarshal ValidatingAdmissionPolicy: %v", err)
+	}
+	var binding admissionregistrationv1.ValidatingAdmissionPolicyBinding
+	if err := json.Unmarshal(bytes.TrimSpace(docs[1]), &binding); err != nil {
+		t.Fatalf("unmarshal ValidatingAdmissionPolicyBinding: %v", err)
+	}
+
+	if policy.Spec.FailurePolicy == nil || *policy.Spec.FailurePolicy != admissionregistrationv1.Fail {
+		t.Fatalf("expected failurePolicy=Fail, got %v", policy.Spec.FailurePolicy)
+	}
+	if policy.Spec.MatchConstraints == nil || len(policy.Spec.MatchConstraints.ResourceRules) != 1 {
+		t.Fatalf("expected 1 resourceRule, got %+v", policy.Spec.MatchConstraints)
+	}
+	ops := map[admissionregistrationv1.OperationType]bool{}
+	for _, op := range policy.Spec.MatchConstraints.ResourceRules[0].Operations {
+		ops[op] = true
+	}
+	if !ops[admissionregistrationv1.Create] || !ops[admissionregistrationv1.Update] {
+		t.Fatalf("expected operations to include CREATE and UPDATE, got %v", policy.Spec.MatchConstraints.ResourceRules[0].Operations)
+	}
+
+	if binding.Spec.MatchResources == nil || binding.Spec.MatchResources.NamespaceSelector == nil {
+		t.Fatal("binding must declare matchResources.namespaceSelector")
+	}
+	sel := binding.Spec.MatchResources.NamespaceSelector
+	if len(sel.MatchLabels) != 0 {
+		t.Fatalf("expected empty matchLabels so all projects are covered, got %v", sel.MatchLabels)
+	}
+	foundExists := false
+	for _, expr := range sel.MatchExpressions {
+		if expr.Key == "envkernel.io/project" && expr.Operator == metav1.LabelSelectorOpExists {
+			foundExists = true
+		}
+	}
+	if !foundExists {
+		t.Fatalf("expected namespaceSelector Exists envkernel.io/project, got %+v", sel.MatchExpressions)
+	}
+
+	hasRoutingRejection := false
+	hasDigestRequirement := false
+	hasImmutableExceptSuspended := false
+	hasTerminalLock := false
+	for _, v := range policy.Spec.Validations {
+		if strings.Contains(v.Expression, "toolTaskQueue") && strings.Contains(v.Expression, "inputs") {
+			hasRoutingRejection = true
+		}
+		if strings.Contains(v.Expression, "goldenPathDigest") {
+			hasDigestRequirement = true
+		}
+		if strings.Contains(v.Expression, "request.operation != 'UPDATE'") && strings.Contains(v.Expression, "k == 'suspended'") {
+			hasImmutableExceptSuspended = true
+		}
+		if strings.Contains(v.Expression, "request.operation != 'UPDATE'") &&
+			strings.Contains(v.Expression, "Succeeded") &&
+			strings.Contains(v.Expression, "Failed") &&
+			strings.Contains(v.Expression, "Cancelled") &&
+			strings.Contains(v.Expression, "Superseded") &&
+			strings.Contains(v.Expression, "object.spec == oldObject.spec") {
+			hasTerminalLock = true
+		}
+	}
+	if !hasRoutingRejection {
+		t.Fatal("missing validation rejecting inputs.toolTaskQueue routing (ADR-0005 C1)")
+	}
+	if hasDigestRequirement {
+		t.Fatal("admission must not require submitter pinned digests; controller locks them (ADR-0005 C2)")
+	}
+	if !hasImmutableExceptSuspended {
+		t.Fatal("missing UPDATE validation enforcing spec immutability except suspended")
+	}
+	if !hasTerminalLock {
+		t.Fatal("missing UPDATE validation locking terminal PathRun spec")
+	}
+}

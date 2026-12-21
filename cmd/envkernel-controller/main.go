@@ -21,7 +21,6 @@ import (
 func main() {
 	demo := flag.Bool("demo", false, "run the in-memory mock demo instead of the controller manager")
 	temporalAddr := flag.String("temporal", "127.0.0.1:7233", "Temporal frontend address; empty disables workflow integration")
-	repoPath := flag.String("repo", "", "default git repo path for PathRun execution")
 	evidenceDir := flag.String("evidence", "", "default evidence directory")
 	flag.Parse()
 
@@ -31,10 +30,6 @@ func main() {
 			AgentRef:      v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
 			TargetRef:     v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
 			DedupeKey:     "demo:payment-prod:config-rollback",
-			Pinned: v1alpha1.PinnedDefinitions{
-				GoldenPathDigest: "sha256:demo-path",
-				PolicyDigest:     "sha256:demo-policy",
-			},
 		}
 		status, _, err := controller.ReconcileMock(spec, v1alpha1.PathRunStatus{}, v1alpha1.RiskHigh, "prod")
 		if err != nil {
@@ -63,10 +58,6 @@ func main() {
 	}
 	reconciler := &controller.PathRunReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}
 	home, _ := os.UserHomeDir()
-	reconciler.RepoPath = *repoPath
-	if reconciler.RepoPath == "" {
-		reconciler.RepoPath = filepath.Join(home, "envkernel-demo/payment-config")
-	}
 	reconciler.EvidenceDir = *evidenceDir
 	if reconciler.EvidenceDir == "" {
 		reconciler.EvidenceDir = filepath.Join(home, "envkernel-demo/evidence")

@@ -1,26 +1,265 @@
 package workflow
 
-import "testing"
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
 
-func TestParseLLMProposalValid(t *testing.T) {
-	raw := "```json\n{\"complete\":true,\"files\":[\"config/payment.yaml\"],\"target\":\"config/payment.yaml\",\"content\":\"timeout_ms: 3000\\nretries: 2\\nfeature_flag: stable\\n\",\"summary\":\"rollback\"}\n```"
-	p := parseLLMProposal(1, "openai:test", raw)
-	if !p.Complete || p.Target != "config/payment.yaml" || p.Digest == "" {
+	"envkernel.io/kernel/pkg/contract"
+)
+
+func sampleSpecInput() contract.Input {
+	return contract.Input{
+		Model: "test-model",
+		Prompt: contract.PromptBundle{
+			SystemPrompt: "Output JSON only.",
+			UserPrompt:   "Propose updating config/service.yaml.\nCurrent:\n{{context}}",
+			ContextFile:  "config/service.yaml",
+		},
+		Validation: contract.ValidationSpec{
+			RequiredTarget:     "config/service.yaml",
+			RequiredSubstrings: []string{"timeout_ms: 3000", "retries: 2", "feature_flag: stable"},
+		},
+	}
+}
+
+func TestParseAndValidateLLMProposalValid(t *testing.T) {
+	raw := "```json\n{\"complete\":true,\"files\":[\"config/service.yaml\"],\"target\":\"config/service.yaml\",\"content\":\"timeout_ms: 3000\\nretries: 2\\nfeature_flag: stable\\n\",\"summary\":\"rollback\"}\n```"
+	p := parseAndValidateLLMProposal(sampleSpecInput(), 1, "openai:test", raw, nil)
+	if !p.Complete || p.Target != "config/service.yaml" || p.Digest == "" {
 		t.Fatalf("unexpected proposal: %+v", p)
 	}
 }
 
-func TestParseLLMProposalGarbageIsIncomplete(t *testing.T) {
-	p := parseLLMProposal(1, "openai:test", "I think we should restart it")
-	if p.Complete {
-		t.Fatalf("garbage must be incomplete for gate feedback: %+v", p)
+func TestLLMParseAndValidationFailuresEnterCorrectionLoop(t *testing.T) {
+	in := sampleSpecInput()
+	cases := []struct {
+		name      string
+		raw       string
+		validator contract.ProposalValidator
+	}{
+		{
+			name: "garbage",
+			raw:  "I think we should restart it",
+		},
+		{
+			name: "invalid json",
+			raw:  `{"complete":true,`,
+		},
+		{
+			name: "missing required substring",
+			raw:  `{"complete":true,"files":["config/service.yaml"],"target":"config/service.yaml","content":"timeout_ms: 9999\n","summary":"x"}`,
+		},
+		{
+			name: "wrong target",
+			raw:  `{"complete":true,"files":["config/other.yaml"],"target":"config/other.yaml","content":"timeout_ms: 3000\nretries: 2\nfeature_flag: stable\n","summary":"x"}`,
+		},
+		{
+			name: "custom validator rejects",
+			raw:  `{"complete":true,"files":["config/service.yaml"],"target":"config/service.yaml","content":"timeout_ms: 3000\nretries: 2\nfeature_flag: stable\n","summary":"x"}`,
+			validator: func(_ contract.Input, _ contract.Proposal) error {
+				return errors.New("custom schema check failed")
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{{"message": map[string]string{"content": tc.raw}}},
+				})
+			}))
+			defer srv.Close()
+
+			reqIn := in
+			reqIn.AgentProvider = "openai"
+			reqIn.ModelEndpoint = srv.URL
+			act := Activities{HTTPClient: srv.Client(), ProposalValidator: tc.validator}
+			p, err := act.AgentProposal(context.Background(), reqIn, 1, "")
+			if err != nil {
+				t.Fatalf("parse/validation failure must return nil error for correction loop, got: %v", err)
+			}
+			if p.Complete {
+				t.Fatalf("expected incomplete proposal, got %+v", p)
+			}
+		})
 	}
 }
 
-func TestParseLLMProposalWrongContentIsIncomplete(t *testing.T) {
-	raw := `{"complete":true,"files":["config/payment.yaml"],"target":"config/payment.yaml","content":"timeout_ms: 9999\n","summary":"x"}`
-	p := parseLLMProposal(2, "openai:test", raw)
-	if p.Complete {
-		t.Fatalf("wrong rollback content must be incomplete: %+v", p)
+func TestLLMAuthorizationHeaderFromEnv(t *testing.T) {
+	const secretKey = "test-secret-key-never-leak"
+	t.Setenv("ENVKERNEL_LLM_API_KEY", secretKey)
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config/service.yaml")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, []byte("timeout_ms: 30000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotAuth string
+	var gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		if gotAuth != "Bearer "+secretKey {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]string{
+					"content": `{"complete":true,"files":["config/service.yaml"],"target":"config/service.yaml","content":"timeout_ms: 3000\nretries: 2\nfeature_flag: stable\n","summary":"ok"}`,
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	in := sampleSpecInput()
+	in.AgentProvider = "openai"
+	in.ModelEndpoint = srv.URL
+	in.Params = map[string]string{"targetDir": dir}
+
+	p, err := (Activities{HTTPClient: srv.Client()}).AgentProposal(context.Background(), in, 1, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotAuth != "Bearer "+secretKey {
+		t.Fatalf("expected Authorization header, got %q", gotAuth)
+	}
+	if strings.Contains(gotBody, secretKey) {
+		t.Fatal("API key must never be sent in the prompt body")
+	}
+	if !strings.Contains(gotBody, "timeout_ms: 30000") {
+		t.Fatalf("expected context file contents in prompt body, got %s", gotBody)
+	}
+	serialized, _ := json.Marshal(p)
+	if strings.Contains(string(serialized), secretKey) {
+		t.Fatal("API key must never appear in Proposal")
+	}
+	if !p.Complete || p.Source != "openai:test-model" {
+		t.Fatalf("unexpected proposal: %+v", p)
+	}
+}
+
+func TestLLMNoAuthHeaderWhenKeyUnset(t *testing.T) {
+	t.Setenv("ENVKERNEL_LLM_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]string{
+					"content": `{"complete":true,"files":["config/service.yaml"],"target":"config/service.yaml","content":"timeout_ms: 3000\nretries: 2\nfeature_flag: stable\n","summary":"ok"}`,
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	in := sampleSpecInput()
+	in.AgentProvider = "openai"
+	in.ModelEndpoint = srv.URL
+
+	if _, err := (Activities{HTTPClient: srv.Client()}).AgentProposal(context.Background(), in, 1, ""); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotAuth != "" {
+		t.Fatalf("expected empty Authorization header when key unset, got %q", gotAuth)
+	}
+}
+
+func TestLLMTransportErrorsReturnErrorForRetry(t *testing.T) {
+	t.Setenv("ENVKERNEL_LLM_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "http 500", status: http.StatusInternalServerError, body: "upstream error"},
+		{name: "http 401", status: http.StatusUnauthorized, body: "bad key"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, tc.body, tc.status)
+			}))
+			defer srv.Close()
+
+			in := sampleSpecInput()
+			in.AgentProvider = "openai"
+			in.ModelEndpoint = srv.URL
+			_, err := (Activities{HTTPClient: srv.Client()}).AgentProposal(context.Background(), in, 1, "")
+			if err == nil {
+				t.Fatalf("%s must return error for activity retry, not incomplete proposal", tc.name)
+			}
+		})
+	}
+
+	t.Run("unreachable endpoint", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		closedURL := srv.URL
+		srv.Close()
+
+		in := sampleSpecInput()
+		in.AgentProvider = "openai"
+		in.ModelEndpoint = closedURL
+		_, err := (Activities{HTTPClient: srv.Client()}).AgentProposal(context.Background(), in, 1, "")
+		if err == nil {
+			t.Fatal("unreachable endpoint must return error for activity retry")
+		}
+	})
+}
+
+func TestLLMGenericDatasetPath(t *testing.T) {
+	t.Setenv("ENVKERNEL_LLM_API_KEY", "dataset-key")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer dataset-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]string{
+					"content": `{"complete":true,"files":["data/orders_daily.csv"],"target":"data/orders_daily.csv","content":"date,orders,revenue\n2026-12-17,1204,98231.50\n","summary":"dedupe"}`,
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	in := contract.Input{
+		AgentProvider: "openai",
+		ModelEndpoint: srv.URL,
+		Model:         "dataset-model",
+		Prompt: contract.PromptBundle{
+			UserPrompt: "Deduplicate orders_daily.csv and return JSON.",
+		},
+		Validation: contract.ValidationSpec{
+			RequiredTarget:     "data/orders_daily.csv",
+			RequiredSubstrings: []string{"date,orders,revenue"},
+		},
+	}
+	p, err := (Activities{HTTPClient: srv.Client()}).AgentProposal(context.Background(), in, 1, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !p.Complete || p.Target != "data/orders_daily.csv" {
+		t.Fatalf("unexpected proposal: %+v", p)
 	}
 }

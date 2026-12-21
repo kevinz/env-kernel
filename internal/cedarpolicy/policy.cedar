@@ -2,6 +2,8 @@
 // Control-plane authorization remains Kubernetes RBAC; Cedar only evaluates
 // Principal + Action + Resource + Context for the residual runtime operation.
 
+@id("forbid-secrets")
+@reason("proposal touches secrets/**")
 forbid (
     principal,
     action == Action::"apply",
@@ -10,10 +12,16 @@ forbid (
     context.touchesSecrets == true
 };
 
+// Baseline permit is domain-free: any Project agent may apply to its
+// bound resource when the deterministic context checks pass. Projects
+// tighten this with their own policy packages (extension point); the
+// baseline itself must not accumulate per-project/domain permits.
+@id("permit-apply")
+@reason("apply permitted by baseline policy")
 permit (
-    principal == Agent::"payment-prod/sre-agent",
+    principal,
     action == Action::"apply",
-    resource == GitRepository::"payment-api-config"
+    resource
 ) when {
     context.touchesSecrets == false &&
     context.proposalComplete == true &&

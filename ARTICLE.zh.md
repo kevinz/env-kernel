@@ -56,7 +56,7 @@ metadata:
 
 平台管理员创建和治理 Project；应用与 SRE 团队在 Project 内部自治。这一条划清了平台与团队的边界：平台不替团队写每条 Golden Path（那是联邦制的，见后文），但 Project 的存在本身、基线策略、风险等级，不是团队或 Agent 能自助放宽的。
 
-内核里只有八个资源：`AgentDefinition`、`GoldenPath`、`PathRun`、`Trigger`、`ToolGrant`、`Approval`、`EvidenceBundle`、`ResourceBinding`。注意这里没有 Application、Database、Dataset 这类企业资源目录。那些是被引用的目标或绑定，不是内核拥有的 CRD。内核建模的是“Agent 如何在环境里行动”的契约，不是整个企业的资产台账。想把资产台账也建模进来的冲动，我在蚂蚁见过太多次，结局通常是模型永远追不上现实，最后没人信它。
+内核里只有九个资源：`AgentDefinition`、`GoldenPath`、`PathRun`、`Trigger`、`ToolGrant`、`ToolAdapter`、`Approval`、`EvidenceBundle`、`ResourceBinding`。（2026-12-21 更新：初版八资源，独立审计后按 ADR-0005 新增 `ToolAdapter` 注册契约，成为第九个；本文其余按初版叙述，现状以 README 为准。）注意这里没有 Application、Database、Dataset 这类企业资源目录。那些是被引用的目标或绑定，不是内核拥有的 CRD。内核建模的是“Agent 如何在环境里行动”的契约，不是整个企业的资产台账。想把资产台账也建模进来的冲动，我在蚂蚁见过太多次，结局通常是模型永远追不上现实，最后没人信它。
 
 ### 四种所有权形态：承认世界不理想
 

@@ -1,3 +1,7 @@
+// envkernel-demo is a legacy M2 direct-to-Temporal debug CLI that bypasses
+// the Kubernetes control plane (RBAC, Admission, and PathRun controller).
+// It is excluded from the default `make build` target. For the full
+// end-to-end governed flow, use `make demo` or scripts/demo-five-scenes.sh.
 package main
 
 import (
@@ -12,6 +16,7 @@ import (
 	"go.temporal.io/sdk/client"
 
 	"envkernel.io/kernel/internal/workflow"
+	"envkernel.io/kernel/pkg/contract"
 )
 
 func main() {
@@ -34,23 +39,44 @@ func main() {
 	case "start":
 		fs := flag.NewFlagSet("start", flag.ExitOnError)
 		id := fs.String("id", "", "pathrun id")
-		scenario := fs.String("scenario", "normal", "normal|secrets|correction")
-		repo := fs.String("repo", "", "git repo path")
+		targetDir := fs.String("target-dir", "", "target directory forwarded to tool adapter params")
+		toolQueue := fs.String("tool-queue", "", "tool adapter Temporal task queue")
+		principal := fs.String("principal", "", "Cedar principal identity (e.g. namespace/agent)")
+		resource := fs.String("resource", "", "Cedar resource name")
+		resourceKind := fs.String("resource-kind", "", "Cedar resource kind (e.g. GitRepository or Dataset)")
+		proposalTarget := fs.String("proposal-target", "", "structured proposal target path")
+		proposalContent := fs.String("proposal-content", "", "structured proposal content")
+		proposalSummary := fs.String("proposal-summary", "", "structured proposal summary")
+		incompleteAttempts := fs.Int("incomplete-attempts", 0, "mock incomplete attempts before complete proposal")
 		evidence := fs.String("evidence", "", "evidence dir")
 		wait := fs.Bool("wait", false, "wait for result")
 		_ = fs.Parse(os.Args[2:])
-		if *id == "" || *repo == "" {
-			fatal(fmt.Errorf("-id and -repo are required"))
+		if *id == "" || *targetDir == "" || *proposalTarget == "" {
+			fatal(fmt.Errorf("-id, -target-dir, and -proposal-target are required"))
+		}
+		if *principal == "" || *resource == "" || *resourceKind == "" {
+			fatal(fmt.Errorf("-principal, -resource, and -resource-kind are required (fail-closed Cedar evaluation)"))
 		}
 		if *evidence == "" {
 			*evidence = filepath.Join(os.TempDir(), "envkernel-evidence")
 		}
-		in := workflow.Input{
-			PathRunID: *id, Scenario: *scenario, RepoPath: *repo,
-			EvidenceDir: *evidence, Environment: "prod", Risk: "High",
+		in := contract.Input{
+			PathRunID:              *id,
+			EvidenceDir:            *evidence,
+			Environment:            "prod",
+			Risk:                   "High",
+			Principal:              *principal,
+			Resource:               *resource,
+			ResourceKind:           *resourceKind,
+			ToolTaskQueue:          *toolQueue,
+			Params:                 map[string]string{"targetDir": *targetDir},
+			ProposalTarget:         *proposalTarget,
+			ProposalContent:        *proposalContent,
+			ProposalSummary:        *proposalSummary,
+			MockIncompleteAttempts: *incompleteAttempts,
 		}
 		run, err := c.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
-			ID: "pathrun-" + *id, TaskQueue: workflow.TaskQueue,
+			ID: "pathrun-" + *id, TaskQueue: contract.TaskQueue,
 		}, workflow.PathRunWorkflow, in)
 		if err != nil {
 			fatal(err)
@@ -64,8 +90,8 @@ func main() {
 		id := fs.String("id", "", "pathrun id")
 		by := fs.String("by", "ben", "approver")
 		_ = fs.Parse(os.Args[2:])
-		if err := c.SignalWorkflow(ctx, "pathrun-"+*id, "", workflow.ApprovalSignal,
-			workflow.Approval{Approved: true, By: *by, Reason: "demo approval"}); err != nil {
+		if err := c.SignalWorkflow(ctx, "pathrun-"+*id, "", contract.ApprovalSignal,
+			contract.Approval{Approved: true, By: *by, Reason: "demo approval"}); err != nil {
 			fatal(err)
 		}
 		fmt.Println("approval signal sent")
@@ -73,11 +99,11 @@ func main() {
 		fs := flag.NewFlagSet("query", flag.ExitOnError)
 		id := fs.String("id", "", "pathrun id")
 		_ = fs.Parse(os.Args[2:])
-		resp, err := c.QueryWorkflow(ctx, "pathrun-"+*id, "", workflow.StatusQuery)
+		resp, err := c.QueryWorkflow(ctx, "pathrun-"+*id, "", contract.StatusQuery)
 		if err != nil {
 			fatal(err)
 		}
-		var st workflow.State
+		var st contract.State
 		if err := resp.Get(&st); err != nil {
 			fatal(err)
 		}
@@ -90,7 +116,7 @@ func main() {
 		run := c.GetWorkflow(ctx, "pathrun-"+*id, "")
 		ctx2, cancel := context.WithTimeout(ctx, *timeout)
 		defer cancel()
-		var out workflow.Output
+		var out contract.Output
 		if err := run.Get(ctx2, &out); err != nil {
 			fatal(err)
 		}
@@ -102,7 +128,7 @@ func main() {
 }
 
 func printResult(ctx context.Context, run client.WorkflowRun) {
-	var out workflow.Output
+	var out contract.Output
 	if err := run.Get(ctx, &out); err != nil {
 		fatal(err)
 	}

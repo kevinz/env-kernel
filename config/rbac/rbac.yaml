@@ -30,15 +30,6 @@
 }
 ---
 {
-  "apiVersion": "v1",
-  "kind": "ServiceAccount",
-  "metadata": {
-    "name": "envkernel-controller",
-    "namespace": "payment-prod"
-  }
-}
----
-{
   "apiVersion": "rbac.authorization.k8s.io/v1",
   "kind": "Role",
   "metadata": {
@@ -82,6 +73,19 @@
       "verbs": [
         "get",
         "use"
+      ]
+    },
+    {
+      "apiGroups": [
+        "envkernel.io"
+      ],
+      "resources": [
+        "tooladapters"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "watch"
       ]
     },
     {
@@ -156,83 +160,6 @@
 ---
 {
   "apiVersion": "rbac.authorization.k8s.io/v1",
-  "kind": "Role",
-  "metadata": {
-    "name": "envkernel-controller",
-    "namespace": "payment-prod"
-  },
-  "rules": [
-    {
-      "apiGroups": [
-        "envkernel.io"
-      ],
-      "resources": [
-        "agentdefinitions",
-        "goldenpaths",
-        "pathruns",
-        "triggers",
-        "toolgrants",
-        "approvals",
-        "evidencebundles",
-        "resourcebindings"
-      ],
-      "verbs": [
-        "get",
-        "list",
-        "watch"
-      ]
-    },
-    {
-      "apiGroups": [
-        "envkernel.io"
-      ],
-      "resources": [
-        "agentdefinitions/status",
-        "goldenpaths/status",
-        "pathruns/status",
-        "triggers/status",
-        "toolgrants/status",
-        "approvals/status",
-        "evidencebundles/status",
-        "resourcebindings/status"
-      ],
-      "verbs": [
-        "get",
-        "update",
-        "patch"
-      ]
-    },
-    {
-      "apiGroups": [
-        ""
-      ],
-      "resources": [
-        "events"
-      ],
-      "verbs": [
-        "create",
-        "patch"
-      ]
-    },
-    {
-      "apiGroups": [
-        "envkernel.io"
-      ],
-      "resources": [
-        "approvals",
-        "evidencebundles"
-      ],
-      "verbs": [
-        "create",
-        "update",
-        "patch"
-      ]
-    }
-  ]
-}
----
-{
-  "apiVersion": "rbac.authorization.k8s.io/v1",
   "kind": "RoleBinding",
   "metadata": {
     "name": "sre-agent",
@@ -248,27 +175,6 @@
   "roleRef": {
     "kind": "Role",
     "name": "envkernel-agent",
-    "apiGroup": "rbac.authorization.k8s.io"
-  }
-}
----
-{
-  "apiVersion": "rbac.authorization.k8s.io/v1",
-  "kind": "RoleBinding",
-  "metadata": {
-    "name": "envkernel-controller",
-    "namespace": "payment-prod"
-  },
-  "subjects": [
-    {
-      "kind": "ServiceAccount",
-      "name": "envkernel-controller",
-      "namespace": "payment-prod"
-    }
-  ],
-  "roleRef": {
-    "kind": "Role",
-    "name": "envkernel-controller",
     "apiGroup": "rbac.authorization.k8s.io"
   }
 }

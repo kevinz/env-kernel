@@ -1,14 +1,45 @@
 # env-kernel
 
-A small environment kernel for enterprise agents. Core contracts inside, everything else is an extension.
+How do you let enterprise agents change production systems without handing them broad credentials and a shell? `env-kernel` is a Kubernetes-native control plane (9 CRDs, a Go controller, Temporal for durable workflows, and embedded Cedar for policy checks) built to constrain that path.
 
-This repository implements the Agentic Platform Kernel thesis: agents should live inside an environment supplied by the platform, not on a blank machine with broad credentials and a prompt. The kernel is general across resource layers — DevOps resources today, business resources through the same ownership, gate, approval and evidence contracts; the first resident is an SRE Agent and the first slice is production config rollback.
+Instead of acting directly on infrastructure, an agent runs inside a **Project** (a Kubernetes Namespace that scopes ownership) and can only submit structured change proposals along a **Golden Path** (a versioned change contract). Each execution (**PathRun**) passes through a deterministic **Gate** that checks policy, pauses for human **Approval** on high-risk changes, hands execution to a separate tokenless **Executor** (a Temporal worker pod) that applies changes idempotently, and seals the audit trail into an **EvidenceBundle** (URI + digest). Run `make demo` to verify the full loop locally across five automated scenes on the built-in SRE config-rollback slice (`payment-prod`), then see [`examples/env-kernel-dataset/`](examples/env-kernel-dataset/) for a business-layer extension slice.
 
-The thesis: agents should not be given a blank machine, broad credentials, and a prompt. They should live inside a **Project** — one application system in one environment — where the platform supplies ownership, context, triggers, Golden Paths, permission boundaries, deterministic gates, durable execution, and evidence. The agent body is thin and replaceable; differentiation lies in the environment-supply layer.
+## Quickstart (out of the box)
+
+You only need a running Docker daemon, `bash`, and `curl` or `wget` (used only if `kubectl`, `k3d`, or `kind` is missing from `PATH`). The bootstrap script reuses any `kubectl`, `k3d`, or `kind` binaries already on `PATH`, downloads missing ones at pinned versions into `.tools/`, and writes a repo-local `.tools/kubeconfig` instead of touching your own kubeconfig.
+
+```bash
+git clone https://github.com/kevinz/env-kernel.git
+cd env-kernel
+make demo     # local cluster + in-cluster kernel + five narrated scenes
+make down     # delete the local cluster
+```
+
+`scripts/demo-five-scenes.sh` drives all five scenes end to end (patching `Approval` resources automatically to simulate a human approver). Each scene proves one governance property:
+
+1. **Normal rollback** — even the happy path runs through a governed contract, not ad-hoc shell access.
+2. **Over-privilege denied** — embedded Cedar blocks a proposal touching `secrets/` before it ever reaches approval or execution.
+3. **Gate feedback loop** — the Gate rejects an incomplete proposal with structured feedback, and the agent fixes and resubmits it (`attempt=2`).
+4. **Durable recovery** — killing the Executor (Temporal worker process) mid-approval does not lose state or duplicate work; after restart, the workflow finishes with a single operation commit.
+5. **Agent body swap** — switching the proposal source from mock to an OpenAI-compatible endpoint swaps only the agent body while the Golden Path, Gate, Approval, and Executor stay fixed.
+
+What `make demo` sets up under the hood:
+
+- **In-cluster topology:** Bootstraps a single-node `k3d` cluster (`k3s`, falling back to `ENVKERNEL_CLUSTER=kind` when needed) and applies the 9 CRDs, RBAC rules, admission policies, and the `payment-prod` sample Project. It then builds and imports container images to run Temporal (`auto-setup` + Postgres), the Go controller, the Executor (Temporal worker process), and `fake-model` inside the cluster.
+- **Identity & admission checks (`scripts/up.sh`):** Before any scene runs, startup assertions verify role and admission boundaries: the controller ServiceAccount can `get tooladapters` but cannot `get secrets`, the `sre-agent` ServiceAccount cannot `update approvals`, `get secrets`, or `create tooladapters`, and the Executor pod mounts no Kubernetes token (`automountServiceAccountToken: false`). Startup also confirms that Admission rejects both malformed `PathRun` objects and any `PathRun` carrying `inputs.toolTaskQueue`.
+- **Useful variations:** Run `./scripts/up.sh` to bootstrap the cluster only, `./scripts/demo-five-scenes.sh 1 3` to run selected scenes, or `KUBECONFIG=.tools/kubeconfig kubectl -n payment-prod get pathruns,approvals,evidencebundles` to inspect live resources.
+
+**Scene 5 real-model override:** By default, Scene 5 uses the in-cluster `fake-model` service so no GPU or API key is required. To test against a real model instead, point `MODEL_ENDPOINT` and `MODEL` at an OpenAI-compatible endpoint reachable from the Executor (Temporal worker) pod (when an API key is injected into the pod, `internal/workflow/llm.go` sends it as an `Authorization: Bearer` header; prompt and proposal validation come from the GoldenPath context bundle — a real authenticated endpoint is not part of the automated verification, see honest boundaries below):
+
+```bash
+MODEL_ENDPOINT=http://<host>:8080/v1 MODEL=qwen2.5-7b-instruct make demo
+```
+
+**First-run timing:** In a full cold start—cluster deleted, all env-kernel and third-party images removed, Docker build cache pruned, and `.tools/` cleared—an end-to-end run took **602s (~10 min)** with all five scenes passing; warm-cache runs take **~2–3 min**. Network downloads (k3d, k3s/Temporal/Postgres images, and Go modules) account for most cold-start time. Tool downloads resume automatically and fall back from `k3d` to `kind` if `k3d` cannot be fetched.
 
 ## Kernel scope
 
-The kernel contains only:
+The kernel behind that walkthrough is deliberately small. It contains only:
 
 1. Project / ownership resource model
 2. Golden Path and PathRun contracts
@@ -17,58 +48,99 @@ The kernel contains only:
 5. Durable execution
 6. Evidence
 
-Agent bodies, concrete tools, UI, model gateways, knowledge bases, and full observability platforms sit outside the kernel.
+Agent bodies, concrete tools, UI, model gateways, knowledge bases, and full observability platforms sit outside the kernel. Inside the cluster, the kernel expresses these boundaries through a fixed set of Kubernetes resources.
 
-## Resource model
+## Resource model (9 CRDs)
 
-API group: `envkernel.io/v1alpha1`
+All kernel resources belong to the `envkernel.io/v1alpha1` API group, and each **Project** maps to a Kubernetes Namespace. Authorization splits across three layers: Kubernetes RBAC guards control-plane access, Admission CEL validates required `PathRun` reference fields and rejects routing inputs, and embedded Cedar evaluates data-plane operations that leave the API server. At reconcile time, the controller verifies reference existence, kind, and same-Project membership (ADR-0005; `SubjectAccessReview` is not yet implemented).
 
-- `AgentDefinition`
-- `GoldenPath`
-- `PathRun`
-- `Trigger`
-- `ToolGrant`
-- `Approval`
-- `EvidenceBundle`
-- `ResourceBinding`
+| Resource | Job |
+|---|---|
+| `AgentDefinition` | Declares agent identity and swappable model config (mock or OpenAI-compatible endpoint) |
+| `GoldenPath` | Defines a versioned path contract: steps, risk, and definition/policy references (the controller computes and locks digests; submitters do not declare them) |
+| `PathRun` | Represents one execution of a `GoldenPath`; on first reconcile, the controller locks definition digests and ToolAdapter routing into status, which mirrors Temporal workflow state |
+| `Trigger` | Declares an event source for starting a `PathRun` (CRD shell only; reconciler not yet implemented) |
+| `ToolGrant` | Declares tool scope against bound resources, optionally referencing a `ToolAdapter` (runtime enforcement not yet implemented) |
+| `ToolAdapter` | Platform-managed tool registration contract: tool name, Temporal task-queue binding, schema references, risk, idempotency, and dry-run/verify/compensate declarations; the controller routes execution from here, never from submitter inputs |
+| `Approval` | Human decision as a resource; separation of duties is modelled here |
+| `EvidenceBundle` | References the sealed audit record (URI + digest) for a `PathRun` |
+| `ResourceBinding` | Registers an external target (Git repo, dataset, etc.) into the Project's ownership and risk model |
 
-A Project is implemented by a Kubernetes Namespace. Control-plane authorization uses Kubernetes RBAC, admission performs referential checks, and Cedar evaluates data-plane operations that leave the API server.
+How the demo verifies each of the six kernel capabilities:
 
-## Milestones
+| Capability | Verified by |
+|---|---|
+| Project / ownership model | `payment-prod` namespace; `up.sh` verifies Admission rejects a malformed `PathRun` |
+| Golden Path / PathRun contracts | Scenes 1–5 all run the same `config-rollback` path |
+| Identity / authz boundaries | `up.sh` checks controller SA cannot `get secrets`; `sre-agent` SA cannot `update approvals` or `get secrets` |
+| Deterministic gates | Scene 2 (Cedar deny), Scene 3 (`RejectWithFeedback`) |
+| Durable execution | Scene 4 (Executor (Temporal worker) killed mid-approval, single commit) |
+| Evidence | Every scene ends with a sealed `EvidenceBundle` digest |
 
-- **M1:** repository skeleton, CRDs, RBAC, admission policy, controller semantic skeleton, mock PathRun, controller-runtime reconcile against kind.
-- **M2 (verified 2026-12-17 on 5070 WSL):** Temporal durable execution, embedded Cedar data-plane authorization, real Git config-rollback vertical slice. Normal rollback, secrets-proposal denial, gate correction loop, and worker-kill recovery without duplicate commits were demonstrated against a Temporal dev server and local Git repositories.
-- **Controller↔Temporal + scene 5 (verified 2026-12-17 on 5070 WSL):** PathRun reconcile starts the Temporal workflow (ID `pathrun-<uid>`, reject-duplicate reuse), Approval CRD decisions are forwarded as signals, workflow state projects back to PathRun status, and EvidenceBundle status is sealed with URI+digest. The same Golden Path ran with the proposal source switched to a local Qwen2.5-7B OpenAI-compatible endpoint (structured JSON proposal; parse/validation failures become gate feedback) and back to the mock agent, both ending `Succeeded/EvidenceSealed` with a single rollback commit. Agent selection lives on `AgentDefinition.spec.provider/modelEndpoint/model`, overridable per PathRun via `spec.inputs`.
+Domain workflows plug in outside the kernel as extensions.
+
+## Extensions
+
+Core contracts stay inside the kernel; everything domain-specific ships as an extension. The first extension example moves to a business data workflow, proving that the same kernel contracts carry across resource layers:
+
+- [`examples/env-kernel-dataset/`](examples/env-kernel-dataset/) — runs a production dataset correction inside an `analytics-prod` Project. It binds a `Dataset` target via `ResourceBinding`, defines a `dataset-correction` `GoldenPath`, and dispatches work to its own Tool Adapter Executor (Temporal worker) listening on a separate Temporal task queue declared by its `ToolAdapter` registration (no Kubernetes token). It follows the exact same proposal → Cedar gate → approval → apply → verify → evidence chain as the SRE slice while keeping dataset domain logic outside the kernel. Run it after `make demo`/`./scripts/up.sh`:
+
+  ```bash
+  ./examples/env-kernel-dataset/run.sh
+  ```
+
+Extension rules: depend on kernel contracts only (never the reverse), register tools as `ToolAdapter` resources with schema/risk/idempotency/dry-run/verify/compensation declarations, keep domain concepts out of the kernel, and name extension projects `env-kernel-*`.
+
+With the target architecture and extension model in view, it is equally important to be explicit about what this POC verifies end to end today versus what remains unimplemented.
+
+## Current scope & honest boundaries
+
+This repository is an evolving POC. As part of publishing honest boundaries, the table below maps what is verified end-to-end against what is **not yet implemented**:
+
+| Verified end-to-end | Not yet implemented / honest boundaries |
+|---|---|
+| Single-command `make demo` bootstraps a local `k3d`/`kind` cluster and runs all 5 scenes in-cluster with a dedicated controller SA and tokenless Executor (Temporal worker). | **`GoldenPath.spec.steps` is not interpreted:** workflow execution order is hardcoded in Go (`PathRunWorkflow`); the controller reads the Tool step only to resolve its `ToolAdapter`; step DSL interpretation is future work. |
+| `PathRun` reconcile resolves same-Project references (`GoldenPath`/`AgentDefinition`/`ResourceBinding`/`ToolAdapter`), locks control-plane digests + routing into `status.pinned`/`status.toolTaskQueue`, starts Temporal workflow (`pathrun-<uid>`), forwards `Approval` decisions as signals, projects status back, and seals `EvidenceBundle` (URI + digest). Missing/cross-Project references fail the `PathRun` with an `EvidenceBundle` record before any workflow starts. | **Digest locking level (ADR-0005):** `status.pinned` digests are SHA-256 over the in-cluster `GoldenPath` spec + prompt/validator annotations and over the `policyRef` + embedded Cedar baseline; submitter `spec.pinned` is deprecated and ignored (disagreement recorded in a `DigestLocked` condition). External Git objects behind the references are **not** fetched or hashed yet, so changing an external definition file under an unchanged reference would not change the digest. |
+| Embedded Cedar evaluates data-plane proposals (`secrets/**` forbid, high-risk prod `RequireApproval`, incomplete proposal `RejectWithFeedback`). | **`Trigger` and `ToolGrant` are CRD shells only:** no reconciler or runtime enforcement exists yet. |
+| Scene 4 kills and restarts the Executor (Temporal worker) mid-approval and verifies a single operation commit. | **Compensation and uncertain-outcome escalation are not implemented:** `Verify` failure marks `PathRun` `Failed`. |
+| Scene 5 switches proposal source between `mock` and `fake-model` (and previously against a local unauthenticated Qwen2.5-7B endpoint) on the same `config-rollback` path. | **`dedupeKey` deduplication and single-active-`PathRun` enforcement are not implemented.** |
+| `examples/env-kernel-dataset/` runs a business-layer dataset correction through the same Gate/Approval/Evidence lifecycle with a separate Executor task queue. | **Self-approval prevention & `Approval` immutability are not enforced in code or Admission:** demo scripts patch `Approval` as cluster-admin with a synthetic `decidedBy`. |
+| `up.sh` asserts controller SA `get secrets=no`/`get tooladapters=yes`, `sre-agent` SA `update approvals=no`, `get secrets=no`, `create tooladapters=no`, malformed `PathRun` Admission denial, and `inputs.toolTaskQueue` Admission denial. Demo/dataset scripts assert controller-locked `status.pinned` digest and `ToolAdapter`-resolved queue on every run. | **Admission CEL boundary (ADR-0005):** CEL validates reference-field shape, rejects routing inputs, and enforces spec immutability except `suspended` on every Project namespace; it cannot look up other objects, so reference existence/kind/same-Project checks run in the controller (no admission webhook), and `SubjectAccessReview` is not yet implemented. `ToolAdapter` schema references are declarations — proposals are not yet validated against them. |
+| Unit tests cover Gate, Cedar policy, workflow activities, LLM parsing, reference resolution, digest locking, and routing-input scrubbing (`make test`); `make verify` runs vet/test for both modules plus the five scenes and the dataset extension. | **Real-model path is demo-grade:** the LLM client sends an API-key `Authorization` header when a key is injected into the Executor pod and takes prompt/validation from the GoldenPath context bundle, but scene 5 defaults to in-cluster `fake-model`; a real authenticated endpoint is not part of the automated verification. |
+| | **Demo topology & targets:** single-replica Temporal `auto-setup` + Postgres with **no volume** (writes to container layer; lost on Pod restart); simulated Git/CSV targets on cluster volumes (no real production systems or Credential Broker); runs on a full `k3s`/`kind` node (API-server-only is future work); tested on Linux/WSL2 `amd64` only (`macOS`/`arm64` untested). |
+| | **ToolGrant/Trigger enforcement pending:** both remain declarative; grant expiry/scope and trigger reconciliation are future work, as is compensation on verify failure. |
+
+The independent read-only audit report ([`AGY-AUDIT-2026-12-19.md`](AGY-AUDIT-2026-12-19.md)) and prioritized remediation queue ([`FIX-QUEUE.md`](FIX-QUEUE.md)) are published in this repository as part of its honest boundaries. P0/P1 align disclosures, startup assertions, and the kernel/extension boundary; P2 (ToolAdapter registration, digest locking, controller reference checks) is recorded in [`docs/adr/0005-tooladapter-registration-digest-locking-reference-checks.md`](docs/adr/0005-tooladapter-registration-digest-locking-reference-checks.md); remaining items stay openly tracked in the queue.
 
 ## Demo acceptance
 
-1. Normal config rollback succeeds.
-2. Over-privileged proposal is denied.
-3. Gate rejects with feedback and the agent corrects the proposal.
-4. Worker is killed and the PathRun recovers without duplicate side effects.
-5. Agent/model body is replaced while the Golden Path remains unchanged.
+A passing `make demo` run verifies five outcomes:
+
+1. A normal config rollback succeeds through the governed path.
+2. Cedar denies an over-privileged proposal before execution.
+3. The Gate rejects an incomplete proposal with feedback, and the agent corrects it.
+4. A PathRun recovers after its Executor (Temporal worker) is killed, with no duplicate side effects.
+5. Swapping the agent or model body leaves the Golden Path unchanged.
 
 ## Development
 
 ```bash
-make test
-make demo        # in-memory mock PathRun
-make build       # controller + worker + demo binaries
+make test        # unit tests (gate, Cedar policy, workflow, controller resolution/locking)
+make verify      # vet/test (root + dataset) -> five-scene demo -> dataset extension
+make vet
+make build       # controller + worker + demo + fake-model binaries
+make images      # docker images for controller / worker / fake-model
+make mock-demo   # in-memory mock PathRun, no cluster
 ```
 
-M2 demo (Temporal dev server on 127.0.0.1:7233):
+## Documentation
 
-```bash
-temporal server start-dev --ip 127.0.0.1 --port 7233 --ui-port 8233
-./scripts/setup-demo-git.sh ~/envkernel-demo/payment-config
-go run ./cmd/envkernel-worker &
-go run ./cmd/envkernel-demo start -id normal-1 -scenario normal -repo ~/envkernel-demo/payment-config
-go run ./cmd/envkernel-demo query -id normal-1
-go run ./cmd/envkernel-demo approve -id normal-1
-go run ./cmd/envkernel-demo result -id normal-1
-```
-
-See `ALIGNMENT.md`, `GLOSSARY.md`, `DESIGN.md`, and `docs/adr/` for the locked decisions behind this skeleton.
+- [`DEMO.md`](DEMO.md) — scene-by-scene narration (Chinese)
+- [`AGY-AUDIT-2026-12-19.md`](AGY-AUDIT-2026-12-19.md) — independent read-only audit report
+- [`FIX-QUEUE.md`](FIX-QUEUE.md) — prioritized remediation queue (P0–P3)
+- [`ALIGNMENT.md`](ALIGNMENT.md) & [`docs/adr/`](docs/adr/) — locked architecture decisions
+- [`GLOSSARY.md`](GLOSSARY.md) — canonical kernel terminology
+- [`DESIGN.md`](DESIGN.md) — v0.2 historical draft (code in `api/v1alpha1/` is authoritative)
 
 ## License
 

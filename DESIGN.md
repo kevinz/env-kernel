@@ -1,10 +1,12 @@
 # Agentic Platform Kernel POC 设计稿
 
-- 状态：Draft v0.2（M1 实施规格）
+- 状态：历史草稿（v0.2，M1 实施规格；以当前代码为准）
 - 日期：2026-12-17
 - 定位：环境为中心、Agent 居住其中的平台内核 POC
 - 第一个住户：SRE Agent
 - 核心组件：Kubernetes API Server / CRD / Controller + Temporal + Git + Policy + Evidence
+
+> **文档状态说明**：本文是 M1 阶段的 v0.2 历史设计草稿，仅供理解演进脉络。随着实现推进，部分概念与字段已与本文发生漂移（包括但不限于 `PathRun` phase 枚举、`Approval` 字段结构、`Project` Namespace 标签 `envkernel.io/project|environment|risk`、Gate 决策 `RequireApproval`、`EvidenceBundle.status.uri`）。**所有 phase、标签、字段定义均以 [`api/v1alpha1/types.go`](api/v1alpha1/types.go) 及当前代码为准**；当前已实证范围与诚实边界请看 [`README.md`](README.md) 与 [`DEMO.md`](DEMO.md)。
 
 ## 1. 一句话定义
 

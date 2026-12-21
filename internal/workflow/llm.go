@@ -11,14 +11,21 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"envkernel.io/kernel/pkg/contract"
 )
+
+const defaultSystemPrompt = "You are an agent inside a governed Golden Path. Propose a structured change as a single JSON object with fields complete, files, target, content, and summary. Output JSON only; you never execute."
 
 // AgentProposal is the replaceable agent body. The Golden Path contract is the
 // structured Proposal; whether it comes from the mock or a real model endpoint
-// is an AgentDefinition choice, not a path change. Parse/validation failures
-// return an incomplete proposal so Cedar/Gate maps them to
-// RejectWithFeedback and the workflow correction loop feeds the reason back.
-func (a Activities) AgentProposal(ctx context.Context, in Input, attempt int, feedback string) (Proposal, error) {
+// is an AgentDefinition choice, not a path change.
+//
+// Transport/HTTP/config failures return a non-nil error so Temporal retries
+// the activity. Only model output parse/validation failures return an
+// incomplete proposal so Cedar/Gate maps them to RejectWithFeedback and the
+// workflow correction loop feeds the reason back.
+func (a Activities) AgentProposal(ctx context.Context, in contract.Input, attempt int, feedback string) (contract.Proposal, error) {
 	if in.AgentProvider == "openai" {
 		return a.llmProposal(ctx, in, attempt, feedback)
 	}
@@ -37,36 +44,45 @@ type llmProposalJSON struct {
 	Summary  string   `json:"summary"`
 }
 
-func incompleteProposal(attempt int, source, reason string) Proposal {
-	return Proposal{
+func incompleteProposal(attempt int, defaultTarget, source, reason string) contract.Proposal {
+	var files []string
+	if defaultTarget != "" {
+		files = []string{defaultTarget}
+	}
+	return contract.Proposal{
 		Attempt:  attempt,
 		Complete: false,
-		Files:    []string{"config/payment.yaml"},
-		Target:   "config/payment.yaml",
+		Files:    files,
+		Target:   defaultTarget,
 		Summary:  reason,
 		Digest:   digest(reason),
 		Source:   source,
 	}
 }
 
-// parseLLMProposal extracts and validates the structured proposal. Anything
-// unusable becomes an incomplete proposal (gate feedback), never free text
-// entering the execution chain.
-func parseLLMProposal(attempt int, source, raw string) Proposal {
+// parseAndValidateLLMProposal extracts and validates the structured proposal
+// using the caller-injected ValidationSpec and optional ProposalValidator.
+// Anything unusable becomes an incomplete proposal (gate feedback), never
+// free text entering the execution chain.
+func parseAndValidateLLMProposal(in contract.Input, attempt int, source, raw string, validator contract.ProposalValidator) contract.Proposal {
+	defaultTarget := in.Validation.RequiredTarget
+	if defaultTarget == "" {
+		defaultTarget = in.ProposalTarget
+	}
 	start := strings.Index(raw, "{")
 	end := strings.LastIndex(raw, "}")
 	if start < 0 || end <= start {
-		return incompleteProposal(attempt, source, "model output was not a JSON proposal object; return JSON only")
+		return incompleteProposal(attempt, defaultTarget, source, "model output was not a JSON proposal object; return JSON only")
 	}
 	var parsed llmProposalJSON
 	if err := json.Unmarshal([]byte(raw[start:end+1]), &parsed); err != nil {
-		return incompleteProposal(attempt, source, "model JSON proposal did not parse: "+err.Error())
+		return incompleteProposal(attempt, defaultTarget, source, "model JSON proposal did not parse: "+err.Error())
 	}
 	content := parsed.Content
 	if content != "" && !strings.HasSuffix(content, "\n") {
 		content += "\n"
 	}
-	p := Proposal{
+	p := contract.Proposal{
 		Attempt:  attempt,
 		Complete: parsed.Complete,
 		Files:    parsed.Files,
@@ -78,77 +94,154 @@ func parseLLMProposal(attempt int, source, raw string) Proposal {
 	if len(p.Files) == 0 && p.Target != "" {
 		p.Files = []string{p.Target}
 	}
-	// Deterministic completeness check: the rollback target content must be
-	// the last-known-good values from the context bundle.
 	if p.Complete {
-		for _, want := range []string{"timeout_ms: 3000", "retries: 2", "feature_flag: stable"} {
+		if p.Target == "" || len(p.Files) == 0 {
+			return incompleteProposal(attempt, defaultTarget, source, "proposal missing target/files")
+		}
+		if p.Content == "" {
+			return incompleteProposal(attempt, defaultTarget, source, "proposal missing content")
+		}
+		if in.Validation.RequiredTarget != "" && p.Target != in.Validation.RequiredTarget {
+			return incompleteProposal(attempt, defaultTarget, source,
+				fmt.Sprintf("proposal target %q does not match required target %q", p.Target, in.Validation.RequiredTarget))
+		}
+		for _, want := range in.Validation.RequiredSubstrings {
 			if !strings.Contains(p.Content, want) {
-				return incompleteProposal(attempt, source,
-					"proposal content missing required rollback line: "+want)
+				return incompleteProposal(attempt, defaultTarget, source,
+					"proposal content missing required substring: "+want)
 			}
 		}
-		if p.Target == "" || len(p.Files) == 0 {
-			return incompleteProposal(attempt, source, "proposal missing target/files")
+		if validator != nil {
+			if err := validator(in, p); err != nil {
+				return incompleteProposal(attempt, defaultTarget, source, err.Error())
+			}
 		}
 	}
 	p.Digest = digest(p.Target + p.Content)
 	return p
 }
 
-func (Activities) llmProposal(ctx context.Context, in Input, attempt int, feedback string) (Proposal, error) {
+// resolveAPIKey reads the LLM credential from the executor environment only.
+// The key is never placed in prompts, proposals, evidence, or error strings.
+func (a Activities) resolveAPIKey() string {
+	if a.APIKey != "" {
+		return a.APIKey
+	}
+	if v := os.Getenv("ENVKERNEL_LLM_API_KEY"); v != "" {
+		return v
+	}
+	return os.Getenv("OPENAI_API_KEY")
+}
+
+// readContextState loads optional current-state text for prompt substitution.
+// Relative paths are confined to params["targetDir"]. Read failures are
+// ignored gracefully because extension volumes may only be mounted on the
+// extension worker pod.
+func readContextState(params map[string]string, contextFile string) string {
+	if params["contextContent"] != "" {
+		return params["contextContent"]
+	}
+	if contextFile == "" {
+		return ""
+	}
+	path := contextFile
+	if !filepath.IsAbs(contextFile) {
+		targetDir := params["targetDir"]
+		if targetDir == "" {
+			return ""
+		}
+		absBase, err := filepath.Abs(targetDir)
+		if err != nil {
+			return ""
+		}
+		absTarget, err := filepath.Abs(filepath.Join(absBase, contextFile))
+		if err != nil {
+			return ""
+		}
+		rel, err := filepath.Rel(absBase, absTarget)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return ""
+		}
+		path = absTarget
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func (a Activities) llmProposal(ctx context.Context, in contract.Input, attempt int, feedback string) (contract.Proposal, error) {
 	endpoint := strings.TrimSuffix(in.ModelEndpoint, "/")
+	if endpoint == "" {
+		return contract.Proposal{}, fmt.Errorf("llm model endpoint not configured")
+	}
 	model := in.Model
 	if model == "" {
-		model = "qwen2.5-7b-instruct"
+		return contract.Proposal{}, fmt.Errorf("llm model not configured")
+	}
+	if strings.TrimSpace(in.Prompt.UserPrompt) == "" {
+		return contract.Proposal{}, fmt.Errorf("llm prompt.userPrompt not configured")
 	}
 	source := "openai:" + model
-	if endpoint == "" {
-		return incompleteProposal(attempt, source, "model endpoint not configured"), nil
-	}
 
-	current := ""
-	if data, err := os.ReadFile(filepath.Join(in.RepoPath, "config/payment.yaml")); err == nil {
-		current = string(data)
+	systemPrompt := in.Prompt.SystemPrompt
+	if strings.TrimSpace(systemPrompt) == "" {
+		systemPrompt = defaultSystemPrompt
 	}
-	user := fmt.Sprintf(`Incident: payment-prod latency SLO breached after a config change.
-Current config/payment.yaml:
-%s
-Last known good values: timeout_ms 3000, retries 2, feature_flag stable.
-Propose rolling back ONLY config/payment.yaml to the last known good values.
-Return ONLY a JSON object, no markdown, with fields:
-{"complete":true,"files":["config/payment.yaml"],"target":"config/payment.yaml","content":"<full file content>","summary":"<one line>"}`, current)
+	userPrompt := in.Prompt.UserPrompt
+	if current := readContextState(in.Params, in.Prompt.ContextFile); current != "" {
+		if strings.Contains(userPrompt, "{{context}}") {
+			userPrompt = strings.ReplaceAll(userPrompt, "{{context}}", current)
+		} else {
+			label := in.Prompt.ContextFile
+			if label == "" {
+				label = "context"
+			}
+			userPrompt += "\nCurrent " + label + ":\n" + current
+		}
+	}
 	if feedback != "" {
-		user += "\nGate feedback on your previous proposal: " + feedback +
+		userPrompt += "\nGate feedback on your previous proposal: " + feedback +
 			"\nFix it and return the corrected JSON object only."
 	}
 
-	body, _ := json.Marshal(map[string]any{
+	body, err := json.Marshal(map[string]any{
 		"model":       model,
 		"temperature": 0,
 		"messages": []map[string]string{
-			{"role": "system", "content": "You are an SRE agent inside a governed Golden Path. You only propose structured JSON; you never execute. Output JSON only."},
-			{"role": "user", "content": user},
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": userPrompt},
 		},
 	})
+	if err != nil {
+		return contract.Proposal{}, fmt.Errorf("marshal llm request: %w", err)
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return Proposal{}, err
+		return contract.Proposal{}, fmt.Errorf("build llm request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	if apiKey := a.resolveAPIKey(); apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	httpClient := a.HTTPClient
+	if httpClient == nil {
+		httpClient = http.DefaultClient
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
-		return incompleteProposal(attempt, source, "model endpoint unreachable: "+err.Error()), nil
+		return contract.Proposal{}, fmt.Errorf("llm transport error: %w", err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return Proposal{}, err
+		return contract.Proposal{}, fmt.Errorf("read llm response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return incompleteProposal(attempt, source,
-			fmt.Sprintf("model endpoint status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))), nil
+		return contract.Proposal{}, fmt.Errorf("llm endpoint status %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 	var chat struct {
 		Choices []struct {
@@ -157,8 +250,15 @@ Return ONLY a JSON object, no markdown, with fields:
 			} `json:"message"`
 		} `json:"choices"`
 	}
-	if err := json.Unmarshal(data, &chat); err != nil || len(chat.Choices) == 0 {
-		return incompleteProposal(attempt, source, "model response had no choices"), nil
+	if err := json.Unmarshal(data, &chat); err != nil {
+		return contract.Proposal{}, fmt.Errorf("decode llm response: %w", err)
 	}
-	return parseLLMProposal(attempt, source, chat.Choices[0].Message.Content), nil
+	defaultTarget := in.Validation.RequiredTarget
+	if defaultTarget == "" {
+		defaultTarget = in.ProposalTarget
+	}
+	if len(chat.Choices) == 0 {
+		return incompleteProposal(attempt, defaultTarget, source, "model response had no choices"), nil
+	}
+	return parseAndValidateLLMProposal(in, attempt, source, chat.Choices[0].Message.Content, a.ProposalValidator), nil
 }

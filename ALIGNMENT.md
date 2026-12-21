@@ -1,7 +1,7 @@
 # Agentic Platform Kernel — Shared Understanding
 
 Date: 2026-12-17
-Status: Grilling rounds 1–4 accepted and shared understanding confirmed by Ben on 2026-12-17. M1 verified on kind; M2 Temporal + Cedar + Git rollback verified on 5070 WSL on 2026-12-17 (normal, secrets-denied, correction, worker-kill recovery). Controller↔Temporal integration and scene 5 agent/model replacement (mock ↔ local Qwen2.5-7B, same Golden Path) verified 2026-12-17; all five demo scenes now demonstrated.
+Status: Grilling rounds 1–4 accepted and shared understanding confirmed by Ben on 2026-12-17. M1 verified on kind; M2 Temporal + Cedar + Git rollback verified on 5070 WSL on 2026-12-17 (normal, secrets-denied, correction, worker-kill recovery). Controller↔Temporal integration and scene 5 agent/model replacement (mock ↔ local Qwen2.5-7B, same Golden Path) verified 2026-12-17; all five demo scenes now demonstrated. M3 out-of-the-box verified 2026-12-18 on 5070 WSL: from a clean state (old cluster/processes deleted), one command `make demo` bootstrapped a k3d cluster (k3d v5.9.0, k3s v1.35.5; kind fallback), deployed Temporal/controller/worker/fake-model in-cluster with a dedicated least-privilege controller ServiceAccount (verified cannot get secrets) and a tokenless worker, and passed all five scenes in 2m20s with host images cached. Scene 5 defaults to an in-cluster OpenAI-compatible fake-model (no GPU/key); real-model endpoint is an env override.
 
 ## Thesis
 

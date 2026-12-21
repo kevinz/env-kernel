@@ -114,6 +114,10 @@ func (p PathRunPhase) Terminal() bool {
 	}
 }
 
+// PinnedDefinitions are the definition digests locked by the control plane
+// into PathRun.status.pinned at first reconcile (ADR-0005 C2). The same
+// struct may appear in spec.pinned from older clients; that copy is
+// deprecated, ignored, and never trusted.
 type PinnedDefinitions struct {
 	GoldenPathDigest string   `json:"goldenPathDigest"`
 	PolicyDigest     string   `json:"policyDigest"`
@@ -129,17 +133,27 @@ type PathRunSpec struct {
 	TriggerRef    *ResourceRef      `json:"triggerRef,omitempty"`
 	DedupeKey     string            `json:"dedupeKey"`
 	Inputs        map[string]string `json:"inputs,omitempty"`
-	Pinned        PinnedDefinitions `json:"pinned"`
-	Supersedes    string            `json:"supersedes,omitempty"`
-	Suspended     bool              `json:"suspended,omitempty"`
+	// Deprecated: submitter-supplied digests are ignored. The controller
+	// computes and locks digests into Status.Pinned (ADR-0005 C2).
+	Pinned     *PinnedDefinitions `json:"pinned,omitempty"`
+	Supersedes string             `json:"supersedes,omitempty"`
+	Suspended  bool               `json:"suspended,omitempty"`
 }
 
 type PathRunStatus struct {
-	Phase              PathRunPhase `json:"phase,omitempty"`
-	WorkflowID         string       `json:"workflowID,omitempty"`
-	CurrentStep        string       `json:"currentStep,omitempty"`
-	ApprovalRef        *ResourceRef `json:"approvalRef,omitempty"`
-	EvidenceRef        *ResourceRef `json:"evidenceRef,omitempty"`
+	Phase       PathRunPhase `json:"phase,omitempty"`
+	WorkflowID  string       `json:"workflowID,omitempty"`
+	CurrentStep string       `json:"currentStep,omitempty"`
+	ApprovalRef *ResourceRef `json:"approvalRef,omitempty"`
+	EvidenceRef *ResourceRef `json:"evidenceRef,omitempty"`
+	// Pinned holds the control-plane-locked definition digests, written
+	// once by the controller before the workflow starts (ADR-0005 C2).
+	Pinned *PinnedDefinitions `json:"pinned,omitempty"`
+	// ToolAdapterRef and ToolTaskQueue record the registration the
+	// controller resolved for the GoldenPath Tool step (ADR-0005 C1).
+	// Routing comes from the ToolAdapter, never from submitter inputs.
+	ToolAdapterRef     *ResourceRef `json:"toolAdapterRef,omitempty"`
+	ToolTaskQueue      string       `json:"toolTaskQueue,omitempty"`
 	ObservedGeneration int64        `json:"observedGeneration,omitempty"`
 	Conditions         []Condition  `json:"conditions,omitempty"`
 }
@@ -162,15 +176,57 @@ type TriggerStatus struct {
 type ToolGrantSpec struct {
 	SubjectRef ResourceRef `json:"subjectRef"`
 	Tool       string      `json:"tool"`
-	TargetRef  ResourceRef `json:"targetRef"`
-	Actions    []string    `json:"actions"`
-	MaxRisk    RiskLevel   `json:"maxRisk"`
-	ExpiresAt  string      `json:"expiresAt,omitempty"`
+	// ToolAdapterRef optionally binds the grant to a ToolAdapter
+	// registration in the same Project (ADR-0005 C1).
+	ToolAdapterRef *ResourceRef `json:"toolAdapterRef,omitempty"`
+	TargetRef      ResourceRef  `json:"targetRef"`
+	Actions        []string     `json:"actions"`
+	MaxRisk        RiskLevel    `json:"maxRisk"`
+	ExpiresAt      string       `json:"expiresAt,omitempty"`
 }
 
 type ToolGrantStatus struct {
 	Active     bool        `json:"active,omitempty"`
 	Conditions []Condition `json:"conditions,omitempty"`
+}
+
+// CapabilityDeclaration states whether a tool adapter supports one part of
+// the registration contract (dry-run / verify / compensate) and, when it
+// does, which activity implements it. Unsupported capabilities must be
+// declared explicitly rather than omitted silently.
+type CapabilityDeclaration struct {
+	Supported bool   `json:"supported"`
+	Activity  string `json:"activity,omitempty"`
+	Notes     string `json:"notes,omitempty"`
+}
+
+// ToolAdapterSpec is the platform-managed registration contract for one
+// concrete tool executor (ADR-0005 C1, the ninth kernel resource). The
+// controller resolves a GoldenPath Tool step to a ToolAdapter in the same
+// Project and routes execution to TaskQueue; submitters cannot choose
+// routing through PathRun inputs.
+type ToolAdapterSpec struct {
+	// Tool is the tool name a GoldenPath Tool step references.
+	Tool string `json:"tool"`
+	// TaskQueue is the Temporal task queue the adapter's executor polls.
+	TaskQueue string `json:"taskQueue"`
+	// InputSchemaRef / OutputSchemaRef reference the proposal/result
+	// schemas (declarations; kernel-side schema validation is future work).
+	InputSchemaRef  *GitRef   `json:"inputSchemaRef,omitempty"`
+	OutputSchemaRef *GitRef   `json:"outputSchemaRef,omitempty"`
+	Risk            RiskLevel `json:"risk"`
+	// Idempotency declares the deduplication contract, e.g.
+	// "operation-id: PathRunID + proposal digest".
+	Idempotency string                `json:"idempotency"`
+	DryRun      CapabilityDeclaration `json:"dryRun"`
+	Verify      CapabilityDeclaration `json:"verify"`
+	Compensate  CapabilityDeclaration `json:"compensate"`
+}
+
+type ToolAdapterStatus struct {
+	ObservedGeneration int64       `json:"observedGeneration,omitempty"`
+	Ready              bool        `json:"ready,omitempty"`
+	Conditions         []Condition `json:"conditions,omitempty"`
 }
 
 type ApprovalDecision string
@@ -290,6 +346,18 @@ type ToolGrantList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []ToolGrant `json:"items"`
+}
+
+type ToolAdapter struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              ToolAdapterSpec   `json:"spec,omitempty"`
+	Status            ToolAdapterStatus `json:"status,omitempty"`
+}
+type ToolAdapterList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []ToolAdapter `json:"items"`
 }
 
 type Approval struct {

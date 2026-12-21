@@ -1,0 +1,58 @@
+# Extension executor deployment. Runs in the business Project namespace,
+# mounts only the dataset volume, has no Kubernetes token, and registers
+# apply/verify activities on its own Temporal task queue
+# (env-kernel-tools-dataset). Temporal is reached cross-namespace.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: env-kernel-dataset-data, namespace: analytics-prod}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources: {requests: {storage: 128Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: env-kernel-dataset-worker
+  namespace: analytics-prod
+  labels: {app: env-kernel-dataset-worker, app.kubernetes.io/part-of: env-kernel-dataset}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: env-kernel-dataset-worker}}
+  template:
+    metadata: {labels: {app: env-kernel-dataset-worker}}
+    spec:
+      serviceAccountName: env-kernel-dataset-executor
+      automountServiceAccountToken: false
+      initContainers:
+        # Seed the versioned dataset with the incident state: the
+        # 2026-12-17 row was double-counted (duplicate date, 2x values).
+        - name: seed-dataset
+          image: env-kernel-dataset/worker:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              mkdir -p /data/orders-dataset/data
+              cd /data/orders-dataset
+              [ -d .git ] || git init -q -b main
+              printf 'date,orders,revenue\n2026-12-16,1180,96410.25\n2026-12-17,2408,196463.00\n2026-12-17,2408,196463.00\n' > data/orders_daily.csv
+              git add -A
+              if ! git diff --cached --quiet; then
+                git -c user.name=demo -c user.email=demo@envkernel.io \
+                  commit -q -m "demo: double-counted 2026-12-17 orders row"
+              fi
+              echo "seeded dataset:"; git log --oneline -1; cat data/orders_daily.csv
+          volumeMounts: [{name: data, mountPath: /data}]
+      containers:
+        - name: worker
+          image: env-kernel-dataset/worker:dev
+          imagePullPolicy: IfNotPresent
+          args: ["-temporal", "temporal.envkernel-system.svc.cluster.local:7233"]
+          volumeMounts: [{name: data, mountPath: /data}]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: env-kernel-dataset-data}

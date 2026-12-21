@@ -1,0 +1,335 @@
+# env-kernel in-cluster deployment (M3 out-of-the-box demo).
+#
+# Identity separation, enforced by RBAC rather than convention:
+#   - envkernel-controller: the only component with Kubernetes API access.
+#     Cluster-scoped because Projects are namespaces, but limited to
+#     envkernel.io resources + namespace reads. No secrets, no delete,
+#     no GoldenPath/AgentDefinition writes.
+#   - envkernel-worker (executor): no API token at all
+#     (automountServiceAccountToken: false). It only talks to Temporal
+#     and the demo Git repository on the shared volume.
+#   - fake-model / temporal / postgres: no API token.
+#
+# The postgres password below is a local-demo-only value for a throwaway
+# cluster; it protects nothing and must not be reused anywhere else.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: envkernel-system
+  labels:
+    app.kubernetes.io/part-of: env-kernel
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: envkernel-controller
+  namespace: envkernel-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: envkernel-worker
+  namespace: envkernel-system
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: envkernel-controller
+  labels:
+    app.kubernetes.io/part-of: env-kernel
+rules:
+  # Read the resource model across Projects (namespaces).
+  - apiGroups: ["envkernel.io"]
+    resources:
+      - agentdefinitions
+      - goldenpaths
+      - pathruns
+      - triggers
+      - toolgrants
+      - tooladapters
+      - approvals
+      - evidencebundles
+      - resourcebindings
+    verbs: ["get", "list", "watch"]
+  # Project workflow state back into status. Nothing else is writable.
+  - apiGroups: ["envkernel.io"]
+    resources: ["pathruns/status", "evidencebundles/status"]
+    verbs: ["get", "update", "patch"]
+  # Materialize Approval / EvidenceBundle resources and mark the
+  # approval signal as forwarded (annotation update).
+  - apiGroups: ["envkernel.io"]
+    resources: ["approvals", "evidencebundles"]
+    verbs: ["create", "update", "patch"]
+  # Project environment/risk labels live on the Namespace.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+  # Deliberately absent: secrets (any verb), delete, and writes to
+  # goldenpaths/agentdefinitions/resourcebindings/tooladapters. Verify with:
+  #   kubectl auth can-i get secrets -n payment-prod \
+  #     --as=system:serviceaccount:envkernel-system:envkernel-controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: envkernel-controller
+  labels:
+    app.kubernetes.io/part-of: env-kernel
+subjects:
+  - kind: ServiceAccount
+    name: envkernel-controller
+    namespace: envkernel-system
+roleRef:
+  kind: ClusterRole
+  name: envkernel-controller
+  apiGroup: rbac.authorization.k8s.io
+---
+# Shared demo volume: the simulated payment-config Git repository and the
+# evidence files live here, written by the worker (executor) only.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: envkernel-demo-data
+  namespace: envkernel-system
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 256Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: temporal-postgres
+  namespace: envkernel-system
+  labels: {app: temporal-postgres}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: temporal-postgres}}
+  template:
+    metadata: {labels: {app: temporal-postgres}}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          env:
+            - {name: POSTGRES_USER, value: temporal}
+            - {name: POSTGRES_PASSWORD, value: temporal-local-demo-only}
+          ports: [{containerPort: 5432}]
+          readinessProbe:
+            exec: {command: ["pg_isready", "-U", "temporal"]}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: temporal-postgres
+  namespace: envkernel-system
+spec:
+  selector: {app: temporal-postgres}
+  ports: [{port: 5432, targetPort: 5432}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: temporal
+  namespace: envkernel-system
+  labels: {app: temporal}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: temporal}}
+  template:
+    metadata: {labels: {app: temporal}}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: temporal
+          # Official auto-setup image: creates schemas + the default
+          # namespace on first boot. Demo-grade, not a production topology.
+          image: temporalio/auto-setup:1.29.7
+          env:
+            - {name: DB, value: postgres12}
+            - {name: DB_PORT, value: "5432"}
+            - {name: POSTGRES_USER, value: temporal}
+            - {name: POSTGRES_PWD, value: temporal-local-demo-only}
+            - {name: POSTGRES_SEEDS, value: temporal-postgres}
+            - {name: BIND_ON_IP, value: 0.0.0.0}
+          ports: [{containerPort: 7233}]
+          readinessProbe:
+            tcpSocket: {port: 7233}
+            periodSeconds: 3
+            failureThreshold: 40
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {memory: 1Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: temporal
+  namespace: envkernel-system
+spec:
+  selector: {app: temporal}
+  ports: [{port: 7233, targetPort: 7233}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: envkernel-controller
+  namespace: envkernel-system
+  labels: {app: envkernel-controller}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: envkernel-controller}}
+  template:
+    metadata: {labels: {app: envkernel-controller}}
+    spec:
+      serviceAccountName: envkernel-controller
+      containers:
+        - name: controller
+          image: env-kernel/controller:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - -temporal
+            - temporal.envkernel-system.svc.cluster.local:7233
+            - -evidence
+            - /data/evidence
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: envkernel-worker
+  namespace: envkernel-system
+  labels: {app: envkernel-worker}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: envkernel-worker}}
+  template:
+    metadata: {labels: {app: envkernel-worker}}
+    spec:
+      serviceAccountName: envkernel-worker
+      automountServiceAccountToken: false
+      initContainers:
+        # Seed the simulated payment-config repo with the bad config.
+        - name: seed-demo-repo
+          image: env-kernel/worker:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              mkdir -p /data/payment-config/config /data/payment-config/secrets /data/evidence
+              cd /data/payment-config
+              [ -d .git ] || git init -q -b main
+              printf 'timeout_ms: 30000\nretries: 10\nfeature_flag: experimental\n' > config/payment.yaml
+              printf 'Placeholder only. Real secrets never live in this demo repo.\n' > secrets/README.md
+              git add -A
+              if ! git diff --cached --quiet; then
+                git -c user.name=demo -c user.email=demo@envkernel.io \
+                  commit -q -m "demo: bad prod config (timeout 30s, retries 10)"
+              fi
+              echo "seeded demo repo:"; git log --oneline -1; cat config/payment.yaml
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      containers:
+        - name: worker
+          image: env-kernel/worker:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - -temporal
+            - temporal.envkernel-system.svc.cluster.local:7233
+          env:
+            # Optional API key for authenticated OpenAI-compatible endpoints.
+            # Injected only into the executor pod; the agent never sees it.
+            - name: ENVKERNEL_LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: envkernel-llm-credentials
+                  key: api-key
+                  optional: true
+          volumeMounts:
+            - {name: data, mountPath: /data}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: envkernel-demo-data}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: envkernel-sre-worker
+  namespace: envkernel-system
+  labels: {app: envkernel-sre-worker}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: envkernel-sre-worker}}
+  template:
+    metadata: {labels: {app: envkernel-sre-worker}}
+    spec:
+      serviceAccountName: envkernel-worker
+      automountServiceAccountToken: false
+      containers:
+        - name: sre-worker
+          image: env-kernel/sre-worker:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - -temporal
+            - temporal.envkernel-system.svc.cluster.local:7233
+          volumeMounts:
+            - {name: data, mountPath: /data}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: envkernel-demo-data}
+---
+# Scene 5 default agent body: an unauthenticated OpenAI-compatible endpoint
+# with no GPU or key required. Override with MODEL_ENDPOINT to use a real
+# unauthenticated model (API-key auth is not yet supported).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-model
+  namespace: envkernel-system
+  labels: {app: fake-model}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: fake-model}}
+  template:
+    metadata: {labels: {app: fake-model}}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: fake-model
+          image: env-kernel/fake-model:dev
+          imagePullPolicy: IfNotPresent
+          ports: [{containerPort: 8080}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 2
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-model
+  namespace: envkernel-system
+spec:
+  selector: {app: fake-model}
+  ports: [{port: 8080, targetPort: 8080}]

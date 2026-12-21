@@ -1,11 +1,116 @@
 package controller
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
 	"testing"
 
+	kerrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	"envkernel.io/kernel/api/v1alpha1"
-	"envkernel.io/kernel/internal/gate"
+	"envkernel.io/kernel/internal/cedarpolicy"
 )
+
+// memClient is a minimal in-memory controller-runtime client used in unit
+// tests to avoid the structured-merge-diff v6/v7 mismatch in client/fake.
+type memClient struct {
+	client.Client
+	scheme  *runtime.Scheme
+	objects map[string]client.Object
+}
+
+func newMemClient(scheme *runtime.Scheme, objs ...client.Object) *memClient {
+	m := &memClient{scheme: scheme, objects: map[string]client.Object{}}
+	for _, o := range objs {
+		m.put(o)
+	}
+	return m
+}
+
+func memKey(kind, ns, name string) string { return kind + "/" + ns + "/" + name }
+
+func (m *memClient) put(obj client.Object) {
+	t := reflect.TypeOf(obj).Elem().Name()
+	m.objects[memKey(t, obj.GetNamespace(), obj.GetName())] = obj.DeepCopyObject().(client.Object)
+}
+
+func (m *memClient) Get(_ context.Context, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+	t := reflect.TypeOf(obj).Elem().Name()
+	stored, ok := m.objects[memKey(t, key.Namespace, key.Name)]
+	if !ok {
+		return kerrors.NewNotFound(schema.GroupResource{Group: v1alpha1.Group, Resource: t}, key.Name)
+	}
+	reflect.ValueOf(obj).Elem().Set(reflect.ValueOf(stored.DeepCopyObject()).Elem())
+	return nil
+}
+
+func (m *memClient) Create(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+	t := reflect.TypeOf(obj).Elem().Name()
+	k := memKey(t, obj.GetNamespace(), obj.GetName())
+	if _, exists := m.objects[k]; exists {
+		return kerrors.NewAlreadyExists(schema.GroupResource{Group: v1alpha1.Group, Resource: t}, obj.GetName())
+	}
+	m.objects[k] = obj.DeepCopyObject().(client.Object)
+	return nil
+}
+
+func (m *memClient) Update(_ context.Context, obj client.Object, _ ...client.UpdateOption) error {
+	t := reflect.TypeOf(obj).Elem().Name()
+	k := memKey(t, obj.GetNamespace(), obj.GetName())
+	if _, exists := m.objects[k]; !exists {
+		return fmt.Errorf("object %s not found for update", k)
+	}
+	m.objects[k] = obj.DeepCopyObject().(client.Object)
+	return nil
+}
+
+func (m *memClient) List(_ context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	lo := &client.ListOptions{}
+	for _, o := range opts {
+		o.ApplyToList(lo)
+	}
+	listType := reflect.TypeOf(list).Elem()
+	itemKind := listType.Name()[:len(listType.Name())-len("List")]
+	items := reflect.ValueOf(list).Elem().FieldByName("Items")
+	for _, stored := range m.objects {
+		if reflect.TypeOf(stored).Elem().Name() != itemKind {
+			continue
+		}
+		if lo.Namespace != "" && stored.GetNamespace() != lo.Namespace {
+			continue
+		}
+		items.Set(reflect.Append(items, reflect.ValueOf(stored.DeepCopyObject()).Elem()))
+	}
+	return nil
+}
+
+func (m *memClient) Status() client.SubResourceWriter { return &memStatusWriter{m: m} }
+
+type memStatusWriter struct {
+	client.SubResourceWriter
+	m *memClient
+}
+
+func (w *memStatusWriter) Update(_ context.Context, obj client.Object, _ ...client.SubResourceUpdateOption) error {
+	return w.m.Update(context.Background(), obj)
+}
+
+func newTestScheme(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("add v1alpha1 scheme: %v", err)
+	}
+	return scheme
+}
 
 func validSpec() v1alpha1.PathRunSpec {
 	return v1alpha1.PathRunSpec{
@@ -13,10 +118,6 @@ func validSpec() v1alpha1.PathRunSpec {
 		AgentRef:      v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
 		TargetRef:     v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
 		DedupeKey:     "alert-123:payment-prod:config-rollback",
-		Pinned: v1alpha1.PinnedDefinitions{
-			GoldenPathDigest: "sha256:path",
-			PolicyDigest:     "sha256:policy",
-		},
 	}
 }
 
@@ -44,14 +145,258 @@ func TestMockHighRiskProdWaitsApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if status.Phase != v1alpha1.PathRunWaitingApproval || result.Decision != gate.RequireApproval {
+	if status.Phase != v1alpha1.PathRunWaitingApproval || result.Decision != cedarpolicy.RequireApproval {
 		t.Fatalf("got phase=%s decision=%s", status.Phase, result.Decision)
 	}
 }
 
-func TestGateDeniesSecrets(t *testing.T) {
-	result := gate.Evaluate(gate.Input{Risk: v1alpha1.RiskLow, Environment: "test", TouchesSecrets: true, ProposalComplete: true})
-	if result.Decision != gate.Deny {
+func TestCedarGateDeniesSecrets(t *testing.T) {
+	result, err := cedarpolicy.Evaluate(cedarpolicy.Input{
+		Principal:        "payment-prod/sre-agent",
+		Resource:         "payment-config",
+		ResourceKind:     "ResourceBinding",
+		Risk:             string(v1alpha1.RiskLow),
+		Environment:      "test",
+		ChangedPaths:     []string{"secrets/token.yaml"},
+		ProposalComplete: true,
+		FilesChanged:     1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Decision != cedarpolicy.Deny {
 		t.Fatalf("got %s", result.Decision)
+	}
+}
+
+func TestSealEvidenceRequeuesWithoutSleepAndSealsWhenPresent(t *testing.T) {
+	scheme := newTestScheme(t)
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "analytics-prod"},
+		Status: v1alpha1.PathRunStatus{
+			EvidenceRef: &v1alpha1.ResourceRef{Kind: "EvidenceBundle", Name: "run-1-evidence", Namespace: "analytics-prod"},
+		},
+	}
+
+	c := newMemClient(scheme)
+	r := &PathRunReconciler{Client: c, Scheme: scheme}
+
+	// Missing EvidenceBundle must return (false, nil) immediately so caller uses RequeueAfter.
+	sealed, err := r.sealEvidence(context.Background(), run, "/data/ev.json", "sha256:ev")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if sealed {
+		t.Fatal("expected sealed=false when EvidenceBundle is missing")
+	}
+
+	// Once created, sealEvidence marks it sealed with URI and Digest.
+	ev := &v1alpha1.EvidenceBundle{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-1-evidence", Namespace: "analytics-prod"},
+	}
+	if err := c.Create(context.Background(), ev); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err = r.sealEvidence(context.Background(), run, "/data/ev.json", "sha256:ev")
+	if err != nil {
+		t.Fatalf("unexpected error sealing evidence: %v", err)
+	}
+	if !sealed {
+		t.Fatal("expected sealed=true once EvidenceBundle exists")
+	}
+	var got v1alpha1.EvidenceBundle
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "analytics-prod", Name: "run-1-evidence"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Status.Sealed || got.Status.URI != "/data/ev.json" || got.Status.Digest != "sha256:ev" {
+		t.Fatalf("unexpected sealed evidence status: %+v", got.Status)
+	}
+}
+
+func TestResolveRefsFailsExplicitlyOnMissingRefs(t *testing.T) {
+	scheme := newTestScheme(t)
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "analytics-prod", UID: "uid-1"},
+		Spec:       validSpec(),
+	}
+	path := &v1alpha1.GoldenPath{
+		ObjectMeta: metav1.ObjectMeta{Name: "config-rollback", Namespace: "analytics-prod"},
+		Spec: v1alpha1.GoldenPathSpec{
+			Risk:  v1alpha1.RiskHigh,
+			Steps: []v1alpha1.GoldenPathStep{{Name: "apply", Type: v1alpha1.StepTool, Ref: "dataset-correction"}},
+		},
+	}
+
+	// Missing GoldenPath must return refLookupError (ADR-0005 C3).
+	c := newMemClient(scheme)
+	r := &PathRunReconciler{Client: c, Scheme: scheme}
+	_, err := r.resolveRefs(context.Background(), run)
+	var lookupErr *refLookupError
+	if !errors.As(err, &lookupErr) || lookupErr.reason != "GoldenPathNotFound" {
+		t.Fatalf("expected GoldenPathNotFound refLookupError, got %v", err)
+	}
+	if err := c.Create(context.Background(), path); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing AgentDefinition.
+	_, err = r.resolveRefs(context.Background(), run)
+	if !errors.As(err, &lookupErr) || lookupErr.reason != "AgentDefinitionNotFound" {
+		t.Fatalf("expected AgentDefinitionNotFound refLookupError, got %v", err)
+	}
+	agent := &v1alpha1.AgentDefinition{
+		ObjectMeta: metav1.ObjectMeta{Name: "sre-agent", Namespace: "analytics-prod"},
+		Spec:       v1alpha1.AgentDefinitionSpec{ServiceAccount: "sre-agent", Provider: "mock"},
+	}
+	if err := c.Create(context.Background(), agent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing ResourceBinding.
+	_, err = r.resolveRefs(context.Background(), run)
+	if !errors.As(err, &lookupErr) || lookupErr.reason != "ResourceBindingNotFound" {
+		t.Fatalf("expected ResourceBindingNotFound refLookupError, got %v", err)
+	}
+	binding := &v1alpha1.ResourceBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "analytics-prod"},
+		Spec: v1alpha1.ResourceBindingSpec{
+			TargetRef: v1alpha1.ResourceRef{Kind: "Dataset", Name: "orders-daily"},
+		},
+	}
+	if err := c.Create(context.Background(), binding); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing ToolAdapter registration for the GoldenPath Tool step.
+	_, err = r.resolveRefs(context.Background(), run)
+	if !errors.As(err, &lookupErr) || lookupErr.reason != "ToolAdapterNotFound" {
+		t.Fatalf("expected ToolAdapterNotFound refLookupError, got %v", err)
+	}
+	adapter := &v1alpha1.ToolAdapter{
+		ObjectMeta: metav1.ObjectMeta{Name: "dataset-correction", Namespace: "analytics-prod"},
+		Spec:       v1alpha1.ToolAdapterSpec{Tool: "dataset-correction", TaskQueue: "env-kernel-tools-dataset"},
+	}
+	if err := c.Create(context.Background(), adapter); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := r.resolveRefs(context.Background(), run)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Submitter routing inputs are ignored/scrubbed; queue comes from the
+	// ToolAdapter registration (ADR-0005 C1).
+	run.Spec.Inputs = map[string]string{"toolTaskQueue": "attacker-queue", "tool": "evil", "targetDir": "/data/x"}
+	in, err := r.buildWorkflowInput(run, resolved, "prod")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if in.Principal != "analytics-prod/sre-agent" || in.Resource != "orders-daily" || in.ResourceKind != "Dataset" {
+		t.Fatalf("unexpected identity in workflow input: %+v", in)
+	}
+	if in.Tool != "dataset-correction" || in.ToolAdapter != "dataset-correction" || in.ToolTaskQueue != "env-kernel-tools-dataset" {
+		t.Fatalf("routing not resolved from ToolAdapter: %+v", in)
+	}
+	if _, ok := in.Params["toolTaskQueue"]; ok {
+		t.Fatalf("toolTaskQueue must be scrubbed from params: %+v", in.Params)
+	}
+	if _, ok := in.Params["tool"]; ok {
+		t.Fatalf("tool must be scrubbed from params: %+v", in.Params)
+	}
+}
+
+func TestResolveRefsRejectsCrossProjectReference(t *testing.T) {
+	scheme := newTestScheme(t)
+	spec := validSpec()
+	spec.GoldenPathRef.Namespace = "other-prod"
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "analytics-prod", UID: "uid-1"},
+		Spec:       spec,
+	}
+	r := &PathRunReconciler{Client: newMemClient(scheme), Scheme: scheme}
+	_, err := r.resolveRefs(context.Background(), run)
+	var lookupErr *refLookupError
+	if !errors.As(err, &lookupErr) || lookupErr.reason != "CrossProjectReference" {
+		t.Fatalf("expected CrossProjectReference, got %v", err)
+	}
+}
+
+func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
+	scheme := newTestScheme(t)
+	path := &v1alpha1.GoldenPath{
+		ObjectMeta: metav1.ObjectMeta{Name: "config-rollback", Namespace: "analytics-prod"},
+		Spec: v1alpha1.GoldenPathSpec{
+			Risk:  v1alpha1.RiskHigh,
+			Steps: []v1alpha1.GoldenPathStep{{Name: "apply", Type: v1alpha1.StepTool, Ref: "git-config-rollback"}},
+		},
+	}
+	agent := &v1alpha1.AgentDefinition{
+		ObjectMeta: metav1.ObjectMeta{Name: "sre-agent", Namespace: "analytics-prod"},
+		Spec:       v1alpha1.AgentDefinitionSpec{ServiceAccount: "sre-agent", Provider: "mock"},
+	}
+	binding := &v1alpha1.ResourceBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "analytics-prod"},
+		Spec: v1alpha1.ResourceBindingSpec{
+			TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
+		},
+	}
+	adapter := &v1alpha1.ToolAdapter{
+		ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "analytics-prod"},
+		Spec:       v1alpha1.ToolAdapterSpec{Tool: "git-config-rollback", TaskQueue: "env-kernel-tools-sre"},
+	}
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "analytics-prod", UID: "uid-1"},
+		Spec:       validSpec(),
+	}
+	c := newMemClient(scheme, path, agent, binding, adapter, run)
+	r := &PathRunReconciler{Client: c, Scheme: scheme}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "analytics-prod", Name: "run-1"}}
+
+	// First reconcile locks digests/routing into status and requeues.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	var locked v1alpha1.PathRun
+	if err := c.Get(context.Background(), req.NamespacedName, &locked); err != nil {
+		t.Fatal(err)
+	}
+	if locked.Status.Pinned == nil || locked.Status.Pinned.GoldenPathDigest == "" ||
+		locked.Status.ToolTaskQueue != "env-kernel-tools-sre" ||
+		locked.Status.ToolAdapterRef == nil || locked.Status.ToolAdapterRef.Name != "git-config-rollback" {
+		t.Fatalf("expected controller-locked digests/routing, got %+v", locked.Status)
+	}
+	// Pending -> Running.
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	// Running -> WaitingApproval (Cedar RequireApproval).
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	var got v1alpha1.PathRun
+	if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.PathRunWaitingApproval || got.Status.ApprovalRef == nil {
+		t.Fatalf("expected WaitingApproval with ApprovalRef, got %+v", got.Status)
+	}
+
+	// Approve -> Succeeded.
+	var approval v1alpha1.Approval
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "analytics-prod", Name: got.Status.ApprovalRef.Name}, &approval); err != nil {
+		t.Fatal(err)
+	}
+	approval.Spec.Decision = v1alpha1.ApprovalApproved
+	if err := c.Update(context.Background(), &approval); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.PathRunSucceeded || got.Status.EvidenceRef == nil {
+		t.Fatalf("expected Succeeded with EvidenceRef, got %+v", got.Status)
 	}
 }

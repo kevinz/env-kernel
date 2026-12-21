@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
-
-	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -18,37 +18,66 @@ import (
 
 	"envkernel.io/kernel/api/v1alpha1"
 	"envkernel.io/kernel/internal/workflow"
+	"envkernel.io/kernel/pkg/contract"
 )
 
 const approvalSignalAnnotation = "envkernel.io/approval-signal-sent"
 
-// reconcileTemporal is the M2+ path: the controller ensures a durable
-// Temporal workflow exists for the PathRun, forwards Approval CRD decisions
-// as signals, and projects workflow state back into PathRun status. Temporal
-// owns execution-process truth; status is a projection.
-func (r *PathRunReconciler) reconcileTemporal(ctx context.Context, run *v1alpha1.PathRun, path *v1alpha1.GoldenPath) (ctrl.Result, error) {
-	logger := log.FromContext(ctx)
+const evidenceRequeueDelay = 300 * time.Millisecond
+
+type refLookupError struct {
+	step   string
+	reason string
+	err    error
+}
+
+func (e *refLookupError) Error() string { return e.err.Error() }
+func (e *refLookupError) Unwrap() error { return e.err }
+
+type temporalDriver struct {
+	r *PathRunReconciler
+}
+
+// ReconcileRun ensures a durable Temporal workflow exists for the PathRun,
+// forwards Approval CRD decisions as signals, and projects workflow state
+// back into PathRun status. Temporal owns execution-process truth; status is
+// a projection.
+func (d *temporalDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, resolved *resolvedRefs, environment string) (ctrl.Result, error) {
+	r := d.r
 	workflowID := fmt.Sprintf("pathrun-%s", run.UID)
 	run.Status.WorkflowID = workflowID
 
-	environment := "prod"
-	var ns corev1.Namespace
-	if err := r.Get(ctx, types.NamespacedName{Name: run.Namespace}, &ns); err == nil {
-		if v := ns.Labels["envkernel.io/environment"]; v != "" {
-			environment = v
+	in, err := r.buildWorkflowInput(run, resolved, environment)
+	if err != nil {
+		var lookupErr *refLookupError
+		if errors.As(err, &lookupErr) {
+			return r.failPathRun(ctx, run, lookupErr.step, lookupErr.reason, lookupErr.Error())
 		}
+		return ctrl.Result{}, err
 	}
+	if err := r.ensureWorkflowStarted(ctx, workflowID, in); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.syncApprovalSignal(ctx, run, workflowID); err != nil {
+		return ctrl.Result{}, err
+	}
+	return r.projectWorkflowState(ctx, run, workflowID)
+}
+
+// buildWorkflowInput assembles the workflow input from resolved same-Project
+// references. Routing (tool + task queue) comes from the GoldenPath Tool
+// step and its ToolAdapter registration, locked into status at first
+// reconcile; submitter inputs can never choose it (ADR-0005 C1).
+func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *resolvedRefs, environment string) (contract.Input, error) {
+	path, agent, binding := resolved.Path, resolved.Agent, resolved.Binding
 
 	// Agent body selection: AgentDefinition defaults, PathRun inputs override.
-	provider, endpoint, model := "mock", "", ""
-	var agent v1alpha1.AgentDefinition
-	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.AgentRef.Name}, &agent); err == nil {
-		if agent.Spec.Provider != "" {
-			provider = agent.Spec.Provider
-		}
-		endpoint = agent.Spec.ModelEndpoint
-		model = agent.Spec.Model
+	provider := "mock"
+	if agent.Spec.Provider != "" {
+		provider = agent.Spec.Provider
 	}
+	endpoint := agent.Spec.ModelEndpoint
+	model := agent.Spec.Model
 	if v := run.Spec.Inputs["agentProvider"]; v != "" {
 		provider = v
 	}
@@ -58,33 +87,128 @@ func (r *PathRunReconciler) reconcileTemporal(ctx context.Context, run *v1alpha1
 	if v := run.Spec.Inputs["model"]; v != "" {
 		model = v
 	}
-	scenario := run.Spec.Inputs["scenario"]
-	if scenario == "" {
-		scenario = "normal"
+
+	// Extension-point identity: principal from AgentDefinition, resource from
+	// ResourceBinding target. Domain-free by design.
+	principal := run.Namespace + "/" + run.Spec.AgentRef.Name
+	if agent.Spec.ServiceAccount != "" {
+		principal = run.Namespace + "/" + agent.Spec.ServiceAccount
 	}
-	repo := run.Spec.Inputs["repoPath"]
-	if repo == "" {
-		repo = r.RepoPath
+	resource := run.Spec.TargetRef.Name
+	if binding.Spec.TargetRef.Name != "" {
+		resource = binding.Spec.TargetRef.Name
 	}
+	resourceKind := binding.Spec.TargetRef.Kind
+	if resourceKind == "" {
+		resourceKind = run.Spec.TargetRef.Kind
+	}
+	if resourceKind == "" {
+		return contract.Input{}, &refLookupError{
+			step:   "TargetLookup",
+			reason: "ResourceKindMissing",
+			err:    fmt.Errorf("resourceBinding %q targetRef.kind is required", binding.Name),
+		}
+	}
+
 	evidenceDir := run.Spec.Inputs["evidenceDir"]
 	if evidenceDir == "" {
 		evidenceDir = r.EvidenceDir
 	}
 
-	in := workflow.Input{
-		PathRunID:     string(run.UID),
-		Scenario:      scenario,
-		RepoPath:      repo,
-		EvidenceDir:   evidenceDir,
-		Environment:   environment,
-		Risk:          string(path.Spec.Risk),
-		AgentProvider: provider,
-		ModelEndpoint: endpoint,
-		Model:         model,
+	// Scrub routing keys from params: inputs.tool / inputs.toolTaskQueue are
+	// rejected at admission and ignored here as defence in depth.
+	params := make(map[string]string, len(run.Spec.Inputs))
+	for k, v := range run.Spec.Inputs {
+		if k == "tool" || k == "toolTaskQueue" {
+			continue
+		}
+		params[k] = v
 	}
+
+	// Locked routing wins so a later ToolAdapter edit cannot reroute a
+	// running PathRun; fall back to the freshly resolved registration.
+	toolTaskQueue := run.Status.ToolTaskQueue
+	toolAdapterName := ""
+	if run.Status.ToolAdapterRef != nil {
+		toolAdapterName = run.Status.ToolAdapterRef.Name
+	}
+	if resolved.Adapter != nil {
+		if toolTaskQueue == "" {
+			toolTaskQueue = resolved.Adapter.Spec.TaskQueue
+		}
+		if toolAdapterName == "" {
+			toolAdapterName = resolved.Adapter.Name
+		}
+	}
+	prompt := contract.PromptBundle{
+		SystemPrompt: path.Annotations["envkernel.io/prompt-system"],
+		UserPrompt:   path.Annotations["envkernel.io/prompt-user"],
+		ContextFile:  path.Annotations["envkernel.io/prompt-context-file"],
+	}
+	if v := run.Spec.Inputs["promptSystem"]; v != "" {
+		prompt.SystemPrompt = v
+	}
+	if v := run.Spec.Inputs["promptUser"]; v != "" {
+		prompt.UserPrompt = v
+	}
+	if v := run.Spec.Inputs["promptContextFile"]; v != "" {
+		prompt.ContextFile = v
+	}
+
+	validation := contract.ValidationSpec{
+		RequiredTarget:     path.Annotations["envkernel.io/validator-target"],
+		RequiredSubstrings: splitNonEmptyLines(path.Annotations["envkernel.io/validator-contains"]),
+	}
+	if v := run.Spec.Inputs["validatorTarget"]; v != "" {
+		validation.RequiredTarget = v
+	}
+	if raw := run.Spec.Inputs["validatorContains"]; raw != "" {
+		validation.RequiredSubstrings = splitNonEmptyLines(raw)
+	}
+
+	mockIncompleteAttempts := 0
+	if raw := run.Spec.Inputs["mockIncompleteAttempts"]; raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return contract.Input{}, fmt.Errorf("invalid inputs.mockIncompleteAttempts %q: %w", raw, err)
+		}
+		mockIncompleteAttempts = n
+	}
+
+	in := contract.Input{
+		PathRunID:                 string(run.UID),
+		EvidenceDir:               evidenceDir,
+		Environment:               environment,
+		Risk:                      string(path.Spec.Risk),
+		AgentProvider:             provider,
+		ModelEndpoint:             endpoint,
+		Model:                     model,
+		Principal:                 principal,
+		Resource:                  resource,
+		ResourceKind:              resourceKind,
+		Tool:                      resolved.Tool,
+		ToolAdapter:               toolAdapterName,
+		ToolTaskQueue:             toolTaskQueue,
+		Params:                    params,
+		Prompt:                    prompt,
+		Validation:                validation,
+		ProposalTarget:            run.Spec.Inputs["proposalTarget"],
+		ProposalContent:           run.Spec.Inputs["proposalContent"],
+		ProposalSummary:           run.Spec.Inputs["proposalSummary"],
+		MockIncompleteAttempts:    mockIncompleteAttempts,
+		ProposalIncompleteSummary: run.Spec.Inputs["proposalIncompleteSummary"],
+	}
+	if run.Status.Pinned != nil {
+		in.LockedGoldenPathDigest = run.Status.Pinned.GoldenPathDigest
+		in.LockedPolicyDigest = run.Status.Pinned.PolicyDigest
+	}
+	return in, nil
+}
+
+func (r *PathRunReconciler) ensureWorkflowStarted(ctx context.Context, workflowID string, in contract.Input) error {
 	_, err := r.Temporal.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID:        workflowID,
-		TaskQueue: workflow.TaskQueue,
+		TaskQueue: contract.TaskQueue,
 		// Reconcile is level-triggered: never start a second execution for
 		// the same PathRun, even after the first completes.
 		WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE,
@@ -92,89 +216,104 @@ func (r *PathRunReconciler) reconcileTemporal(ctx context.Context, run *v1alpha1
 	if err != nil {
 		var already *serviceerror.WorkflowExecutionAlreadyStarted
 		if !errors.As(err, &already) {
-			return ctrl.Result{}, fmt.Errorf("start workflow: %w", err)
+			return fmt.Errorf("start workflow %s: %w", workflowID, err)
 		}
 	}
+	return nil
+}
 
-	// Forward Approval decision as a signal, once per decision value.
-	if run.Status.ApprovalRef != nil {
-		var approval v1alpha1.Approval
-		if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.ApprovalRef.Name}, &approval); err == nil {
-			decision := string(approval.Spec.Decision)
-			if (approval.Spec.Decision == v1alpha1.ApprovalApproved ||
-				approval.Spec.Decision == v1alpha1.ApprovalRejected) &&
-				approval.Annotations[approvalSignalAnnotation] != decision {
-				sig := workflow.Approval{
-					Approved: approval.Spec.Decision == v1alpha1.ApprovalApproved,
-					By:       approval.Spec.DecidedBy,
-					Reason:   approval.Spec.Reason,
-				}
-				if err := r.Temporal.SignalWorkflow(ctx, workflowID, "", workflow.ApprovalSignal, sig); err != nil {
-					return ctrl.Result{}, fmt.Errorf("signal approval: %w", err)
-				}
-				if approval.Annotations == nil {
-					approval.Annotations = map[string]string{}
-				}
-				approval.Annotations[approvalSignalAnnotation] = decision
-				if err := r.Update(ctx, &approval); err != nil && !kerrors.IsConflict(err) {
-					return ctrl.Result{}, err
-				}
-				logger.Info("approval signal forwarded", "workflowID", workflowID, "decision", decision)
-			}
-		}
+func (r *PathRunReconciler) syncApprovalSignal(ctx context.Context, run *v1alpha1.PathRun, workflowID string) error {
+	if run.Status.ApprovalRef == nil {
+		return nil
 	}
+	logger := log.FromContext(ctx)
+	var approval v1alpha1.Approval
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.ApprovalRef.Name}, &approval); err != nil {
+		if kerrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	decision := string(approval.Spec.Decision)
+	if (approval.Spec.Decision != v1alpha1.ApprovalApproved && approval.Spec.Decision != v1alpha1.ApprovalRejected) ||
+		approval.Annotations[approvalSignalAnnotation] == decision {
+		return nil
+	}
+	sig := contract.Approval{
+		Approved: approval.Spec.Decision == v1alpha1.ApprovalApproved,
+		By:       approval.Spec.DecidedBy,
+		Reason:   approval.Spec.Reason,
+	}
+	if err := r.Temporal.SignalWorkflow(ctx, workflowID, "", contract.ApprovalSignal, sig); err != nil {
+		return fmt.Errorf("signal approval for %s: %w", workflowID, err)
+	}
+	if approval.Annotations == nil {
+		approval.Annotations = map[string]string{}
+	}
+	approval.Annotations[approvalSignalAnnotation] = decision
+	if err := r.Update(ctx, &approval); err != nil && !kerrors.IsConflict(err) {
+		return err
+	}
+	logger.Info("approval signal forwarded", "workflowID", workflowID, "decision", decision)
+	return nil
+}
 
-	// Completed? Project terminal output + evidence.
+func (r *PathRunReconciler) projectWorkflowState(ctx context.Context, run *v1alpha1.PathRun, workflowID string) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
 	desc, err := r.Temporal.DescribeWorkflowExecution(ctx, workflowID, "")
 	if err != nil {
-		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		logger.Error(err, "describe workflow failed", "workflowID", workflowID)
+		return ctrl.Result{}, fmt.Errorf("describe workflow %s: %w", workflowID, err)
 	}
-	status := desc.GetWorkflowExecutionInfo().GetStatus()
-	if status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
-		var out workflow.Output
-		if err := r.Temporal.GetWorkflow(ctx, workflowID, "").Get(ctx, &out); err != nil {
-			run.Status.Phase = v1alpha1.PathRunFailed
-			run.Status.CurrentStep = "WorkflowFailed"
-			run.Status.Conditions = []v1alpha1.Condition{{Type: "Ready", Status: "False", Reason: "WorkflowError", Message: err.Error()}}
-			if uerr := r.Status().Update(ctx, run); uerr != nil && kerrors.IsConflict(uerr) {
-				return ctrl.Result{RequeueAfter: time.Second}, nil
-			} else if uerr != nil {
-				return ctrl.Result{}, uerr
-			}
-			return ctrl.Result{}, nil
-		}
-		switch out.Phase {
-		case "Succeeded":
-			run.Status.Phase = v1alpha1.PathRunSucceeded
-			run.Status.CurrentStep = "EvidenceSealed"
-		case "Denied":
-			run.Status.Phase = v1alpha1.PathRunFailed
-			run.Status.CurrentStep = "GateDenied"
-		default:
-			run.Status.Phase = v1alpha1.PathRunFailed
-			run.Status.CurrentStep = "Failed"
-		}
-		if err := r.ensureEvidence(ctx, run); err != nil {
-			return ctrl.Result{}, err
-		}
-		if err := r.sealEvidence(ctx, run, out.Evidence, out.Digest); err != nil {
-			return ctrl.Result{}, err
-		}
-		run.Status.ObservedGeneration = run.Generation
-		if err := r.Status().Update(ctx, run); err != nil {
-			if kerrors.IsConflict(err) {
-				return ctrl.Result{RequeueAfter: time.Second}, nil
-			}
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, nil
+	if desc.GetWorkflowExecutionInfo().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		return r.projectTerminalState(ctx, run, workflowID)
 	}
+	return r.projectRunningState(ctx, run, workflowID)
+}
 
-	// Running: project queryable state.
-	resp, err := r.Temporal.QueryWorkflow(ctx, workflowID, "", workflow.StatusQuery)
-	if err == nil {
-		var st workflow.State
-		if err := resp.Get(&st); err == nil && st.Phase != "" {
+func (r *PathRunReconciler) projectTerminalState(ctx context.Context, run *v1alpha1.PathRun, workflowID string) (ctrl.Result, error) {
+	var out contract.Output
+	if err := r.Temporal.GetWorkflow(ctx, workflowID, "").Get(ctx, &out); err != nil {
+		return r.failPathRun(ctx, run, "WorkflowFailed", "WorkflowError", err.Error())
+	}
+	switch out.Phase {
+	case "Succeeded":
+		run.Status.Phase = v1alpha1.PathRunSucceeded
+		run.Status.CurrentStep = "EvidenceSealed"
+	case "Denied":
+		run.Status.Phase = v1alpha1.PathRunFailed
+		run.Status.CurrentStep = "GateDenied"
+	default:
+		run.Status.Phase = v1alpha1.PathRunFailed
+		run.Status.CurrentStep = "Failed"
+	}
+	if err := r.ensureEvidence(ctx, run); err != nil {
+		return ctrl.Result{}, err
+	}
+	sealed, err := r.sealEvidence(ctx, run, out.Evidence, out.Digest)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !sealed {
+		// EvidenceBundle creation has not yet appeared in cache; requeue
+		// without sleeping and finalize PathRun status on the next reconcile.
+		return ctrl.Result{RequeueAfter: evidenceRequeueDelay}, nil
+	}
+	return r.updatePathRunStatus(ctx, run, 0)
+}
+
+func (r *PathRunReconciler) projectRunningState(ctx context.Context, run *v1alpha1.PathRun, workflowID string) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	resp, err := r.Temporal.QueryWorkflow(ctx, workflowID, "", contract.StatusQuery)
+	if err != nil {
+		// Log explicitly and preserve existing status (e.g. WaitingApproval
+		// while the worker is temporarily unavailable).
+		logger.Error(err, "query workflow failed; preserving current status", "workflowID", workflowID)
+	} else {
+		var st contract.State
+		if err := resp.Get(&st); err != nil {
+			logger.Error(err, "decode workflow state failed; preserving current status", "workflowID", workflowID)
+		} else if st.Phase != "" {
 			switch st.Phase {
 			case "WaitingApproval":
 				approval, err := r.ensureApproval(ctx, run)
@@ -194,37 +333,46 @@ func (r *PathRunReconciler) reconcileTemporal(ctx context.Context, run *v1alpha1
 		run.Status.Phase = v1alpha1.PathRunRunning
 		run.Status.CurrentStep = "AgentProposal"
 	}
-	run.Status.ObservedGeneration = run.Generation
-	if err := r.Status().Update(ctx, run); err != nil {
-		if kerrors.IsConflict(err) {
-			return ctrl.Result{RequeueAfter: time.Second}, nil
-		}
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	return r.updatePathRunStatus(ctx, run, 2*time.Second)
 }
 
-func (r *PathRunReconciler) sealEvidence(ctx context.Context, run *v1alpha1.PathRun, uri, digest string) error {
+// sealEvidence attempts to seal the EvidenceBundle without blocking the
+// reconcile goroutine. It returns (false, nil) when the bundle is not yet
+// visible in the cache or hits a conflict so the caller requeues via
+// RequeueAfter instead of sleeping.
+func (r *PathRunReconciler) sealEvidence(ctx context.Context, run *v1alpha1.PathRun, uri, digest string) (bool, error) {
 	if run.Status.EvidenceRef == nil {
-		return nil
+		return true, nil
 	}
 	var ev v1alpha1.EvidenceBundle
-	for i := 0; i < 10; i++ {
-		err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.EvidenceRef.Name}, &ev)
-		if err == nil {
-			break
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.EvidenceRef.Name}, &ev); err != nil {
+		if kerrors.IsNotFound(err) {
+			return false, nil
 		}
-		if !kerrors.IsNotFound(err) {
-			return err
-		}
-		if i == 9 {
-			return err // requeue via error; bundle was just created
-		}
-		time.Sleep(300 * time.Millisecond)
+		return false, err
 	}
 	ev.Status.Sealed = true
 	ev.Status.URI = uri
 	ev.Status.Digest = digest
 	ev.Status.Conditions = []v1alpha1.Condition{{Type: "Sealed", Status: "True", Reason: "WorkflowCompleted"}}
-	return r.Status().Update(ctx, &ev)
+	if err := r.Status().Update(ctx, &ev); err != nil {
+		if kerrors.IsConflict(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func splitNonEmptyLines(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(raw, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
