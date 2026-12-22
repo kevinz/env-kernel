@@ -1,0 +1,29 @@
+# NOTE: This workflow has NOT been run on GitHub Actions yet.
+# It is checked in for manual verification after push and depends on Docker
+# being available on the runner (仓库发布归输出端，push 后需在 GitHub 实跑验证).
+name: demo
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run five-scene demo
+        run: make demo
+
+      - name: Run dataset extension demo
+        run: ./examples/env-kernel-dataset/run.sh
