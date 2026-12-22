@@ -1,6 +1,5 @@
-# NOTE: This workflow has NOT been run on GitHub Actions yet.
-# It is checked in for review/publishing; verify it on GitHub after push
-# (repository publishing belongs to the output end / 仓库发布归输出端).
+# First run 2026-12-22: setup-go/gofmt/vet/test green; static-check step
+# failed on lost script executable bits (see chmod guard below).
 name: ci
 
 on:
@@ -17,6 +16,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # Temporary guard: snapshot publishing dropped the executable bit
+      # (100755 -> 100644) on all shell scripts. Remove once the git tree
+      # modes are restored; see execbit-fix.md.
+      - name: Restore script executable bits
+        run: chmod +x scripts/*.sh scripts/ci/*.sh examples/*/run.sh
 
       - name: Set up Go
         uses: actions/setup-go@v5
