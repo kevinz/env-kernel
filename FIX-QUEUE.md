@@ -231,6 +231,8 @@
 | P3-4 自审批 Admission CEL | 完成（批次 A 已验收） | `config/admission/approval-policy.yaml` + `make verify` 中五幕脚本三条负例（`decidedBy != user`、同账号自审批、空 `decidedBy`）全拒且正常审批通过 | 本地 demo 用 cluster-admin impersonation（`--as=demo-human` / `demo-data-owner` / `demo-sre-lead`）模拟审批人登录；真实部署须由审批人本人认证 |
 | P3-5 慢检 workflow | 已入仓（**GitHub 尚未实跑**） | `.github/workflows/demo.yaml`（仅 `workflow_dispatch`，`timeout-minutes: 60`，执行 `make demo` + `./examples/env-kernel-dataset/run.sh`）；本地 `.tools/actionlint` v1.7.7 与 PyYAML 校验通过；本地等价验证 `make verify` 9/9 PASS（3m59s） | 尚未在 GitHub Actions 实跑，依赖 runner 上的 Docker |
 
+**P3-1 / P3-5 状态更新（2026-12-22 晚）**：上表「GitHub 尚未实跑」已被实测取代——`ci.yaml` 快检在 GitHub 全绿；`demo.yaml` 手动触发一次（run 51071556722），runner 上整套拉起、五幕实跑成功，总时长 5 分 51 秒。README/DEMO 诚实边界已同步为此口径；剩余边界为 demo 慢检仅手动触发、`gitleaks` 未接入。
+
 ## 建议的第一批
 
 **P0 全部（6 项 S，约半天到一天）**：做完即可经输出端发布 M3+dataset 扩展，README/DEMO 宣称与事实对齐，诚实边界完整。P1 随后按 P1-1→2→3 主线推进（域泄漏是面试深挖最容易穿的一条），P2 三项等 Ben 拍板（尤其 C1 是否加第 9 资源），P3 在 P1 清干净后落地。
