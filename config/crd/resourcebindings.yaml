@@ -26,9 +26,14 @@
         },
         "additionalPrinterColumns": [
           {
-            "name": "Ready",
+            "name": "Form",
             "type": "string",
-            "jsonPath": ".status.conditions[?(@.type=='Ready')].status"
+            "jsonPath": ".spec.form"
+          },
+          {
+            "name": "Risk",
+            "type": "string",
+            "jsonPath": ".spec.risk"
           },
           {
             "name": "Age",
@@ -51,11 +56,111 @@
               },
               "spec": {
                 "type": "object",
-                "x-kubernetes-preserve-unknown-fields": true
+                "required": [
+                  "form",
+                  "targetRef",
+                  "risk"
+                ],
+                "properties": {
+                  "form": {
+                    "type": "string",
+                    "enum": [
+                      "NativeOwned",
+                      "Bound",
+                      "SharedProvider",
+                      "ExternalUnowned"
+                    ]
+                  },
+                  "targetRef": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "uid": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "name"
+                    ]
+                  },
+                  "providerRef": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "uid": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "name"
+                    ]
+                  },
+                  "externalID": {
+                    "type": "string"
+                  },
+                  "risk": {
+                    "type": "string",
+                    "enum": [
+                      "Low",
+                      "Medium",
+                      "High",
+                      "Critical"
+                    ]
+                  }
+                }
               },
               "status": {
                 "type": "object",
-                "x-kubernetes-preserve-unknown-fields": true
+                "properties": {
+                  "bound": {
+                    "type": "boolean"
+                  },
+                  "conditions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "type",
+                        "status"
+                      ],
+                      "properties": {
+                        "type": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "lastTransitionTime": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }

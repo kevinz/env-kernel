@@ -132,6 +132,8 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 	if run.Status.ToolAdapterRef != nil {
 		toolAdapterName = run.Status.ToolAdapterRef.Name
 	}
+	var toolConfig map[string]string
+	compensateDeclared := false
 	if resolved.Adapter != nil {
 		if toolTaskQueue == "" {
 			toolTaskQueue = resolved.Adapter.Spec.TaskQueue
@@ -139,6 +141,13 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		if toolAdapterName == "" {
 			toolAdapterName = resolved.Adapter.Name
 		}
+		if len(resolved.Adapter.Spec.Config) > 0 {
+			toolConfig = make(map[string]string, len(resolved.Adapter.Spec.Config))
+			for k, v := range resolved.Adapter.Spec.Config {
+				toolConfig[k] = v
+			}
+		}
+		compensateDeclared = resolved.Adapter.Spec.Compensate.Supported
 	}
 	prompt := contract.PromptBundle{
 		SystemPrompt: path.Annotations["envkernel.io/prompt-system"],
@@ -189,6 +198,8 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		Tool:                      resolved.Tool,
 		ToolAdapter:               toolAdapterName,
 		ToolTaskQueue:             toolTaskQueue,
+		ToolConfig:                toolConfig,
+		CompensateDeclared:        compensateDeclared,
 		Params:                    params,
 		Prompt:                    prompt,
 		Validation:                validation,

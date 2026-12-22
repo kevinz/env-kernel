@@ -141,11 +141,95 @@ wait_phase() { # <name> <want phase/step, |-separated>
   done
 }
 
+APPROVAL_POLICY_CHECKED=0
+
+assert_approval_pending() {
+  local approval="$1"
+  local dec
+  dec="$(k -n "$NS" get approval "$approval" -o 'jsonpath={.spec.decision}' 2>/dev/null || true)"
+  [ "$dec" = "Pending" ] || { err "Approval/$approval decision changed after rejected patch: $dec"; return 1; }
+}
+
+assert_approval_governance() {
+  local approval="$1"
+  local out rc tmp_rb
+  say "approval governance negative cases (on Pending Approval/$approval)"
+
+  # 1. decidedBy != request.userInfo.username
+  out=""; rc=0
+  out="$(k -n "$NS" patch approval "$approval" --as=demo-human --type=merge \
+    -p '{"spec":{"decision":"Approved","decidedBy":"someone-else","reason":"spoofed decidedBy"}}' 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 1 FAILED: mismatched decidedBy was unexpectedly accepted"; return 1; }
+  case "$out" in
+    *"decidedBy must equal"*)
+      info "negative 1 rejected (decidedBy != user): yes" ;;
+    *)
+      err "negative case 1 rejected with unexpected error: $out"; return 1 ;;
+  esac
+  assert_approval_pending "$approval" || return 1
+
+  # 2. Same-account self-approval (decidedBy == requestedBy == sre-agent)
+  tmp_rb="tmp-self-approval-check-$SUFFIX"
+  k apply -f - >/dev/null <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: $tmp_rb
+  namespace: $NS
+subjects:
+  - kind: User
+    name: sre-agent
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: envkernel-approver
+  apiGroup: rbac.authorization.k8s.io
+EOF
+  local wait_i=0
+  while [ "$wait_i" -lt 6 ]; do
+    [ "$(k auth can-i patch approvals -n "$NS" --as=sre-agent 2>/dev/null || true)" = "yes" ] && break
+    sleep 0.5
+    wait_i=$((wait_i + 1))
+  done
+  out=""; rc=0
+  out="$(k -n "$NS" patch approval "$approval" --as=sre-agent --type=merge \
+    -p '{"spec":{"decision":"Approved","decidedBy":"sre-agent","reason":"self-approval attempt"}}' 2>&1)" || rc=$?
+  k -n "$NS" delete rolebinding "$tmp_rb" --ignore-not-found >/dev/null 2>&1 || true
+  [ "$rc" -ne 0 ] || { err "negative case 2 FAILED: self-approval by sre-agent was unexpectedly accepted"; return 1; }
+  case "$out" in
+    *"self-approval"*)
+      info "negative 2 rejected (self-approval): yes" ;;
+    *)
+      err "negative case 2 rejected with unexpected error: $out"; return 1 ;;
+  esac
+  assert_approval_pending "$approval" || return 1
+
+  # 3. Empty decidedBy when transitioning out of Pending
+  out=""; rc=0
+  out="$(k -n "$NS" patch approval "$approval" --as=demo-human --type=merge \
+    -p '{"spec":{"decision":"Approved","decidedBy":"","reason":"missing decidedBy"}}' 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 3 FAILED: empty decidedBy was unexpectedly accepted"; return 1; }
+  case "$out" in
+    *"decidedBy is required"*)
+      info "negative 3 rejected (empty decidedBy): yes" ;;
+    *)
+      err "negative case 3 rejected with unexpected error: $out"; return 1 ;;
+  esac
+  assert_approval_pending "$approval" || return 1
+}
+
 approve() {
   local approval; approval="$(field "$1" '{.status.approvalRef.name}')"
   [ -n "$approval" ] || approval="$1-approval"
-  info "human approval: patch Approval/$approval decision=Approved (controller forwards as Temporal signal)"
-  k -n "$NS" patch approval "$approval" --type=merge \
+  if [ "$APPROVAL_POLICY_CHECKED" -eq 0 ]; then
+    assert_approval_governance "$approval" || return 1
+    APPROVAL_POLICY_CHECKED=1
+  fi
+  info "human approval: patch Approval/$approval decision=Approved as demo-human (controller forwards as Temporal signal)"
+  # Local demo uses cluster-admin impersonation (--as=demo-human) to simulate
+  # approver login; real deployments authenticate approvers directly and keep
+  # the same ValidatingAdmissionPolicy.
+  k -n "$NS" patch approval "$approval" --as=demo-human --type=merge \
     -p '{"spec":{"decision":"Approved","decidedBy":"demo-human","reason":"demo approval"}}' >/dev/null
 }
 
@@ -167,8 +251,9 @@ assert_locked() {
   info "locked: goldenPathDigest=$gp_digest toolAdapter=$adapter toolTaskQueue=$queue"
   case "$gp_digest" in sha256:????????????????????????????????????????????????????????????????) ;; *)
     err "status.pinned.goldenPathDigest not controller-locked: $gp_digest"; return 1 ;; esac
-  [ "$queue" = "env-kernel-tools-sre" ] && [ "$adapter" = "git-config-rollback" ] || {
-    err "routing not resolved from ToolAdapter (adapter=$adapter queue=$queue)"; return 1; }
+  if [ "$queue" != "env-kernel-tools-sre" ] || [ "$adapter" != "git-config-rollback" ]; then
+    err "routing not resolved from ToolAdapter (adapter=$adapter queue=$queue)"; return 1
+  fi
 }
 
 assert_evidence() {
@@ -178,7 +263,7 @@ assert_evidence() {
   sealed="$(k -n "$NS" get evidencebundle "$ev" -o 'jsonpath={.status.sealed}' 2>/dev/null || true)"
   digest="$(k -n "$NS" get evidencebundle "$ev" -o 'jsonpath={.status.digest}' 2>/dev/null || true)"
   info "EvidenceBundle/$ev sealed=$sealed digest=$digest"
-  [ "$sealed" = true ] && [ -n "$digest" ] || { err "evidence not sealed"; return 1; }
+  if [ "$sealed" != true ] || [ -z "$digest" ]; then err "evidence not sealed"; return 1; fi
 }
 
 evidence_grep() { # <pathrun> <pattern>

@@ -26,9 +26,19 @@
         },
         "additionalPrinterColumns": [
           {
-            "name": "Ready",
+            "name": "Decision",
             "type": "string",
-            "jsonPath": ".status.conditions[?(@.type=='Ready')].status"
+            "jsonPath": ".spec.decision"
+          },
+          {
+            "name": "RequestedBy",
+            "type": "string",
+            "jsonPath": ".spec.requestedBy"
+          },
+          {
+            "name": "DecidedBy",
+            "type": "string",
+            "jsonPath": ".spec.decidedBy"
           },
           {
             "name": "Age",
@@ -51,11 +61,94 @@
               },
               "spec": {
                 "type": "object",
-                "x-kubernetes-preserve-unknown-fields": true
+                "required": [
+                  "pathRunRef",
+                  "step",
+                  "proposalDigest",
+                  "requestedBy",
+                  "decision"
+                ],
+                "properties": {
+                  "pathRunRef": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "uid": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "name"
+                    ]
+                  },
+                  "step": {
+                    "type": "string"
+                  },
+                  "proposalDigest": {
+                    "type": "string"
+                  },
+                  "requestedBy": {
+                    "type": "string"
+                  },
+                  "decision": {
+                    "type": "string",
+                    "enum": [
+                      "Pending",
+                      "Approved",
+                      "Rejected"
+                    ]
+                  },
+                  "decidedBy": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
               },
               "status": {
                 "type": "object",
-                "x-kubernetes-preserve-unknown-fields": true
+                "properties": {
+                  "decidedAt": {
+                    "type": "string"
+                  },
+                  "conditions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "type",
+                        "status"
+                      ],
+                      "properties": {
+                        "type": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "lastTransitionTime": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }

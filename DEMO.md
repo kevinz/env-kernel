@@ -36,13 +36,13 @@ make down     # 删除本地集群
 | 执行过程 | Temporal | 持久化工作流（workflow）`pathrun-<PathRun UID>`，负责审批等待、失败重试与断点恢复 |
 | 审计 | Evidence | Executor（Temporal worker）挂载卷上的审计 JSON，加上 EvidenceBundle status 里的封存标记（sealed）与摘要（digest） |
 
-围绕上述真相分工，权限与策略按层次各司其职：控制面访问归 Kubernetes RBAC 管；准入层的 Admission CEL 负责校验必填引用字段非空、拒绝外部传入的路由输入，并强制 spec 不可变（除 `suspended` 外）。至于被引用对象是否存在、是否同属当前 Project，由 controller 在调谐（reconcile）时完成核验（ADR-0005，不引入 Webhook；`SubjectAccessReview` 尚未实现）。一旦进入离开 API server 的数据面操作，则交由内嵌策略引擎 Cedar 评估（命中 `secrets/**` 直接 forbid、高风险生产变更返回 `RequireApproval`、不完整提案返回 `RejectWithFeedback`）。
+围绕上述真相分工，权限与策略按层次各司其职：控制面访问归 Kubernetes RBAC 管；准入层的 Admission CEL 负责校验必填引用字段非空、拒绝外部传入的路由输入、强制 `PathRun` spec 不可变（除 `suspended` 外），并强制 `Approval` 自审批拦截与不可篡改（`decidedBy` 必须等于请求用户且不得等于 `requestedBy`，决策仅从 `Pending` 出发，身份字段与已决策 spec 不可变）。至于被引用对象是否存在、是否同属当前 Project，由 controller 在调谐（reconcile）时完成核验（ADR-0005，不引入 Webhook；`SubjectAccessReview` 尚未实现）。一旦进入离开 API server 的数据面操作，则交由内嵌策略引擎 Cedar 评估（命中 `secrets/**` 直接 forbid、高风险生产变更返回 `RequireApproval`、不完整提案返回 `RejectWithFeedback`）。
 
 理清了职责分工，下面五幕演示就把常规变更、越权试探、残缺提案、进程崩溃和模型替换逐一放进集群真跑一遍。
 
 ## 五幕
 
-整场五幕由 `scripts/demo-five-scenes.sh` 全自动串起（脚本会代人工执行 `kubectl patch approval` 模拟审批放行，全程无需手动交互）。跑完后终端汇总 5 项 PASS/FAIL，所有现场资源都留在集群内，随时可用 `kubectl` 复查。
+整场五幕由 `scripts/demo-five-scenes.sh` 全自动串起（脚本以 `--as=demo-human` 模拟审批人登录执行 `kubectl patch approval` 放行，并在首次批准前断言伪造 `decidedBy`、同账号自审批、空 `decidedBy` 三条负例均被 Admission CEL 拒绝）。跑完后终端汇总 5 项 PASS/FAIL，所有现场资源都留在集群内，随时可用 `kubectl` 复查。
 
 1. **正常回滚**：面对坏配置（30s 超时/10 次重试/experimental），mock Agent 只交出一份结构化提案；Gate 判定高危并返回 `RequireApproval`，审批通过后由 Executor 幂等回滚到 3000/2/stable，最后封存 Evidence。证明：哪怕是最顺利的常规路径（happy path），走的也是受控契约，绝非临时起意（ad-hoc）的野路子直改。
 2. **越权拒绝**：提案试图触碰 `secrets/api-key.yaml`，刚到门禁就被 Cedar 的 forbid 规则直接 Deny——不进审批、不触发执行，Git HEAD 纹丝不动。证明：越权企图在执行前就被确定性规则当场截停，风险漏不到下游。
@@ -58,7 +58,20 @@ make down     # 删除本地集群
 ./examples/env-kernel-dataset/run.sh
 ```
 
-场景与实现细节见 [`examples/env-kernel-dataset/README.md`](examples/env-kernel-dataset/README.md)。上面展示的是已端到端跑通的闭环，下面同样把当前尚未实现的能力与限制原样摊开。
+场景与实现细节见 [`examples/env-kernel-dataset/README.md`](examples/env-kernel-dataset/README.md)。
+
+### 延伸验证：指标 Gate 两幕（Prometheus verify + 通用 Compensate）
+
+除了执行前由内嵌 Cedar 判定的**策略 Gate**，扩展还可以实现执行后的确定性**指标 Gate**（阈值与查询配置存于平台托管的 `ToolAdapter.spec.config`，提交者 `inputs` 无法覆盖）：
+
+```bash
+./examples/env-kernel-gate-prometheus/run.sh
+```
+
+- **幕 A（指标恢复 → `Succeeded`）**：清理 override、重置坏配置，带 `inputs` 阈值覆盖企图提交 `PathRun`；审批通过并回滚后，轮询 Prometheus（底层为 demo 级合成 `fake-exporter`）至 10s 均值 `<= 0.05`，Evidence 记录完整 PromQL、观测值、阈值与 `passed=true`。
+- **幕 B（指标不恢复 → `Failed` + 补偿）**：写入 override=0.20 模拟指标卡死，验证超时后返回 `OK=false`（不抛 error，避免重试放大轮询窗口），内核按 `CompensateDeclared` 派发通用 `Compensate` activity 执行 `git revert`，Evidence 记录 `passed=false`、`verify failed:` 与 `compensate ok:` 及 revert revision。
+
+细节与诚实边界见 [`examples/env-kernel-gate-prometheus/README.md`](examples/env-kernel-gate-prometheus/README.md)。上面展示的是已端到端跑通的闭环，下面同样把当前尚未实现的能力与限制原样摊开。
 
 ## 诚实边界
 
@@ -67,11 +80,13 @@ make down     # 删除本地集群
 - **`GoldenPath.spec.steps` 未被引擎解释**：工作流顺序在 Go `PathRunWorkflow` 中硬编码，controller 只读 Tool step 解析 `ToolAdapter`；DSL 解释器属后续工作。
 - **digest 锁定层级（ADR-0005）**：`status.pinned` 是 controller 对集群内 GoldenPath spec+注解、policyRef+内嵌 Cedar 基线算的 SHA-256；引用背后的外部 Git 对象尚未抓取哈希，引用不变而外部文件变化不会改变 digest。
 - **`Trigger` 与 `ToolGrant` 仅为空壳 CRD**：尚无 reconciler 或执行期生效逻辑。
-- **补偿（`Compensate`）与结果不确定升级未实现**：`Verify` 失败后直接将 `PathRun` 标为 `Failed`。
+- **补偿（`Compensate`）与结果不确定升级**：内核工作流已实现通用 `Compensate` 调度（仅当 `ToolAdapter.spec.compensate.supported=true` 且 `Verify` 失败时派发）。目前仅 `examples/env-kernel-gate-prometheus/` 实现了 demo 级 `git revert` 补偿；`env-kernel-sre` 与 `env-kernel-dataset` 仍声明未支持（`supported=false`）；结果不确定升级尚未实现。
 - **`dedupeKey` 去重与单活跃 `PathRun` 未实现**。
-- **自审批拦截与 `Approval` 不可篡改未在代码或 Admission 强制校验**：演示脚本以集群管理员身份 patch `Approval` 并写入模拟 `decidedBy`。
+- **自审批拦截与 `Approval` 不可篡改（已实证，含演示边界）**：已由 `config/admission/approval-policy.yaml`（Admission CEL）强制校验身份字段不可变、决策仅从 `Pending` 出发、已决策 spec 不可变、`decidedBy` 非空且等于请求用户、`decidedBy != requestedBy`（含对应 ServiceAccount 身份）；`demo-five-scenes.sh` 在首次批准前实测三条负例被拒。**演示边界**：本地演示脚本以集群管理员 impersonation（`--as=demo-human` / `--as=demo-data-owner` / `--as=demo-sre-lead`）模拟审批人登录；真实部署须由审批人本人认证，同一条 Admission 策略不变。
+- **CRD 强 schema 与漂移检查（已实证，含未知字段口径）**：9 个 CRD 已补全 structural OpenAPI schema（无 `x-kubernetes-preserve-unknown-fields: true`、无 `additionalProperties: false`），DeepCopy 由 `controller-gen` 生成（不再依赖 `encoding/json`），打印列对齐真实状态字段，并配有 `scripts/ci/check-crd-schema.py` 漂移检查。**实测边界**：类型/枚举/必填违规恒被 API server 拒绝；未知字段在 strict 客户端（`kubectl` 默认 strict field validation）下被拒，而在非 strict 客户端（`kubectl apply --validate=false`）下静默修剪（不可宣称未知字段恒被拒绝）。`GitRef.digest` 保持可选，控制面锁定（`status.pinned`，ADR-0005）才是真相。
+- **CI 门禁状态（本地已验，GitHub 尚未实跑）**：`scripts/ci/` 四项检查脚本（域词、import 边界、静态 RBAC/token、CRD schema 漂移）已在本地实跑通过。`.github/workflows/ci.yaml`（快检）与 `.github/workflows/demo.yaml`（仅 `workflow_dispatch` 手动触发慢检，依赖 runner Docker）已入仓并完成本地语法校验，但**尚未在 GitHub Actions 实跑**（push 后需在 GitHub 验证）。
 - **Admission CEL 边界**：覆盖所有 Project 命名空间，管字段形状/路由输入/spec 不可变；引用存在性归 controller（缺失或跨 Project 则 PathRun Failed 并留 EvidenceBundle），无 Webhook，`SubjectAccessReview` 未实现。`ToolAdapter` schema 引用仅为声明，提案尚未按 schema 校验。
-- **`internal/workflow/llm.go` 无 API Key 鉴权且写死 SRE 回滚校验**：不支持带鉴权的 OpenAI-compatible 端点，也导致 `examples/env-kernel-dataset/` 目前无法切换至真模型（跟踪于 P1）。
+- **真实模型路径仍属 demo 级**：`internal/workflow/llm.go` 在 Pod 注入 API Key 时会发送 `Authorization: Bearer` header，prompt 与提案校验来自 GoldenPath context bundle；但第五幕默认使用集群内 `fake-model`，带鉴权的真实端点不在自动化验收范围内。
 - **演示级拓扑与模拟目标**：Temporal 为 `auto-setup` 单副本；Postgres **未挂载任何 Volume，直接写入容器层，Pod 重启数据即丢失**。执行对象是集群卷上的模拟 Git/CSV 仓库，不碰真实生产；Credential Broker 尚未实现。
 - **运行平台与集群形态**：当前借用完整 `k3s`/`kind` 节点，API-server-only（剥掉 scheduler/kubelet）仍是后续里程碑；目前仅在 Linux/WSL2 `amd64` 上验证，`macOS`/`arm64` 未测。
-- **内核/扩展边界清理待完成（P1）**：扩展示例当前仍 import `internal/workflow`，且 SRE 切片辅助逻辑仍寄生在 `internal/workflow` 与 `internal/cedarpolicy`。
+- **内核/扩展边界**：`examples/env-kernel-dataset/` 与 `examples/env-kernel-gate-prometheus/` 已为独立 Go module 且仅依赖 `pkg/contract`（由 `scripts/ci/check-import-boundary.sh` 机械化检查）；`api/`、`internal/`、`pkg/` 非测试 Go 代码零域词（`cmd/` 含 demo 接线不在范围内）。

@@ -73,8 +73,9 @@ info "identity check: data-agent update approvals = $agent_approve (want: no)"
 info "identity check: data-agent get secrets      = $agent_secrets (want: no)"
 agent_adapter_write="$(k auth can-i create tooladapters -n "$NS" --as="$DATA_AGENT_SA" 2>/dev/null || true)"
 info "identity check: data-agent create tooladapters = $agent_adapter_write (want: no)"
-[ "$agent_approve" = "no" ] && [ "$agent_secrets" = "no" ] && [ "$agent_adapter_write" = "no" ] \
-  || die "data-agent RBAC check failed (update_approvals=$agent_approve get_secrets=$agent_secrets create_tooladapters=$agent_adapter_write)"
+if [ "$agent_approve" != "no" ] || [ "$agent_secrets" != "no" ] || [ "$agent_adapter_write" != "no" ]; then
+  die "data-agent RBAC check failed (update_approvals=$agent_approve get_secrets=$agent_secrets create_tooladapters=$agent_adapter_write)"
+fi
 
 adm_out=""
 adm_rc=0
@@ -86,6 +87,9 @@ metadata:
   namespace: $NS
 spec:
   goldenPathRef: {kind: GoldenPath, name: ""}
+  agentRef: {kind: AgentDefinition, name: data-agent}
+  targetRef: {kind: ResourceBinding, name: orders-daily}
+  dedupeKey: "check:malformed-admission"
 EOF
 )" || adm_rc=$?
 [ "$adm_rc" -ne 0 ] || die "admission check failed: malformed PathRun in $NS was unexpectedly accepted"
@@ -139,7 +143,9 @@ info "created PathRun/$NAME (proposal -> gate -> approval -> extension tool -> v
 wait_phase "WaitingApproval/Approval"
 APPROVAL="$(field '{.status.approvalRef.name}')"; [ -n "$APPROVAL" ] || APPROVAL="$NAME-approval"
 info "Cedar gate required approval for high-risk prod dataset change; human approves Approval/$APPROVAL"
-k -n "$NS" patch approval "$APPROVAL" --type=merge \
+# Local demo uses cluster-admin impersonation (--as=demo-data-owner) to
+# simulate approver login; real deployments authenticate approvers directly.
+k -n "$NS" patch approval "$APPROVAL" --as=demo-data-owner --type=merge \
   -p '{"spec":{"decision":"Approved","decidedBy":"demo-data-owner","reason":"verified against source orders"}}' >/dev/null
 wait_phase "Succeeded/EvidenceSealed"
 
@@ -157,13 +163,14 @@ QUEUE="$(field '{.status.toolTaskQueue}')"
 ADAPTER="$(field '{.status.toolAdapterRef.name}')"
 info "locked: goldenPathDigest=$GP_DIGEST toolAdapter=$ADAPTER toolTaskQueue=$QUEUE"
 case "$GP_DIGEST" in sha256:????????????????????????????????????????????????????????????????) ;; *) die "status.pinned.goldenPathDigest not controller-locked: $GP_DIGEST" ;; esac
-[ "$QUEUE" = "env-kernel-tools-dataset" ] && [ "$ADAPTER" = "dataset-correction" ] \
-  || die "routing not resolved from ToolAdapter (adapter=$ADAPTER queue=$QUEUE)"
+if [ "$QUEUE" != "env-kernel-tools-dataset" ] || [ "$ADAPTER" != "dataset-correction" ]; then
+  die "routing not resolved from ToolAdapter (adapter=$ADAPTER queue=$QUEUE)"
+fi
 EV="$(field '{.status.evidenceRef.name}')"; [ -n "$EV" ] || EV="$NAME-evidence"
 SEALED="$(k -n "$NS" get evidencebundle "$EV" -o 'jsonpath={.status.sealed}')"
 DIGEST="$(k -n "$NS" get evidencebundle "$EV" -o 'jsonpath={.status.digest}')"
 info "EvidenceBundle/$EV sealed=$SEALED digest=$DIGEST"
-[ "$SEALED" = true ] && [ -n "$DIGEST" ] || die "evidence not sealed"
+if [ "$SEALED" != true ] || [ -z "$DIGEST" ]; then die "evidence not sealed"; fi
 UID_="$(field '{.metadata.uid}')"
 SYS_POD="$(k -n "$SYS_NS" get pod -l app=envkernel-worker --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')"
 info "evidence history:"

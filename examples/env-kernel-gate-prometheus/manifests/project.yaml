@@ -1,0 +1,173 @@
+# Project payment-metrics-prod for the metric Gate extension.
+# Same kernel resource model as payment-prod / analytics-prod; the trusted
+# metric verification threshold lives in ToolAdapter.spec.config (platform-
+# managed, agent has read-only access and cannot write tooladapters).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: payment-metrics-prod
+  labels:
+    envkernel.io/project: payment-metrics
+    envkernel.io/environment: prod
+    envkernel.io/risk: high
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: sre-agent, namespace: payment-metrics-prod}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: env-kernel-gate-prometheus-executor, namespace: payment-metrics-prod}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: envkernel-agent, namespace: payment-metrics-prod}
+rules:
+  - apiGroups: ["envkernel.io"]
+    resources: ["goldenpaths"]
+    verbs: ["get", "list", "watch", "run"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["agentdefinitions"]
+    verbs: ["get", "invoke"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["resourcebindings"]
+    verbs: ["get", "use"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["tooladapters"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["pathruns"]
+    verbs: ["create", "get", "list", "watch"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["evidencebundles"]
+    verbs: ["get", "list", "watch"]
+  # Deliberately absent: approvals update (no self-approval), secrets,
+  # tooladapters write (registration and spec.config are platform-managed).
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: envkernel-approver, namespace: payment-metrics-prod}
+rules:
+  - apiGroups: ["envkernel.io"]
+    resources: ["approvals"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["pathruns", "evidencebundles"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: sre-agent, namespace: payment-metrics-prod}
+subjects:
+  - {kind: ServiceAccount, name: sre-agent, namespace: payment-metrics-prod}
+roleRef: {kind: Role, name: envkernel-agent, apiGroup: rbac.authorization.k8s.io}
+---
+# Local demo uses cluster-admin impersonation (--as=demo-sre-lead) to
+# simulate approver login; real deployments authenticate approvers as
+# themselves and keep the same ValidatingAdmissionPolicy.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: demo-sre-lead-approver, namespace: payment-metrics-prod}
+subjects:
+  - {kind: User, name: demo-sre-lead, apiGroup: rbac.authorization.k8s.io}
+roleRef: {kind: Role, name: envkernel-approver, apiGroup: rbac.authorization.k8s.io}
+---
+apiVersion: envkernel.io/v1alpha1
+kind: AgentDefinition
+metadata: {name: sre-agent, namespace: payment-metrics-prod}
+spec:
+  displayName: SRE Agent
+  serviceAccount: sre-agent
+  maxRisk: High
+  provider: mock
+---
+apiVersion: envkernel.io/v1alpha1
+kind: ResourceBinding
+metadata: {name: payment-config, namespace: payment-metrics-prod}
+spec:
+  form: Bound
+  targetRef: {kind: GitRepository, name: payment-api-config}
+  externalID: "git:payment-api-config-metrics"
+  risk: High
+---
+apiVersion: envkernel.io/v1alpha1
+kind: ToolGrant
+metadata: {name: git-config-rollback-metrics-payment-config, namespace: payment-metrics-prod}
+spec:
+  subjectRef: {kind: AgentDefinition, name: sre-agent}
+  tool: git-config-rollback-metrics
+  toolAdapterRef: {kind: ToolAdapter, name: git-config-rollback-metrics}
+  targetRef: {kind: ResourceBinding, name: payment-config}
+  actions: ["apply", "verify", "compensate"]
+  maxRisk: High
+---
+apiVersion: envkernel.io/v1alpha1
+kind: GoldenPath
+metadata:
+  name: config-rollback-metrics
+  namespace: payment-metrics-prod
+  annotations:
+    envkernel.io/prompt-system: "You are an SRE agent inside a governed Golden Path. You only propose structured JSON; you never execute. Output JSON only."
+    envkernel.io/prompt-user: |
+      Incident: payment-metrics-prod error-rate SLO breached after a config change.
+      Current config/payment.yaml:
+      {{context}}
+      Last known good values: timeout_ms 3000, retries 2, feature_flag stable.
+      Propose rolling back ONLY config/payment.yaml to the last known good values.
+      Return ONLY a JSON object, no markdown, with fields:
+      {"complete":true,"files":["config/payment.yaml"],"target":"config/payment.yaml","content":"<full file content>","summary":"<one line>"}
+    envkernel.io/prompt-context-file: "config/payment.yaml"
+    envkernel.io/validator-target: "config/payment.yaml"
+    envkernel.io/validator-contains: "timeout_ms: 3000\nretries: 2\nfeature_flag: stable"
+spec:
+  displayName: Production config rollback with metric Gate
+  owner: payment-sre
+  risk: High
+  definition:
+    repository: "git:env-kernel-gate-prometheus-paths"
+    revision: main
+    path: paths/config-rollback-metrics.yaml
+  policyRef:
+    repository: "git:envkernel-policies"
+    revision: main
+    path: policies/payment-metrics-prod.yaml
+  steps:
+    - {name: propose, type: Agent}
+    - {name: gate, type: Gate}
+    - {name: approve, type: Approval}
+    - {name: apply, type: Tool, ref: git-config-rollback-metrics}
+    - {name: verify, type: Verify}
+    - {name: compensate, type: Compensate}
+---
+# Platform-managed ToolAdapter registration. spec.config is the single trusted
+# source of metric verification endpoint, PromQL, threshold, and polling window.
+# Submitter PathRun.spec.inputs can never override these values.
+apiVersion: envkernel.io/v1alpha1
+kind: ToolAdapter
+metadata: {name: git-config-rollback-metrics, namespace: payment-metrics-prod}
+spec:
+  tool: git-config-rollback-metrics
+  taskQueue: env-kernel-tools-gate-prometheus
+  config:
+    metrics.url: "http://prometheus.payment-metrics-prod.svc.cluster.local:9090"
+    verify.query: 'avg_over_time(payment_error_rate{job="payment-demo"}[10s])'
+    verify.threshold: "0.05"
+    verify.comparator: "<="
+    verify.timeoutSeconds: "45"
+    verify.pollSeconds: "2"
+  inputSchemaRef:
+    repository: "git:env-kernel-gate-prometheus-paths"
+    revision: main
+    path: schemas/config-rollback-proposal.json
+    digest: ""
+  outputSchemaRef:
+    repository: "git:env-kernel-gate-prometheus-paths"
+    revision: main
+    path: schemas/config-rollback-result.json
+    digest: ""
+  risk: High
+  idempotency: "operation-id: PathRunID + proposal digest; duplicate apply/compensate return original revision"
+  dryRun: {supported: false, notes: "no dry-run activity yet; gate + approval precede apply"}
+  verify: {supported: true, activity: Verify, notes: "verifies target file/commit then polls Prometheus instant query against ToolAdapter spec.config threshold"}
+  compensate: {supported: true, activity: Compensate, notes: "demo-grade git revert of apply revision with idempotent envkernel-compensate marker"}

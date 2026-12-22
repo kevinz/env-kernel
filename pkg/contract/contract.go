@@ -14,8 +14,9 @@ const (
 
 	// Generic activity names dispatched by the kernel workflow to whichever
 	// executor queue handles the tool step.
-	ActivityApply  = "Apply"
-	ActivityVerify = "Verify"
+	ActivityApply      = "Apply"
+	ActivityVerify     = "Verify"
+	ActivityCompensate = "Compensate"
 )
 
 // PromptBundle carries the model prompt and optional context file reference
@@ -66,6 +67,13 @@ type Input struct {
 	Tool          string
 	ToolAdapter   string
 	ToolTaskQueue string
+
+	// Platform-managed registration config copied from ToolAdapter.Spec.Config
+	// by the controller. Submitter inputs never populate this map.
+	ToolConfig map[string]string
+	// CompensateDeclared reflects ToolAdapter.Spec.Compensate.Supported,
+	// copied by the controller from the registration.
+	CompensateDeclared bool
 
 	// Control-plane-locked definition digests (ADR-0005 C2), recorded in
 	// evidence. Never submitter-supplied.
@@ -119,6 +127,30 @@ type ApplyResult struct {
 	Duplicate bool
 }
 
+// VerifyCheck records one deterministic post-apply verification check.
+type VerifyCheck struct {
+	Name       string `json:"name"`
+	Expression string `json:"expression,omitempty"`
+	Observed   string `json:"observed,omitempty"`
+	Threshold  string `json:"threshold,omitempty"`
+	Passed     bool   `json:"passed"`
+}
+
+// VerifyResult is returned by an adapter's Verify activity.
+type VerifyResult struct {
+	OK     bool          `json:"ok"`
+	Detail string        `json:"detail,omitempty"`
+	Checks []VerifyCheck `json:"checks,omitempty"`
+}
+
+// CompensateResult is returned by an adapter's Compensate activity.
+type CompensateResult struct {
+	OK        bool   `json:"ok"`
+	Detail    string `json:"detail,omitempty"`
+	Revision  string `json:"revision,omitempty"`
+	Duplicate bool   `json:"duplicate,omitempty"`
+}
+
 // Output is the terminal workflow output sealed into evidence.
 type Output struct {
 	PathRunID string
@@ -145,8 +177,9 @@ type State struct {
 }
 
 // ToolAdapter is the contract implemented by every out-of-kernel tool
-// executor registered under ActivityApply / ActivityVerify.
+// executor registered under ActivityApply / ActivityVerify / ActivityCompensate.
 type ToolAdapter interface {
 	Apply(ctx context.Context, in Input, p Proposal) (ApplyResult, error)
-	Verify(ctx context.Context, in Input, p Proposal, apply ApplyResult) (bool, error)
+	Verify(ctx context.Context, in Input, p Proposal, apply ApplyResult) (VerifyResult, error)
+	Compensate(ctx context.Context, in Input, p Proposal, apply ApplyResult, verify VerifyResult) (CompensateResult, error)
 }

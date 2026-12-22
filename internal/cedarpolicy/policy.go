@@ -25,7 +25,7 @@ const (
 type Input struct {
 	Principal        string // e.g. project-prod/agent (required)
 	Resource         string // e.g. app-config (required)
-	ResourceKind     string // e.g. Dataset | ResourceBinding (required)
+	ResourceKind     string // e.g. ResourceBinding | GitRepository (required)
 	Environment      string
 	Risk             string
 	Approved         bool

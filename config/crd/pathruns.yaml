@@ -26,9 +26,19 @@
         },
         "additionalPrinterColumns": [
           {
-            "name": "Ready",
+            "name": "Phase",
             "type": "string",
-            "jsonPath": ".status.conditions[?(@.type=='Ready')].status"
+            "jsonPath": ".status.phase"
+          },
+          {
+            "name": "Step",
+            "type": "string",
+            "jsonPath": ".status.currentStep"
+          },
+          {
+            "name": "WorkflowID",
+            "type": "string",
+            "jsonPath": ".status.workflowID"
           },
           {
             "name": "Age",
@@ -51,11 +61,273 @@
               },
               "spec": {
                 "type": "object",
-                "x-kubernetes-preserve-unknown-fields": true
+                "required": [
+                  "goldenPathRef",
+                  "agentRef",
+                  "targetRef",
+                  "dedupeKey"
+                ],
+                "properties": {
+                  "goldenPathRef": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "uid": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "name"
+                    ]
+                  },
+                  "agentRef": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "uid": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "name"
+                    ]
+                  },
+                  "targetRef": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "uid": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "name"
+                    ]
+                  },
+                  "triggerRef": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "uid": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "name"
+                    ]
+                  },
+                  "dedupeKey": {
+                    "type": "string"
+                  },
+                  "inputs": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  },
+                  "pinned": {
+                    "type": "object",
+                    "properties": {
+                      "goldenPathDigest": {
+                        "type": "string"
+                      },
+                      "policyDigest": {
+                        "type": "string"
+                      },
+                      "skillDigests": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "promptDigest": {
+                        "type": "string"
+                      },
+                      "agentGeneration": {
+                        "type": "integer",
+                        "format": "int64"
+                      }
+                    },
+                    "required": [
+                      "goldenPathDigest",
+                      "policyDigest"
+                    ]
+                  },
+                  "supersedes": {
+                    "type": "string"
+                  },
+                  "suspended": {
+                    "type": "boolean"
+                  }
+                }
               },
               "status": {
                 "type": "object",
-                "x-kubernetes-preserve-unknown-fields": true
+                "properties": {
+                  "phase": {
+                    "type": "string",
+                    "enum": [
+                      "Pending",
+                      "Running",
+                      "WaitingApproval",
+                      "Succeeded",
+                      "Failed",
+                      "Cancelled",
+                      "Superseded"
+                    ]
+                  },
+                  "workflowID": {
+                    "type": "string"
+                  },
+                  "currentStep": {
+                    "type": "string"
+                  },
+                  "approvalRef": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "uid": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "evidenceRef": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "uid": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "pinned": {
+                    "type": "object",
+                    "properties": {
+                      "goldenPathDigest": {
+                        "type": "string"
+                      },
+                      "policyDigest": {
+                        "type": "string"
+                      },
+                      "skillDigests": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "promptDigest": {
+                        "type": "string"
+                      },
+                      "agentGeneration": {
+                        "type": "integer",
+                        "format": "int64"
+                      }
+                    }
+                  },
+                  "toolAdapterRef": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "uid": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "toolTaskQueue": {
+                    "type": "string"
+                  },
+                  "observedGeneration": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "conditions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "type",
+                        "status"
+                      ],
+                      "properties": {
+                        "type": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "lastTransitionTime": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }

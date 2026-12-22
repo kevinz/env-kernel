@@ -99,3 +99,85 @@ func TestPathRunAdmissionPolicyStructure(t *testing.T) {
 		t.Fatal("missing UPDATE validation locking terminal PathRun spec")
 	}
 }
+
+func TestApprovalAdmissionPolicyStructure(t *testing.T) {
+	path := filepath.Join("..", "..", "config", "admission", "approval-policy.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	docs := bytes.Split(raw, []byte("\n---\n"))
+	if len(docs) != 2 {
+		t.Fatalf("expected 2 YAML/JSON documents in %s, got %d", path, len(docs))
+	}
+
+	var policy admissionregistrationv1.ValidatingAdmissionPolicy
+	if err := json.Unmarshal(bytes.TrimSpace(docs[0]), &policy); err != nil {
+		t.Fatalf("unmarshal ValidatingAdmissionPolicy: %v", err)
+	}
+	var binding admissionregistrationv1.ValidatingAdmissionPolicyBinding
+	if err := json.Unmarshal(bytes.TrimSpace(docs[1]), &binding); err != nil {
+		t.Fatalf("unmarshal ValidatingAdmissionPolicyBinding: %v", err)
+	}
+
+	if policy.Spec.FailurePolicy == nil || *policy.Spec.FailurePolicy != admissionregistrationv1.Fail {
+		t.Fatalf("expected failurePolicy=Fail, got %v", policy.Spec.FailurePolicy)
+	}
+	if policy.Spec.MatchConstraints == nil || len(policy.Spec.MatchConstraints.ResourceRules) != 1 {
+		t.Fatalf("expected 1 resourceRule, got %+v", policy.Spec.MatchConstraints)
+	}
+	rule := policy.Spec.MatchConstraints.ResourceRules[0]
+	if len(rule.Operations) != 1 || rule.Operations[0] != admissionregistrationv1.Update {
+		t.Fatalf("expected UPDATE only, got %v", rule.Operations)
+	}
+	if len(rule.Resources) != 1 || rule.Resources[0] != "approvals" {
+		t.Fatalf("expected resources=[approvals] (excluding status), got %v", rule.Resources)
+	}
+
+	if binding.Spec.PolicyName != policy.Name {
+		t.Fatalf("binding policyName %q != policy name %q", binding.Spec.PolicyName, policy.Name)
+	}
+	sel := binding.Spec.MatchResources.NamespaceSelector
+	foundExists := false
+	for _, expr := range sel.MatchExpressions {
+		if expr.Key == "envkernel.io/project" && expr.Operator == metav1.LabelSelectorOpExists {
+			foundExists = true
+		}
+	}
+	if !foundExists {
+		t.Fatalf("expected namespaceSelector Exists envkernel.io/project, got %+v", sel.MatchExpressions)
+	}
+
+	var hasIdentityImmutable, hasPendingTransition, hasDecidedByRequired, hasEqualsUser, hasNoSelfApproval, hasPendingEmptyDecidedBy bool
+	for _, v := range policy.Spec.Validations {
+		if strings.Contains(v.Expression, "requestedBy") &&
+			strings.Contains(v.Expression, "pathRunRef") &&
+			strings.Contains(v.Expression, "proposalDigest") &&
+			strings.Contains(v.Expression, "step") {
+			hasIdentityImmutable = true
+		}
+		if strings.Contains(v.Expression, "oldObject.spec.decision == 'Pending'") &&
+			strings.Contains(v.Expression, "object.spec == oldObject.spec") {
+			hasPendingTransition = true
+		}
+		if strings.Contains(v.Message, "decidedBy is required") {
+			hasDecidedByRequired = true
+		}
+		if strings.Contains(v.Expression, "request.userInfo.username") &&
+			strings.Contains(v.Message, "decidedBy must equal the requesting user") {
+			hasEqualsUser = true
+		}
+		if strings.Contains(v.Expression, "decidedBy != oldObject.spec.requestedBy") &&
+			strings.Contains(v.Message, "self-approval is forbidden") {
+			hasNoSelfApproval = true
+		}
+		if strings.Contains(v.Expression, "object.spec.decision == 'Pending'") &&
+			strings.Contains(v.Expression, "object.spec.decidedBy == ''") {
+			hasPendingEmptyDecidedBy = true
+		}
+	}
+	if !hasIdentityImmutable || !hasPendingTransition || !hasDecidedByRequired || !hasEqualsUser || !hasNoSelfApproval || !hasPendingEmptyDecidedBy {
+		t.Fatalf("missing expected CEL rules: identity=%v pendingTransition=%v required=%v equalsUser=%v noSelfApproval=%v pendingEmpty=%v",
+			hasIdentityImmutable, hasPendingTransition, hasDecidedByRequired, hasEqualsUser, hasNoSelfApproval, hasPendingEmptyDecidedBy)
+	}
+}

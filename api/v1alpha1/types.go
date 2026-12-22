@@ -217,10 +217,13 @@ type ToolAdapterSpec struct {
 	Risk            RiskLevel `json:"risk"`
 	// Idempotency declares the deduplication contract, e.g.
 	// "operation-id: PathRunID + proposal digest".
-	Idempotency string                `json:"idempotency"`
-	DryRun      CapabilityDeclaration `json:"dryRun"`
-	Verify      CapabilityDeclaration `json:"verify"`
-	Compensate  CapabilityDeclaration `json:"compensate"`
+	Idempotency string `json:"idempotency"`
+	// Config holds platform-managed registration configuration copied into the
+	// workflow input by the controller, never populated from submitter inputs.
+	Config     map[string]string     `json:"config,omitempty"`
+	DryRun     CapabilityDeclaration `json:"dryRun"`
+	Verify     CapabilityDeclaration `json:"verify"`
+	Compensate CapabilityDeclaration `json:"compensate"`
 }
 
 type ToolAdapterStatus struct {
@@ -288,108 +291,135 @@ type ResourceBindingStatus struct {
 // Kubernetes object wrappers. The spec/status structs above remain the domain
 // contract; these wrappers make them usable by controller-runtime.
 
+// +kubebuilder:object:root=true
 type AgentDefinition struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              AgentDefinitionSpec   `json:"spec,omitempty"`
 	Status            AgentDefinitionStatus `json:"status,omitempty"`
 }
+
+// +kubebuilder:object:root=true
 type AgentDefinitionList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []AgentDefinition `json:"items"`
 }
 
+// +kubebuilder:object:root=true
 type GoldenPath struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              GoldenPathSpec   `json:"spec,omitempty"`
 	Status            GoldenPathStatus `json:"status,omitempty"`
 }
+
+// +kubebuilder:object:root=true
 type GoldenPathList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []GoldenPath `json:"items"`
 }
 
+// +kubebuilder:object:root=true
 type PathRun struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              PathRunSpec   `json:"spec,omitempty"`
 	Status            PathRunStatus `json:"status,omitempty"`
 }
+
+// +kubebuilder:object:root=true
 type PathRunList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []PathRun `json:"items"`
 }
 
+// +kubebuilder:object:root=true
 type Trigger struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              TriggerSpec   `json:"spec,omitempty"`
 	Status            TriggerStatus `json:"status,omitempty"`
 }
+
+// +kubebuilder:object:root=true
 type TriggerList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []Trigger `json:"items"`
 }
 
+// +kubebuilder:object:root=true
 type ToolGrant struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              ToolGrantSpec   `json:"spec,omitempty"`
 	Status            ToolGrantStatus `json:"status,omitempty"`
 }
+
+// +kubebuilder:object:root=true
 type ToolGrantList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []ToolGrant `json:"items"`
 }
 
+// +kubebuilder:object:root=true
 type ToolAdapter struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              ToolAdapterSpec   `json:"spec,omitempty"`
 	Status            ToolAdapterStatus `json:"status,omitempty"`
 }
+
+// +kubebuilder:object:root=true
 type ToolAdapterList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []ToolAdapter `json:"items"`
 }
 
+// +kubebuilder:object:root=true
 type Approval struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              ApprovalSpec   `json:"spec,omitempty"`
 	Status            ApprovalStatus `json:"status,omitempty"`
 }
+
+// +kubebuilder:object:root=true
 type ApprovalList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []Approval `json:"items"`
 }
 
+// +kubebuilder:object:root=true
 type EvidenceBundle struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              EvidenceBundleSpec   `json:"spec,omitempty"`
 	Status            EvidenceBundleStatus `json:"status,omitempty"`
 }
+
+// +kubebuilder:object:root=true
 type EvidenceBundleList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []EvidenceBundle `json:"items"`
 }
 
+// +kubebuilder:object:root=true
 type ResourceBinding struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 	Spec              ResourceBindingSpec   `json:"spec,omitempty"`
 	Status            ResourceBindingStatus `json:"status,omitempty"`
 }
+
+// +kubebuilder:object:root=true
 type ResourceBindingList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`

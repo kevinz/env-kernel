@@ -163,28 +163,62 @@ func (Activities) Apply(ctx context.Context, in contract.Input, p contract.Propo
 
 // Verify re-reads the target file and verifies exactly one commit carries the
 // operation ID.
-func (Activities) Verify(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult) (bool, error) {
+func (Activities) Verify(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult) (contract.VerifyResult, error) {
+	const checkName = "target-file-and-commit"
+	const threshold = "exact content + 1 operation commit"
 	targetDir := in.Params["targetDir"]
 	if targetDir == "" {
-		return false, fmt.Errorf("params.targetDir is required")
+		return contract.VerifyResult{
+			OK:     false,
+			Detail: "params.targetDir is required",
+			Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: "missing-targetDir", Threshold: threshold, Passed: false}},
+		}, nil
 	}
 	data, err := os.ReadFile(filepath.Join(targetDir, p.Target))
 	if err != nil {
-		return false, err
+		return contract.VerifyResult{
+			OK:     false,
+			Detail: fmt.Sprintf("read %s failed: %v", p.Target, err),
+			Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: "read-error", Threshold: threshold, Passed: false}},
+		}, nil
 	}
 	if string(data) != p.Content {
-		return false, fmt.Errorf("verify failed: %s content mismatch", p.Target)
+		return contract.VerifyResult{
+			OK:     false,
+			Detail: fmt.Sprintf("%s content mismatch", p.Target),
+			Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: "content-mismatch", Threshold: threshold, Passed: false}},
+		}, nil
 	}
 	log, err := git(ctx, targetDir, "log", "--all", "--grep", "envkernel-operation: "+apply.Operation, "--format=%H")
 	if err != nil {
-		return false, err
+		return contract.VerifyResult{
+			OK:     false,
+			Detail: fmt.Sprintf("git log failed: %v", err),
+			Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: "git-error", Threshold: threshold, Passed: false}},
+		}, nil
 	}
 	count := 0
 	if log != "" {
 		count = len(strings.Split(log, "\n"))
 	}
 	if count != 1 {
-		return false, fmt.Errorf("verify failed: operation revision count=%d, want 1", count)
+		return contract.VerifyResult{
+			OK:     false,
+			Detail: fmt.Sprintf("operation revision count=%d, want 1", count),
+			Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: fmt.Sprintf("matched, commits=%d", count), Threshold: threshold, Passed: false}},
+		}, nil
 	}
-	return true, nil
+	return contract.VerifyResult{
+		OK:     true,
+		Detail: fmt.Sprintf("re-read %s: content matches proposal and 1 operation commit found", p.Target),
+		Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: "matched, commits=1", Threshold: threshold, Passed: true}},
+	}, nil
+}
+
+// Compensate is not supported by the env-kernel-sre adapter.
+func (Activities) Compensate(_ context.Context, _ contract.Input, _ contract.Proposal, _ contract.ApplyResult, _ contract.VerifyResult) (contract.CompensateResult, error) {
+	return contract.CompensateResult{
+		OK:     false,
+		Detail: "compensation not supported by env-kernel-sre adapter",
+	}, nil
 }

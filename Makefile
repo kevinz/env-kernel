@@ -53,7 +53,8 @@ images:
 	  docker build $$host_net $$build_args --target "$$target" -t "env-kernel/$$target:$(IMAGE_TAG)" . || exit 1; \
 	done
 
-# Full verification: vet/test (root + dataset module) -> five-scene demo ->
-# dataset extension. Any failure exits non-zero with a step summary.
+# Full verification: vet/test (root + dataset + gate-prometheus modules) ->
+# five-scene demo -> dataset extension -> gate-prometheus extension (two acts).
+# Any failure exits non-zero with a step summary.
 verify:
 	./scripts/verify.sh

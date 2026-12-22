@@ -60,22 +60,22 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 	}
 
 	state.Step = "ToolApply"
-	// Tool adapter extension point: apply/verify activities may live on
-	// an extension worker's own task queue (same activity contract:
-	// generic Apply/Verify names, idempotent by operation ID). Proposal,
-	// gate, approval and evidence stay on the kernel queue.
-	toolCtx := ctx
-	if in.ToolTaskQueue != "" {
-		toolCtx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-			TaskQueue:           in.ToolTaskQueue,
-			StartToCloseTimeout: 60 * time.Second,
-			RetryPolicy: &temporal.RetryPolicy{
-				InitialInterval:    time.Second,
-				BackoffCoefficient: 2,
-				MaximumAttempts:    3,
-			},
-		})
+	// Tool adapter extension point: apply/verify/compensate activities may
+	// live on an extension worker's own task queue (same activity contract:
+	// generic Apply/Verify/Compensate names, idempotent by operation ID).
+	// Proposal, gate, approval and evidence stay on the kernel queue.
+	toolOpts := workflow.ActivityOptions{
+		StartToCloseTimeout: 120 * time.Second,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    time.Second,
+			BackoffCoefficient: 2,
+			MaximumAttempts:    3,
+		},
 	}
+	if in.ToolTaskQueue != "" {
+		toolOpts.TaskQueue = in.ToolTaskQueue
+	}
+	toolCtx := workflow.WithActivityOptions(ctx, toolOpts)
 	var apply contract.ApplyResult
 	if err := workflow.ExecuteActivity(toolCtx, contract.ActivityApply, in, proposal).Get(ctx, &apply); err != nil {
 		return out, err
@@ -85,14 +85,58 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 	record("tool apply revision=" + apply.Revision)
 
 	state.Step = "Verify"
-	var ok bool
-	if err := workflow.ExecuteActivity(toolCtx, contract.ActivityVerify, in, proposal, apply).Get(ctx, &ok); err != nil || !ok {
+	var verify contract.VerifyResult
+	verifyErr := workflow.ExecuteActivity(toolCtx, contract.ActivityVerify, in, proposal, apply).Get(ctx, &verify)
+	for _, c := range verify.Checks {
+		record(fmt.Sprintf("verify check name=%s expression=\"%s\" observed=%s threshold=\"%s\" passed=%t",
+			c.Name, c.Expression, c.Observed, c.Threshold, c.Passed))
+	}
+	if verifyErr != nil || !verify.OK {
+		detail := verify.Detail
+		if verifyErr != nil {
+			if detail != "" {
+				detail += ": " + verifyErr.Error()
+			} else {
+				detail = verifyErr.Error()
+			}
+		}
+		if detail == "" {
+			detail = "verification returned not ok"
+		}
+		record("verify failed: " + detail)
+		if in.CompensateDeclared {
+			state.Step = "Compensate"
+			var comp contract.CompensateResult
+			compErr := workflow.ExecuteActivity(toolCtx, contract.ActivityCompensate, in, proposal, apply, verify).Get(ctx, &comp)
+			if compErr != nil {
+				compDetail := comp.Detail
+				if compDetail != "" {
+					compDetail += ": " + compErr.Error()
+				} else {
+					compDetail = compErr.Error()
+				}
+				record(fmt.Sprintf("compensate failed: %s revision=%s", compDetail, comp.Revision))
+			} else if !comp.OK {
+				compDetail := comp.Detail
+				if compDetail == "" {
+					compDetail = "compensation returned not ok"
+				}
+				record(fmt.Sprintf("compensate failed: %s revision=%s", compDetail, comp.Revision))
+			} else {
+				record(fmt.Sprintf("compensate ok: %s revision=%s", comp.Detail, comp.Revision))
+			}
+		} else {
+			record("compensate not declared; verify failure is terminal")
+		}
 		out.Phase = "Failed"
 		state.Phase = "Failed"
-		record("verify failed")
 		return seal(ctx, &act, in, out)
 	}
-	record("verify ok: target state matches proposal, operation applied once")
+	okDetail := verify.Detail
+	if okDetail == "" {
+		okDetail = "target state matches proposal, operation applied once"
+	}
+	record("verify ok: " + okDetail)
 	out.Phase = "Succeeded"
 	state.Phase = "Succeeded"
 	state.Step = "EvidenceSealed"

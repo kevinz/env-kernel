@@ -26,9 +26,14 @@
         },
         "additionalPrinterColumns": [
           {
-            "name": "Ready",
+            "name": "Risk",
             "type": "string",
-            "jsonPath": ".status.conditions[?(@.type=='Ready')].status"
+            "jsonPath": ".spec.risk"
+          },
+          {
+            "name": "Owner",
+            "type": "string",
+            "jsonPath": ".spec.owner"
           },
           {
             "name": "Age",
@@ -51,11 +56,144 @@
               },
               "spec": {
                 "type": "object",
-                "x-kubernetes-preserve-unknown-fields": true
+                "required": [
+                  "owner",
+                  "definition",
+                  "policyRef",
+                  "risk",
+                  "steps"
+                ],
+                "properties": {
+                  "displayName": {
+                    "type": "string"
+                  },
+                  "owner": {
+                    "type": "string"
+                  },
+                  "definition": {
+                    "type": "object",
+                    "required": [
+                      "repository",
+                      "revision",
+                      "path"
+                    ],
+                    "properties": {
+                      "repository": {
+                        "type": "string"
+                      },
+                      "revision": {
+                        "type": "string"
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "digest": {
+                        "type": "string",
+                        "description": "Optional self-declared digest; control-plane locking in PathRun.status.pinned is authoritative (ADR-0005)."
+                      }
+                    }
+                  },
+                  "policyRef": {
+                    "type": "object",
+                    "required": [
+                      "repository",
+                      "revision",
+                      "path"
+                    ],
+                    "properties": {
+                      "repository": {
+                        "type": "string"
+                      },
+                      "revision": {
+                        "type": "string"
+                      },
+                      "path": {
+                        "type": "string"
+                      },
+                      "digest": {
+                        "type": "string",
+                        "description": "Optional self-declared digest; control-plane locking in PathRun.status.pinned is authoritative (ADR-0005)."
+                      }
+                    }
+                  },
+                  "risk": {
+                    "type": "string",
+                    "enum": [
+                      "Low",
+                      "Medium",
+                      "High",
+                      "Critical"
+                    ]
+                  },
+                  "steps": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "name",
+                        "type"
+                      ],
+                      "properties": {
+                        "name": {
+                          "type": "string"
+                        },
+                        "type": {
+                          "type": "string",
+                          "enum": [
+                            "Agent",
+                            "Gate",
+                            "Approval",
+                            "Tool",
+                            "Verify",
+                            "Compensate"
+                          ]
+                        },
+                        "ref": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
               },
               "status": {
                 "type": "object",
-                "x-kubernetes-preserve-unknown-fields": true
+                "properties": {
+                  "observedGeneration": {
+                    "type": "integer",
+                    "format": "int64"
+                  },
+                  "ready": {
+                    "type": "boolean"
+                  },
+                  "conditions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "type",
+                        "status"
+                      ],
+                      "properties": {
+                        "type": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "lastTransitionTime": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }

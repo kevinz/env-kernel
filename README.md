@@ -15,7 +15,7 @@ make demo     # local cluster + in-cluster kernel + five narrated scenes
 make down     # delete the local cluster
 ```
 
-`scripts/demo-five-scenes.sh` drives all five scenes end to end (patching `Approval` resources automatically to simulate a human approver). Each scene proves one governance property:
+`scripts/demo-five-scenes.sh` drives all five scenes end to end (impersonating a dedicated demo approver `--as=demo-human` to patch `Approval` resources after verifying that self-approval, spoofed `decidedBy`, and empty `decidedBy` are rejected by Admission CEL). Each scene proves one governance property:
 
 1. **Normal rollback** — even the happy path runs through a governed contract, not ad-hoc shell access.
 2. **Over-privilege denied** — embedded Cedar blocks a proposal touching `secrets/` before it ever reaches approval or execution.
@@ -52,7 +52,7 @@ Agent bodies, concrete tools, UI, model gateways, knowledge bases, and full obse
 
 ## Resource model (9 CRDs)
 
-All kernel resources belong to the `envkernel.io/v1alpha1` API group, and each **Project** maps to a Kubernetes Namespace. Authorization splits across three layers: Kubernetes RBAC guards control-plane access, Admission CEL validates required `PathRun` reference fields and rejects routing inputs, and embedded Cedar evaluates data-plane operations that leave the API server. At reconcile time, the controller verifies reference existence, kind, and same-Project membership (ADR-0005; `SubjectAccessReview` is not yet implemented).
+All kernel resources belong to the `envkernel.io/v1alpha1` API group, and each **Project** maps to a Kubernetes Namespace. Authorization splits across three layers: Kubernetes RBAC guards control-plane access, Admission CEL validates required `PathRun` reference fields, rejects routing inputs, and enforces `Approval` separation of duties and immutability (`decidedBy == request.userInfo.username`, `decidedBy != requestedBy`, transitions only from `Pending`, identity fields and decided spec immutable), and embedded Cedar evaluates data-plane operations that leave the API server. At reconcile time, the controller verifies reference existence, kind, and same-Project membership (ADR-0005; `SubjectAccessReview` is not yet implemented).
 
 | Resource | Job |
 |---|---|
@@ -62,7 +62,7 @@ All kernel resources belong to the `envkernel.io/v1alpha1` API group, and each *
 | `Trigger` | Declares an event source for starting a `PathRun` (CRD shell only; reconciler not yet implemented) |
 | `ToolGrant` | Declares tool scope against bound resources, optionally referencing a `ToolAdapter` (runtime enforcement not yet implemented) |
 | `ToolAdapter` | Platform-managed tool registration contract: tool name, Temporal task-queue binding, schema references, risk, idempotency, and dry-run/verify/compensate declarations; the controller routes execution from here, never from submitter inputs |
-| `Approval` | Human decision as a resource; separation of duties is modelled here |
+| `Approval` | Human decision as a resource; `ValidatingAdmissionPolicy` enforces separation of duties (`decidedBy` equals requesting user and differs from `requestedBy`, transitions only from `Pending`, identity fields and decided spec immutable) |
 | `EvidenceBundle` | References the sealed audit record (URI + digest) for a `PathRun` |
 | `ResourceBinding` | Registers an external target (Git repo, dataset, etc.) into the Project's ownership and risk model |
 
@@ -81,12 +81,18 @@ Domain workflows plug in outside the kernel as extensions.
 
 ## Extensions
 
-Core contracts stay inside the kernel; everything domain-specific ships as an extension. The first extension example moves to a business data workflow, proving that the same kernel contracts carry across resource layers:
+Core contracts stay inside the kernel; everything domain-specific ships as an extension. Deterministic **Gate** checks come in two forms: a pre-execution **policy Gate** evaluated by embedded Cedar inside the kernel, and a post-apply **metric Gate** implemented by an out-of-kernel `Verify` activity reading platform-managed thresholds from `ToolAdapter.spec.config`.
 
 - [`examples/env-kernel-dataset/`](examples/env-kernel-dataset/) — runs a production dataset correction inside an `analytics-prod` Project. It binds a `Dataset` target via `ResourceBinding`, defines a `dataset-correction` `GoldenPath`, and dispatches work to its own Tool Adapter Executor (Temporal worker) listening on a separate Temporal task queue declared by its `ToolAdapter` registration (no Kubernetes token). It follows the exact same proposal → Cedar gate → approval → apply → verify → evidence chain as the SRE slice while keeping dataset domain logic outside the kernel. Run it after `make demo`/`./scripts/up.sh`:
 
   ```bash
   ./examples/env-kernel-dataset/run.sh
+  ```
+
+- [`examples/env-kernel-gate-prometheus/`](examples/env-kernel-gate-prometheus/) — runs a config rollback with a **metric Gate** inside a `payment-metrics-prod` Project. Thresholds and query configuration live exclusively in platform-managed `ToolAdapter.spec.config` (agents cannot write `tooladapters`, and submitter `inputs` override attempts are ignored). It scrapes a demo-only synthetic `fake-exporter` via single-replica Prometheus in two acts: Act A recovers and seals `Succeeded`, Act B stays unhealthy so `Verify` fails without retrying and generic `Compensate` commits a `git revert` before sealing `Failed`. Run it after `make demo`/`./scripts/up.sh`:
+
+  ```bash
+  ./examples/env-kernel-gate-prometheus/run.sh
   ```
 
 Extension rules: depend on kernel contracts only (never the reverse), register tools as `ToolAdapter` resources with schema/risk/idempotency/dry-run/verify/compensation declarations, keep domain concepts out of the kernel, and name extension projects `env-kernel-*`.
@@ -102,13 +108,16 @@ This repository is an evolving POC. As part of publishing honest boundaries, the
 | Single-command `make demo` bootstraps a local `k3d`/`kind` cluster and runs all 5 scenes in-cluster with a dedicated controller SA and tokenless Executor (Temporal worker). | **`GoldenPath.spec.steps` is not interpreted:** workflow execution order is hardcoded in Go (`PathRunWorkflow`); the controller reads the Tool step only to resolve its `ToolAdapter`; step DSL interpretation is future work. |
 | `PathRun` reconcile resolves same-Project references (`GoldenPath`/`AgentDefinition`/`ResourceBinding`/`ToolAdapter`), locks control-plane digests + routing into `status.pinned`/`status.toolTaskQueue`, starts Temporal workflow (`pathrun-<uid>`), forwards `Approval` decisions as signals, projects status back, and seals `EvidenceBundle` (URI + digest). Missing/cross-Project references fail the `PathRun` with an `EvidenceBundle` record before any workflow starts. | **Digest locking level (ADR-0005):** `status.pinned` digests are SHA-256 over the in-cluster `GoldenPath` spec + prompt/validator annotations and over the `policyRef` + embedded Cedar baseline; submitter `spec.pinned` is deprecated and ignored (disagreement recorded in a `DigestLocked` condition). External Git objects behind the references are **not** fetched or hashed yet, so changing an external definition file under an unchanged reference would not change the digest. |
 | Embedded Cedar evaluates data-plane proposals (`secrets/**` forbid, high-risk prod `RequireApproval`, incomplete proposal `RejectWithFeedback`). | **`Trigger` and `ToolGrant` are CRD shells only:** no reconciler or runtime enforcement exists yet. |
-| Scene 4 kills and restarts the Executor (Temporal worker) mid-approval and verifies a single operation commit. | **Compensation and uncertain-outcome escalation are not implemented:** `Verify` failure marks `PathRun` `Failed`. |
+| Scene 4 kills and restarts the Executor (Temporal worker) mid-approval and verifies a single operation commit. | **Compensation is partially implemented; uncertain-outcome escalation is unimplemented:** generic `Compensate` dispatch on `Verify` failure is implemented in the kernel workflow when `ToolAdapter.spec.compensate.supported=true`. Only `examples/env-kernel-gate-prometheus/` implements a demo-grade `git revert` compensation; `env-kernel-sre` and `env-kernel-dataset` still declare `compensate.supported=false`. |
 | Scene 5 switches proposal source between `mock` and `fake-model` (and previously against a local unauthenticated Qwen2.5-7B endpoint) on the same `config-rollback` path. | **`dedupeKey` deduplication and single-active-`PathRun` enforcement are not implemented.** |
-| `examples/env-kernel-dataset/` runs a business-layer dataset correction through the same Gate/Approval/Evidence lifecycle with a separate Executor task queue. | **Self-approval prevention & `Approval` immutability are not enforced in code or Admission:** demo scripts patch `Approval` as cluster-admin with a synthetic `decidedBy`. |
+| `examples/env-kernel-dataset/` runs a business-layer dataset correction through the same Gate/Approval/Evidence lifecycle with a separate Executor task queue. | |
 | `up.sh` asserts controller SA `get secrets=no`/`get tooladapters=yes`, `sre-agent` SA `update approvals=no`, `get secrets=no`, `create tooladapters=no`, malformed `PathRun` Admission denial, and `inputs.toolTaskQueue` Admission denial. Demo/dataset scripts assert controller-locked `status.pinned` digest and `ToolAdapter`-resolved queue on every run. | **Admission CEL boundary (ADR-0005):** CEL validates reference-field shape, rejects routing inputs, and enforces spec immutability except `suspended` on every Project namespace; it cannot look up other objects, so reference existence/kind/same-Project checks run in the controller (no admission webhook), and `SubjectAccessReview` is not yet implemented. `ToolAdapter` schema references are declarations — proposals are not yet validated against them. |
-| Unit tests cover Gate, Cedar policy, workflow activities, LLM parsing, reference resolution, digest locking, and routing-input scrubbing (`make test`); `make verify` runs vet/test for both modules plus the five scenes and the dataset extension. | **Real-model path is demo-grade:** the LLM client sends an API-key `Authorization` header when a key is injected into the Executor pod and takes prompt/validation from the GoldenPath context bundle, but scene 5 defaults to in-cluster `fake-model`; a real authenticated endpoint is not part of the automated verification. |
-| | **Demo topology & targets:** single-replica Temporal `auto-setup` + Postgres with **no volume** (writes to container layer; lost on Pod restart); simulated Git/CSV targets on cluster volumes (no real production systems or Credential Broker); runs on a full `k3s`/`kind` node (API-server-only is future work); tested on Linux/WSL2 `amd64` only (`macOS`/`arm64` untested). |
-| | **ToolGrant/Trigger enforcement pending:** both remain declarative; grant expiry/scope and trigger reconciliation are future work, as is compensation on verify failure. |
+| **Self-approval prevention & `Approval` immutability (Admission CEL):** `config/admission/approval-policy.yaml` enforces identity-field immutability, `Pending`-only decision transitions, decided-spec immutability, non-empty `decidedBy == request.userInfo.username`, and `decidedBy != requestedBy` (plus matching ServiceAccount identity check). `demo-five-scenes.sh` verifies three negative cases (spoofed `decidedBy`, same-account self-approval by `sre-agent`, empty `decidedBy`) are rejected before normal approval proceeds. | **Demo approver impersonation:** local demo scripts use cluster-admin impersonation (`--as=demo-human` / `--as=demo-data-owner` / `--as=demo-sre-lead`) to simulate approver login; real deployments must authenticate approvers directly (the Admission policy itself is unchanged). |
+| **CRD strong schemas & drift check:** all 9 CRDs enforce structural OpenAPI v3 schemas (no `x-kubernetes-preserve-unknown-fields: true`, no `additionalProperties: false`), `controller-gen` DeepCopy (no `encoding/json`), status-aligned printer columns (`Phase`/`Step`/`WorkflowID`, etc.), and `scripts/ci/check-crd-schema.py` drift checks. Type, enum, and required-field violations are always rejected by the API server. | **CRD unknown-field & `GitRef.digest` boundary:** unknown fields are rejected by strict clients (`kubectl` default strict field validation) and silently pruned by non-strict clients (`kubectl apply --validate=false`) — do not assume unknown fields are universally rejected. `GitRef.digest` stays optional because control-plane locking (`status.pinned`, ADR-0005) is authoritative. |
+| **Local static & boundary CI checks (`scripts/ci/`):** `check-domain-words.sh` (zero domain words in `api/`/`internal/`/`pkg/` non-test Go files; `cmd/` excluded as demo wiring), `check-import-boundary.sh` (unidirectional kernel/extension imports), `check-rbac-static.py` (worker tokenless, no controller/agent `secrets`, no agent `approvals` write, approver bindings limited to the three demo Users), and `check-crd-schema.py` all run locally. | **GitHub Actions CI not yet run on GitHub:** `.github/workflows/ci.yaml` (fast checks) and `.github/workflows/demo.yaml` (manual `workflow_dispatch` slow demo, depends on runner Docker) are checked in and syntax-validated locally, but have **not** been executed on GitHub Actions yet — verify after push. |
+| Unit tests cover Gate, Cedar policy, workflow activities (including `VerifyResult` checks and `Compensate` dispatch), LLM parsing, reference resolution, digest locking, `ToolConfig` propagation, and routing-input scrubbing (`make test`); `make verify` runs vet/test for all three modules (root, dataset, gate-prometheus) plus the five scenes, dataset extension, and metric Gate extension (two acts). | **Real-model path is demo-grade:** the LLM client sends an API-key `Authorization` header when a key is injected into the Executor pod and takes prompt/validation from the GoldenPath context bundle, but scene 5 defaults to in-cluster `fake-model`; a real authenticated endpoint is not part of the automated verification. |
+| | **Demo topology & targets:** single-replica Temporal `auto-setup` + Postgres with **no volume** (writes to container layer; lost on Pod restart); `examples/env-kernel-gate-prometheus/` uses a single-replica non-persistent Prometheus (`emptyDir`) scraping a synthetic `fake-exporter`; simulated Git/CSV targets on cluster volumes (no real production systems or Credential Broker); runs on a full `k3s`/`kind` node (API-server-only is future work); tested on Linux/WSL2 `amd64` only (`macOS`/`arm64` untested). |
+| | **ToolGrant/Trigger enforcement pending:** both remain declarative; grant expiry/scope and trigger reconciliation are future work. |
 
 The independent read-only audit report ([`AGY-AUDIT-2026-12-19.md`](AGY-AUDIT-2026-12-19.md)) and prioritized remediation queue ([`FIX-QUEUE.md`](FIX-QUEUE.md)) are published in this repository as part of its honest boundaries. P0/P1 align disclosures, startup assertions, and the kernel/extension boundary; P2 (ToolAdapter registration, digest locking, controller reference checks) is recorded in [`docs/adr/0005-tooladapter-registration-digest-locking-reference-checks.md`](docs/adr/0005-tooladapter-registration-digest-locking-reference-checks.md); remaining items stay openly tracked in the queue.
 
@@ -126,7 +135,7 @@ A passing `make demo` run verifies five outcomes:
 
 ```bash
 make test        # unit tests (gate, Cedar policy, workflow, controller resolution/locking)
-make verify      # vet/test (root + dataset) -> five-scene demo -> dataset extension
+make verify      # vet/test (root + dataset + gate-prometheus) -> five scenes -> dataset -> gate-prometheus
 make vet
 make build       # controller + worker + demo + fake-model binaries
 make images      # docker images for controller / worker / fake-model
@@ -136,6 +145,7 @@ make mock-demo   # in-memory mock PathRun, no cluster
 ## Documentation
 
 - [`DEMO.md`](DEMO.md) — scene-by-scene narration (Chinese)
+- [`AGENTS.md`](AGENTS.md) — collaboration contract and judgment rules for agents
 - [`AGY-AUDIT-2026-12-19.md`](AGY-AUDIT-2026-12-19.md) — independent read-only audit report
 - [`FIX-QUEUE.md`](FIX-QUEUE.md) — prioritized remediation queue (P0–P3)
 - [`ALIGNMENT.md`](ALIGNMENT.md) & [`docs/adr/`](docs/adr/) — locked architecture decisions

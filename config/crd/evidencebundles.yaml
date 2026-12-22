@@ -26,9 +26,14 @@
         },
         "additionalPrinterColumns": [
           {
-            "name": "Ready",
+            "name": "Sealed",
+            "type": "boolean",
+            "jsonPath": ".status.sealed"
+          },
+          {
+            "name": "Digest",
             "type": "string",
-            "jsonPath": ".status.conditions[?(@.type=='Ready')].status"
+            "jsonPath": ".status.digest"
           },
           {
             "name": "Age",
@@ -51,11 +56,73 @@
               },
               "spec": {
                 "type": "object",
-                "x-kubernetes-preserve-unknown-fields": true
+                "required": [
+                  "pathRunRef"
+                ],
+                "properties": {
+                  "pathRunRef": {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string"
+                      },
+                      "name": {
+                        "type": "string"
+                      },
+                      "namespace": {
+                        "type": "string"
+                      },
+                      "uid": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "name"
+                    ]
+                  }
+                }
               },
               "status": {
                 "type": "object",
-                "x-kubernetes-preserve-unknown-fields": true
+                "properties": {
+                  "sealed": {
+                    "type": "boolean"
+                  },
+                  "uri": {
+                    "type": "string"
+                  },
+                  "digest": {
+                    "type": "string"
+                  },
+                  "conditions": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "type",
+                        "status"
+                      ],
+                      "properties": {
+                        "type": {
+                          "type": "string"
+                        },
+                        "status": {
+                          "type": "string"
+                        },
+                        "reason": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "lastTransitionTime": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
           }

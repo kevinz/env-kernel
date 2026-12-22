@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -112,9 +113,20 @@ func TestPathRunWorkflowDispatchesGenericApplyAndVerify(t *testing.T) {
 		applyCalled = true
 		return contract.ApplyResult{Revision: "rev-42", Operation: in.PathRunID + ":" + p.Digest, Duplicate: false}, nil
 	}, activity.RegisterOptions{Name: contract.ActivityApply})
-	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult) (bool, error) {
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult) (contract.VerifyResult, error) {
 		verifyCalled = true
-		return apply.Revision == "rev-42", nil
+		ok := apply.Revision == "rev-42"
+		return contract.VerifyResult{
+			OK:     ok,
+			Detail: "target state matches proposal, operation applied once",
+			Checks: []contract.VerifyCheck{{
+				Name:       "state-check",
+				Expression: p.Target,
+				Observed:   "matched",
+				Threshold:  "exact match",
+				Passed:     ok,
+			}},
+		}, nil
 	}, activity.RegisterOptions{Name: contract.ActivityVerify})
 
 	env.RegisterDelayedCallback(func() {
@@ -155,6 +167,9 @@ func TestPathRunWorkflowDispatchesGenericApplyAndVerify(t *testing.T) {
 	joined := strings.Join(out.History, "\n")
 	if !strings.Contains(joined, "tool apply revision=rev-42") {
 		t.Fatalf("expected revision history entry, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "verify check name=state-check") || !strings.Contains(joined, "verify ok:") {
+		t.Fatalf("expected verify check and ok entries, got:\n%s", joined)
 	}
 	if strings.Contains(strings.ToLower(joined), "commit") {
 		t.Fatalf("workflow history must not contain git commit semantics:\n%s", joined)
@@ -215,5 +230,219 @@ func TestPathRunWorkflowDeniedRecordsCedarDiagInEvidence(t *testing.T) {
 	}
 	if !strings.Contains(string(evBytes), "forbid-secrets") {
 		t.Fatalf("expected Cedar diagnostic reason forbid-secrets in sealed evidence, got:\n%s", evBytes)
+	}
+}
+
+func TestPathRunWorkflowVerifyFailedDispatchesCompensateWhenDeclared(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(PathRunWorkflow)
+
+	act := &Activities{}
+	env.RegisterActivity(act.AgentProposal)
+	env.RegisterActivity(act.CedarEvaluate)
+	env.RegisterActivity(act.WriteEvidence)
+
+	compensateCalled := false
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
+		return contract.ApplyResult{Revision: "rev-42", Operation: in.PathRunID + ":" + p.Digest}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityApply})
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult) (contract.VerifyResult, error) {
+		return contract.VerifyResult{
+			OK:     false,
+			Detail: "threshold unmet after 3 attempts",
+			Checks: []contract.VerifyCheck{{
+				Name:       "metric-threshold",
+				Expression: "avg(latency{svc=\"demo\"})",
+				Observed:   "0.2",
+				Threshold:  "<= 0.05",
+				Passed:     false,
+			}},
+		}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityVerify})
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult, verify contract.VerifyResult) (contract.CompensateResult, error) {
+		compensateCalled = true
+		return contract.CompensateResult{OK: true, Detail: "reverted rev-42", Revision: "rev-43"}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityCompensate})
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
+	}, 0)
+
+	in := contract.Input{
+		PathRunID:          "wf-comp-ok",
+		EvidenceDir:        t.TempDir(),
+		Environment:        "prod",
+		Risk:               "High",
+		AgentProvider:      "mock",
+		Principal:          "analytics-prod/data-agent",
+		Resource:           "orders-daily",
+		ResourceKind:       "Dataset",
+		Tool:               "generic-tool",
+		CompensateDeclared: true,
+		ProposalTarget:     "data/orders_daily.csv",
+		ProposalContent:    "date,orders\n2026-12-17,1204\n",
+		ProposalSummary:    "apply change",
+	}
+	env.ExecuteWorkflow(PathRunWorkflow, in)
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var out contract.Output
+	if err := env.GetWorkflowResult(&out); err != nil {
+		t.Fatalf("workflow result error: %v", err)
+	}
+	if out.Phase != "Failed" {
+		t.Fatalf("expected Failed, got %+v", out)
+	}
+	if !compensateCalled {
+		t.Fatal("expected Compensate activity to be called")
+	}
+	joined := strings.Join(out.History, "\n")
+	for _, want := range []string{
+		"verify check name=metric-threshold",
+		"passed=false",
+		"verify failed: threshold unmet after 3 attempts",
+		"compensate ok: reverted rev-42 revision=rev-43",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in history:\n%s", want, joined)
+		}
+	}
+	evBytes, err := os.ReadFile(out.Evidence)
+	if err != nil {
+		t.Fatalf("read sealed evidence: %v", err)
+	}
+	if !strings.Contains(string(evBytes), "compensate ok: reverted rev-42 revision=rev-43") {
+		t.Fatalf("expected compensate entry in evidence:\n%s", evBytes)
+	}
+}
+
+func TestPathRunWorkflowVerifyFailedSkipsCompensateWhenNotDeclared(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(PathRunWorkflow)
+
+	act := &Activities{}
+	env.RegisterActivity(act.AgentProposal)
+	env.RegisterActivity(act.CedarEvaluate)
+	env.RegisterActivity(act.WriteEvidence)
+
+	compensateCalled := false
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
+		return contract.ApplyResult{Revision: "rev-42", Operation: in.PathRunID + ":" + p.Digest}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityApply})
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult) (contract.VerifyResult, error) {
+		return contract.VerifyResult{OK: false, Detail: "content mismatch"}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityVerify})
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult, verify contract.VerifyResult) (contract.CompensateResult, error) {
+		compensateCalled = true
+		return contract.CompensateResult{OK: true}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityCompensate})
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
+	}, 0)
+
+	in := contract.Input{
+		PathRunID:          "wf-comp-skip",
+		EvidenceDir:        t.TempDir(),
+		Environment:        "prod",
+		Risk:               "High",
+		AgentProvider:      "mock",
+		Principal:          "analytics-prod/data-agent",
+		Resource:           "orders-daily",
+		ResourceKind:       "Dataset",
+		Tool:               "generic-tool",
+		CompensateDeclared: false,
+		ProposalTarget:     "data/orders_daily.csv",
+		ProposalContent:    "date,orders\n2026-12-17,1204\n",
+		ProposalSummary:    "apply change",
+	}
+	env.ExecuteWorkflow(PathRunWorkflow, in)
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var out contract.Output
+	if err := env.GetWorkflowResult(&out); err != nil {
+		t.Fatalf("workflow result error: %v", err)
+	}
+	if out.Phase != "Failed" {
+		t.Fatalf("expected Failed, got %+v", out)
+	}
+	if compensateCalled {
+		t.Fatal("expected Compensate activity NOT to be called when undeclared")
+	}
+	joined := strings.Join(out.History, "\n")
+	if !strings.Contains(joined, "verify failed: content mismatch") || !strings.Contains(joined, "compensate not declared; verify failure is terminal") {
+		t.Fatalf("unexpected history:\n%s", joined)
+	}
+}
+
+func TestPathRunWorkflowVerifyFailedCompensateErrorStillSealsFailed(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(PathRunWorkflow)
+
+	act := &Activities{}
+	env.RegisterActivity(act.AgentProposal)
+	env.RegisterActivity(act.CedarEvaluate)
+	env.RegisterActivity(act.WriteEvidence)
+
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
+		return contract.ApplyResult{Revision: "rev-42", Operation: in.PathRunID + ":" + p.Digest}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityApply})
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult) (contract.VerifyResult, error) {
+		return contract.VerifyResult{OK: false, Detail: "check failed"}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityVerify})
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult, verify contract.VerifyResult) (contract.CompensateResult, error) {
+		return contract.CompensateResult{}, errors.New("revert conflict")
+	}, activity.RegisterOptions{Name: contract.ActivityCompensate})
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
+	}, 0)
+
+	in := contract.Input{
+		PathRunID:          "wf-comp-err",
+		EvidenceDir:        t.TempDir(),
+		Environment:        "prod",
+		Risk:               "High",
+		AgentProvider:      "mock",
+		Principal:          "analytics-prod/data-agent",
+		Resource:           "orders-daily",
+		ResourceKind:       "Dataset",
+		Tool:               "generic-tool",
+		CompensateDeclared: true,
+		ProposalTarget:     "data/orders_daily.csv",
+		ProposalContent:    "date,orders\n2026-12-17,1204\n",
+		ProposalSummary:    "apply change",
+	}
+	env.ExecuteWorkflow(PathRunWorkflow, in)
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("compensate error must not fail workflow: %v", err)
+	}
+	var out contract.Output
+	if err := env.GetWorkflowResult(&out); err != nil {
+		t.Fatalf("workflow result error: %v", err)
+	}
+	if out.Phase != "Failed" {
+		t.Fatalf("expected Failed, got %+v", out)
+	}
+	joined := strings.Join(out.History, "\n")
+	if !strings.Contains(joined, "compensate failed:") || !strings.Contains(joined, "revert conflict") {
+		t.Fatalf("expected compensate failed entry with error, got:\n%s", joined)
+	}
+	if _, err := os.Stat(out.Evidence); err != nil {
+		t.Fatalf("expected evidence file sealed: %v", err)
 	}
 }

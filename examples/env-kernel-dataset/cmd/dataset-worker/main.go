@@ -30,6 +30,7 @@ func main() {
 	act := &adapter.Activities{}
 	w.RegisterActivityWithOptions(act.Apply, activity.RegisterOptions{Name: contract.ActivityApply})
 	w.RegisterActivityWithOptions(act.Verify, activity.RegisterOptions{Name: contract.ActivityVerify})
+	w.RegisterActivityWithOptions(act.Compensate, activity.RegisterOptions{Name: contract.ActivityCompensate})
 	log.Printf("env-kernel-dataset worker listening taskqueue=%s temporal=%s", adapter.TaskQueue, *addr)
 	if err := w.Run(worker.InterruptCh()); err != nil {
 		log.Fatalf("worker: %v", err)

@@ -59,9 +59,16 @@ func TestApplyIdempotentAndVerified(t *testing.T) {
 	if first.Revision != second.Revision || !second.Duplicate {
 		t.Fatalf("first=%+v second=%+v", first, second)
 	}
-	ok, err := act.Verify(context.Background(), in, p, first)
-	if err != nil || !ok {
-		t.Fatalf("verify ok=%v err=%v", ok, err)
+	res, err := act.Verify(context.Background(), in, p, first)
+	if err != nil || !res.OK {
+		t.Fatalf("verify res=%+v err=%v", res, err)
+	}
+	if res.Detail == "" || len(res.Checks) != 1 || !res.Checks[0].Passed {
+		t.Fatalf("expected verify detail and passing check, got %+v", res)
+	}
+	comp, err := act.Compensate(context.Background(), in, p, first, res)
+	if err != nil || comp.OK || comp.Detail == "" {
+		t.Fatalf("expected not-supported compensate result, got comp=%+v err=%v", comp, err)
 	}
 	// A malformed correction never lands.
 	bad2 := p

@@ -1,0 +1,100 @@
+# Extension worker and demo-only fake-exporter sharing a single PVC.
+# Both pods run tokenless (automountServiceAccountToken: false).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: env-kernel-gate-prometheus-data, namespace: payment-metrics-prod}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources: {requests: {storage: 128Mi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: env-kernel-gate-prometheus-worker
+  namespace: payment-metrics-prod
+  labels: {app: env-kernel-gate-prometheus-worker, app.kubernetes.io/part-of: env-kernel-gate-prometheus}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: env-kernel-gate-prometheus-worker}}
+  template:
+    metadata: {labels: {app: env-kernel-gate-prometheus-worker}}
+    spec:
+      serviceAccountName: env-kernel-gate-prometheus-executor
+      automountServiceAccountToken: false
+      initContainers:
+        - name: seed-config-repo
+          image: env-kernel-gate-prometheus/worker:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              mkdir -p /data/payment-config/config
+              cd /data/payment-config
+              [ -d .git ] || git init -q -b main
+              printf 'timeout_ms: 30000\nretries: 10\nfeature_flag: experimental\n' > config/payment.yaml
+              git add -A
+              if ! git diff --cached --quiet; then
+                git -c user.name=demo -c user.email=demo@envkernel.io \
+                  commit -q -m "demo: bad prod config (timeout 30s, retries 10, experimental)"
+              fi
+              echo "seeded config repo:"; git log --oneline -1; cat config/payment.yaml
+          volumeMounts: [{name: data, mountPath: /data}]
+      containers:
+        - name: worker
+          image: env-kernel-gate-prometheus/worker:dev
+          imagePullPolicy: IfNotPresent
+          args: ["-temporal", "temporal.envkernel-system.svc.cluster.local:7233"]
+          volumeMounts: [{name: data, mountPath: /data}]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: env-kernel-gate-prometheus-data}
+---
+# Demo-only synthetic metric exporter (fake-exporter). Reads config/payment.yaml
+# and optional override file read-only from the shared PVC.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-exporter
+  namespace: payment-metrics-prod
+  labels: {app: fake-exporter, app.kubernetes.io/part-of: env-kernel-gate-prometheus}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: fake-exporter}}
+  template:
+    metadata: {labels: {app: fake-exporter}}
+    spec:
+      serviceAccountName: env-kernel-gate-prometheus-executor
+      automountServiceAccountToken: false
+      containers:
+        - name: fake-exporter
+          image: env-kernel-gate-prometheus/worker:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/fake-exporter"]
+          args:
+            - "-addr=:9100"
+            - "-config=/data/payment-config/config/payment.yaml"
+            - "-override=/data/override-error-rate"
+          ports: [{containerPort: 9100, name: metrics}]
+          readinessProbe:
+            httpGet: {path: /healthz, port: 9100}
+            periodSeconds: 2
+          volumeMounts: [{name: data, mountPath: /data, readOnly: true}]
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {memory: 128Mi}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: env-kernel-gate-prometheus-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-exporter
+  namespace: payment-metrics-prod
+spec:
+  selector: {app: fake-exporter}
+  ports: [{name: metrics, port: 9100, targetPort: 9100}]

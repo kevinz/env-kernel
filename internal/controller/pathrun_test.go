@@ -400,3 +400,94 @@ func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
 		t.Fatalf("expected Succeeded with EvidenceRef, got %+v", got.Status)
 	}
 }
+
+func TestBuildWorkflowInputCopiesToolConfigAndCompensate(t *testing.T) {
+	adapter := &v1alpha1.ToolAdapter{
+		ObjectMeta: metav1.ObjectMeta{Name: "metric-tool", Namespace: "analytics-prod"},
+		Spec: v1alpha1.ToolAdapterSpec{
+			Tool:      "metric-tool",
+			TaskQueue: "env-kernel-tools-metric",
+			Config: map[string]string{
+				"verify.endpoint":   "http://metrics.local:9090",
+				"verify.threshold":  "0.05",
+				"verify.comparator": "<=",
+			},
+			Compensate: v1alpha1.CapabilityDeclaration{Supported: true, Activity: "Compensate"},
+		},
+	}
+
+	// Verify DeepCopyObject copies Spec.Config without aliasing.
+	copied := adapter.DeepCopyObject().(*v1alpha1.ToolAdapter)
+	copied.Spec.Config["verify.threshold"] = "mutated"
+	if adapter.Spec.Config["verify.threshold"] != "0.05" {
+		t.Fatalf("DeepCopyObject aliased Spec.Config: %+v", adapter.Spec.Config)
+	}
+
+	resolved := &resolvedRefs{
+		Path: &v1alpha1.GoldenPath{
+			ObjectMeta: metav1.ObjectMeta{Name: "config-rollback", Namespace: "analytics-prod"},
+			Spec: v1alpha1.GoldenPathSpec{
+				Risk:  v1alpha1.RiskHigh,
+				Steps: []v1alpha1.GoldenPathStep{{Name: "apply", Type: v1alpha1.StepTool, Ref: "metric-tool"}},
+			},
+		},
+		Agent: &v1alpha1.AgentDefinition{
+			ObjectMeta: metav1.ObjectMeta{Name: "sre-agent", Namespace: "analytics-prod"},
+			Spec:       v1alpha1.AgentDefinitionSpec{ServiceAccount: "sre-agent", Provider: "mock"},
+		},
+		Binding: &v1alpha1.ResourceBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "analytics-prod"},
+			Spec: v1alpha1.ResourceBindingSpec{
+				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
+			},
+		},
+		Adapter: adapter,
+		Tool:    "metric-tool",
+	}
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-cfg", Namespace: "analytics-prod", UID: "uid-cfg"},
+		Spec:       validSpec(),
+	}
+	run.Spec.Inputs = map[string]string{
+		"verify.threshold":   "999",
+		"verifyThreshold":    "999",
+		"verify.endpoint":    "http://attacker",
+		"compensateDeclared": "false",
+		"targetDir":          "/data/repo",
+	}
+	r := &PathRunReconciler{}
+	in, err := r.buildWorkflowInput(run, resolved, "prod")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !in.CompensateDeclared {
+		t.Fatal("expected CompensateDeclared=true from ToolAdapter")
+	}
+	wantCfg := map[string]string{
+		"verify.endpoint":   "http://metrics.local:9090",
+		"verify.threshold":  "0.05",
+		"verify.comparator": "<=",
+	}
+	if !reflect.DeepEqual(in.ToolConfig, wantCfg) {
+		t.Fatalf("ToolConfig polluted or mismatched: got %+v, want %+v", in.ToolConfig, wantCfg)
+	}
+	// Mutating ToolAdapter.Spec.Config after build must not affect Input.ToolConfig.
+	adapter.Spec.Config["verify.threshold"] = "123"
+	if in.ToolConfig["verify.threshold"] != "0.05" {
+		t.Fatalf("Input.ToolConfig aliased adapter.Spec.Config: %+v", in.ToolConfig)
+	}
+
+	// Undeclared compensate and empty config propagate as false/empty.
+	adapter.Spec.Config = nil
+	adapter.Spec.Compensate.Supported = false
+	in2, err := r.buildWorkflowInput(run, resolved, "prod")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if in2.CompensateDeclared {
+		t.Fatal("expected CompensateDeclared=false when not supported")
+	}
+	if len(in2.ToolConfig) != 0 {
+		t.Fatalf("expected empty ToolConfig, got %+v", in2.ToolConfig)
+	}
+}

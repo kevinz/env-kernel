@@ -212,6 +212,7 @@ say "apply kernel"
 info "9 CRDs Established"
 "$KUBECTL" apply -f "$ROOT/config/rbac/rbac.yaml" >/dev/null
 "$KUBECTL" apply -f "$ROOT/config/admission/pathrun-policy.yaml" >/dev/null
+"$KUBECTL" apply -f "$ROOT/config/admission/approval-policy.yaml" >/dev/null
 # Samples: AgentDefinition + ResourceBinding + GoldenPath + ToolAdapter +
 # ToolGrant (not the demo PathRun, which is the last document).
 awk 'BEGIN{RS="\n---\n"} NR<=5{printf "%s", $0; if(NR<5) printf "\n---\n"}' \
@@ -249,8 +250,9 @@ info "controller SA get secrets:              $can_secrets (want: no)"
 info "controller SA update pathruns/status:   $can_status (want: yes)"
 can_adapters="$("$KUBECTL" auth can-i get tooladapters -n payment-prod --as="$SA" 2>/dev/null || true)"
 info "controller SA get tooladapters:         $can_adapters (want: yes)"
-[ "$can_secrets" = "no" ] && [ "$can_status" = "yes" ] && [ "$can_adapters" = "yes" ] \
-  || die "controller RBAC check failed (secrets=$can_secrets status=$can_status tooladapters=$can_adapters)"
+if [ "$can_secrets" != "no" ] || [ "$can_status" != "yes" ] || [ "$can_adapters" != "yes" ]; then
+  die "controller RBAC check failed (secrets=$can_secrets status=$can_status tooladapters=$can_adapters)"
+fi
 
 AGENT_SA="system:serviceaccount:payment-prod:sre-agent"
 agent_approve="$("$KUBECTL" auth can-i update approvals -n payment-prod --as="$AGENT_SA" 2>/dev/null || true)"
@@ -259,8 +261,9 @@ info "sre-agent SA update approvals:          $agent_approve (want: no)"
 info "sre-agent SA get secrets:               $agent_secrets (want: no)"
 agent_adapter_write="$("$KUBECTL" auth can-i create tooladapters -n payment-prod --as="$AGENT_SA" 2>/dev/null || true)"
 info "sre-agent SA create tooladapters:       $agent_adapter_write (want: no)"
-[ "$agent_approve" = "no" ] && [ "$agent_secrets" = "no" ] && [ "$agent_adapter_write" = "no" ] \
-  || die "sre-agent RBAC check failed (update_approvals=$agent_approve get_secrets=$agent_secrets create_tooladapters=$agent_adapter_write)"
+if [ "$agent_approve" != "no" ] || [ "$agent_secrets" != "no" ] || [ "$agent_adapter_write" != "no" ]; then
+  die "sre-agent RBAC check failed (update_approvals=$agent_approve get_secrets=$agent_secrets create_tooladapters=$agent_adapter_write)"
+fi
 
 adm_out=""
 adm_rc=0
@@ -272,6 +275,9 @@ metadata:
   namespace: payment-prod
 spec:
   goldenPathRef: {kind: GoldenPath, name: ""}
+  agentRef: {kind: AgentDefinition, name: sre-agent}
+  targetRef: {kind: ResourceBinding, name: payment-config}
+  dedupeKey: "check:malformed-admission"
 EOF
 )" || adm_rc=$?
 [ "$adm_rc" -ne 0 ] || die "admission check failed: malformed PathRun was unexpectedly accepted"

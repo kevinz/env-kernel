@@ -1,0 +1,78 @@
+{
+  "apiVersion": "admissionregistration.k8s.io/v1",
+  "kind": "ValidatingAdmissionPolicy",
+  "metadata": {
+    "name": "envkernel-approval-policy"
+  },
+  "spec": {
+    "failurePolicy": "Fail",
+    "matchConstraints": {
+      "resourceRules": [
+        {
+          "apiGroups": [
+            "envkernel.io"
+          ],
+          "apiVersions": [
+            "v1alpha1"
+          ],
+          "operations": [
+            "UPDATE"
+          ],
+          "resources": [
+            "approvals"
+          ]
+        }
+      ]
+    },
+    "validations": [
+      {
+        "expression": "has(oldObject.spec) && has(object.spec) && has(oldObject.spec.requestedBy) && has(object.spec.requestedBy) && object.spec.requestedBy == oldObject.spec.requestedBy && has(oldObject.spec.pathRunRef) && has(object.spec.pathRunRef) && object.spec.pathRunRef == oldObject.spec.pathRunRef && has(oldObject.spec.step) && has(object.spec.step) && object.spec.step == oldObject.spec.step && has(oldObject.spec.proposalDigest) && has(object.spec.proposalDigest) && object.spec.proposalDigest == oldObject.spec.proposalDigest",
+        "message": "Approval identity fields (requestedBy, pathRunRef, step, proposalDigest) are immutable"
+      },
+      {
+        "expression": "!has(oldObject.spec) || !has(oldObject.spec.decision) || oldObject.spec.decision == 'Pending' || (has(object.spec) && object.spec == oldObject.spec)",
+        "message": "Approval decision can only transition from Pending; decided Approval spec is immutable"
+      },
+      {
+        "expression": "!(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision in ['Approved', 'Rejected']) || (has(object.spec.decidedBy) && object.spec.decidedBy != '')",
+        "message": "decidedBy is required when approving or rejecting"
+      },
+      {
+        "expression": "!(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision in ['Approved', 'Rejected']) || (has(object.spec.decidedBy) && object.spec.decidedBy == request.userInfo.username)",
+        "message": "decidedBy must equal the requesting user"
+      },
+      {
+        "expression": "!(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision in ['Approved', 'Rejected']) || (has(object.spec.decidedBy) && has(oldObject.spec.requestedBy) && object.spec.decidedBy != oldObject.spec.requestedBy && request.userInfo.username != 'system:serviceaccount:' + object.metadata.namespace + ':' + oldObject.spec.requestedBy)",
+        "message": "self-approval is forbidden: decidedBy cannot equal requestedBy"
+      },
+      {
+        "expression": "!(has(object.spec) && object.spec.decision == 'Pending') || (!has(object.spec.decidedBy) || object.spec.decidedBy == '')",
+        "message": "decidedBy must be empty while Approval decision is Pending"
+      }
+    ]
+  }
+}
+---
+{
+  "apiVersion": "admissionregistration.k8s.io/v1",
+  "kind": "ValidatingAdmissionPolicyBinding",
+  "metadata": {
+    "name": "envkernel-approval-policy"
+  },
+  "spec": {
+    "policyName": "envkernel-approval-policy",
+    "validationActions": [
+      "Deny"
+    ],
+    "matchResources": {
+      "namespaceSelector": {
+        "matchExpressions": [
+          {
+            "key": "envkernel.io/project",
+            "operator": "Exists"
+          }
+        ]
+      }
+    }
+  }
+}

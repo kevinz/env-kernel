@@ -219,6 +219,18 @@
 - 修法：手动/每日触发 make demo + dataset run.sh。
 - 工作量 S｜分工 小马｜依赖 P3-1｜验收：手动触发全 PASS。
 
+#### P3 完成记录（2026-12-22）
+
+批次 A（P3-3 / P3-4）已由小马独立验收通过（21 项断言全过）；批次 B（P3-1 / P3-2 / P3-5 + 诚实边界同步 + marker 去重）已在本地实现并完成自查。历史队列正文保持不变。
+
+| 项 | 状态 | 证据命令 / 结果 | 诚实标注 |
+|---|---|---|---|
+| P3-1 CI 快检 | 已入仓（本地通过，**GitHub 尚未实跑**） | `./scripts/ci/check-domain-words.sh`（PASS，14 个文件）、`./scripts/ci/check-import-boundary.sh`（PASS）、`python3 scripts/ci/check-rbac-static.py`（PASS，`workers=5, controllers=1, agentRoles=3, approverBindings=3`）、`python3 scripts/ci/check-crd-schema.py`（PASS，9 CRD）；三脚本故意违规测试均红灯（exit 1）并字节级还原；`.tools/shellcheck` v0.10.0 零告警；`.tools/actionlint` v1.7.7 与 PyYAML（处理 `on:`→`True`）校验 `.github/workflows/ci.yaml` 通过 | `.github/workflows/ci.yaml` 尚未在 GitHub Actions 实跑（push 后需验证）；`check-domain-words.sh` 不扫 `cmd/`（demo 接线）；`gitleaks` 未在本批接入 |
+| P3-2 `AGENTS.md` 软层 | 完成 | [AGENTS.md](AGENTS.md)（60 行），覆盖进核测试、诚实数字、边界同步、Executor 术语、失败哲学与必跑门禁，不重复机械化规则 | 不变式指向 `ALIGNMENT.md` 与 `docs/adr/` |
+| P3-3 CRD 强 schema + DeepCopy + 漂移检查 | 完成（批次 A 已验收；批次 B 完成 marker 去重） | `python3 scripts/ci/check-crd-schema.py` PASS；`api/v1alpha1/types.go`（18 处 `+kubebuilder:object:root=true`）与 `groupversion_info.go` 重复 marker 已去重，`zz_generated_deepcopy.go` 未重新生成 | DeepCopy 路线：`controller-gen v0.23.0`（无 `encoding/json`）；未知字段在 strict 客户端（`kubectl` 默认）被拒、非 strict 客户端（`--validate=false`）静默修剪；未写 `additionalProperties: false`（与 structural schema `properties` 互斥）；`GitRef.digest` 保持可选（ADR-0005） |
+| P3-4 自审批 Admission CEL | 完成（批次 A 已验收） | `config/admission/approval-policy.yaml` + `make verify` 中五幕脚本三条负例（`decidedBy != user`、同账号自审批、空 `decidedBy`）全拒且正常审批通过 | 本地 demo 用 cluster-admin impersonation（`--as=demo-human` / `demo-data-owner` / `demo-sre-lead`）模拟审批人登录；真实部署须由审批人本人认证 |
+| P3-5 慢检 workflow | 已入仓（**GitHub 尚未实跑**） | `.github/workflows/demo.yaml`（仅 `workflow_dispatch`，`timeout-minutes: 60`，执行 `make demo` + `./examples/env-kernel-dataset/run.sh`）；本地 `.tools/actionlint` v1.7.7 与 PyYAML 校验通过；本地等价验证 `make verify` 9/9 PASS（3m59s） | 尚未在 GitHub Actions 实跑，依赖 runner 上的 Docker |
+
 ## 建议的第一批
 
 **P0 全部（6 项 S，约半天到一天）**：做完即可经输出端发布 M3+dataset 扩展，README/DEMO 宣称与事实对齐，诚实边界完整。P1 随后按 P1-1→2→3 主线推进（域泄漏是面试深挖最容易穿的一条），P2 三项等 Ben 拍板（尤其 C1 是否加第 9 资源），P3 在 P1 清干净后落地。

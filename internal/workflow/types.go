@@ -21,9 +21,9 @@ type Input struct {
 	// Extension-point identity for the data-plane gate. The controller
 	// derives these from AgentDefinition + ResourceBinding; the kernel
 	// policy stays domain-free (no per-project permits baked in).
-	Principal    string // e.g. analytics-prod/data-agent
-	Resource     string // e.g. orders-daily
-	ResourceKind string // e.g. Dataset | GitRepository
+	Principal    string // e.g. project-prod/agent
+	Resource     string // e.g. app-config
+	ResourceKind string // e.g. ResourceBinding | GitRepository
 	// Tool adapter routing. Empty ToolTaskQueue = kernel worker queue;
 	// an extension registers its apply/verify activities on its own
 	// Temporal task queue and the Golden Path/PathRun names it here.

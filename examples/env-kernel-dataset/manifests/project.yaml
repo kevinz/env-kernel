@@ -62,6 +62,16 @@ subjects:
   - {kind: ServiceAccount, name: data-agent, namespace: analytics-prod}
 roleRef: {kind: Role, name: envkernel-agent, apiGroup: rbac.authorization.k8s.io}
 ---
+# Local demo uses cluster-admin impersonation (--as=demo-data-owner) to
+# simulate approver login; real deployments authenticate approvers as
+# themselves and keep the same ValidatingAdmissionPolicy.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: demo-data-owner-approver, namespace: analytics-prod}
+subjects:
+  - {kind: User, name: demo-data-owner, apiGroup: rbac.authorization.k8s.io}
+roleRef: {kind: Role, name: envkernel-approver, apiGroup: rbac.authorization.k8s.io}
+---
 # The kernel envkernel-pathrun-references ValidatingAdmissionPolicyBinding
 # selects namespaces with label envkernel.io/project (Exists), so analytics-prod
 # is covered automatically without a per-project binding.

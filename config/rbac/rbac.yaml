@@ -178,3 +178,27 @@
     "apiGroup": "rbac.authorization.k8s.io"
   }
 }
+---
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "name": "demo-human-approver",
+    "namespace": "payment-prod",
+    "annotations": {
+      "envkernel.io/note": "Local demo uses cluster-admin impersonation (--as=demo-human) to simulate approver login; real deployments authenticate approvers as themselves and keep the same ValidatingAdmissionPolicy."
+    }
+  },
+  "subjects": [
+    {
+      "kind": "User",
+      "name": "demo-human",
+      "apiGroup": "rbac.authorization.k8s.io"
+    }
+  ],
+  "roleRef": {
+    "kind": "Role",
+    "name": "envkernel-approver",
+    "apiGroup": "rbac.authorization.k8s.io"
+  }
+}
