@@ -1,6 +1,6 @@
 # NOTE: This workflow has NOT been run on GitHub Actions yet.
-# It is checked in for manual verification after push and depends on Docker
-# being available on the runner (仓库发布归输出端，push 后需在 GitHub 实跑验证).
+# Manual verification after push; depends on Docker on the runner
+# (仓库发布归输出端，push 后需在 GitHub 实跑验证).
 name: demo
 
 on:
@@ -16,6 +16,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # Temporary guard: snapshot publishing dropped the executable bit
+      # (100755 -> 100644) on all shell scripts. Remove once the git tree
+      # modes are restored; see execbit-fix.md.
+      - name: Restore script executable bits
+        run: chmod +x scripts/*.sh scripts/ci/*.sh examples/*/run.sh
 
       - name: Set up Go
         uses: actions/setup-go@v5
