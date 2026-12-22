@@ -1,0 +1,65 @@
+# NOTE: This workflow has NOT been run on GitHub Actions yet.
+# It is checked in for review/publishing; verify it on GitHub after push
+# (repository publishing belongs to the output end / 仓库发布归输出端).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check gofmt
+        run: |
+          out="$(gofmt -l api cmd internal pkg examples)"
+          if [ -n "$out" ]; then
+            echo "gofmt needed on:"
+            printf '%s\n' "$out"
+            exit 1
+          fi
+
+      - name: Vet and test root module
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Vet and test dataset extension
+        working-directory: examples/env-kernel-dataset
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Vet and test gate-prometheus extension
+        working-directory: examples/env-kernel-gate-prometheus
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Install shellcheck and PyYAML
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck python3-yaml
+
+      - name: Run kernel boundary and schema checks
+        run: |
+          ./scripts/ci/check-domain-words.sh
+          ./scripts/ci/check-import-boundary.sh
+          python3 scripts/ci/check-rbac-static.py
+          python3 scripts/ci/check-crd-schema.py
+
+      - name: Run shellcheck
+        run: shellcheck scripts/*.sh scripts/ci/*.sh examples/*/run.sh
