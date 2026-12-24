@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/testsuite"
+
 	"envkernel.io/kernel/pkg/contract"
 )
 
@@ -261,5 +264,90 @@ func TestLLMGenericDatasetPath(t *testing.T) {
 	}
 	if !p.Complete || p.Target != "data/orders_daily.csv" {
 		t.Fatalf("unexpected proposal: %+v", p)
+	}
+}
+
+func TestPathRunWorkflowLLMCorrectionLoop(t *testing.T) {
+	t.Setenv("ENVKERNEL_LLM_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+
+	callCount := 0
+	sawFeedback := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		var req struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		content := `{"complete":true,"files":["config/service.yaml"],"target":"config/service.yaml","content":"timeout_ms: 9999\n","summary":"missing required values"}`
+		for _, m := range req.Messages {
+			if strings.Contains(m.Content, "Gate feedback on your previous proposal:") {
+				sawFeedback = true
+				content = `{"complete":true,"files":["config/service.yaml"],"target":"config/service.yaml","content":"timeout_ms: 3000\nretries: 2\nfeature_flag: stable\n","summary":"corrected"}`
+				break
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"content": content}}},
+		})
+	}))
+	defer srv.Close()
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(PathRunWorkflow)
+
+	act := &Activities{HTTPClient: srv.Client()}
+	env.RegisterActivity(act.AgentProposal)
+	env.RegisterActivity(act.CedarEvaluate)
+	env.RegisterActivity(act.WriteEvidence)
+	env.RegisterActivityWithOptions(func(_ context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
+		return contract.ApplyResult{Revision: "rev-corr-1", Operation: in.PathRunID + ":" + p.Digest}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityApply})
+	env.RegisterActivityWithOptions(func(context.Context, contract.Input, contract.Proposal, contract.ApplyResult) (contract.VerifyResult, error) {
+		return contract.VerifyResult{OK: true, Detail: "verified"}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityVerify})
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
+	}, 0)
+
+	in := sampleSpecInput()
+	in.PathRunID = "wf-llm-corr"
+	in.EvidenceDir = t.TempDir()
+	in.Environment = "prod"
+	in.Risk = "High"
+	in.AgentProvider = "openai"
+	in.ModelEndpoint = srv.URL
+	in.Principal = "demo-ns/agent"
+	in.Resource = "demo-target"
+	in.ResourceKind = "GitRepository"
+	in.Tool = "demo-tool"
+	in.ToolGrant = "demo-grant"
+
+	env.ExecuteWorkflow(PathRunWorkflow, in)
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var out contract.Output
+	if err := env.GetWorkflowResult(&out); err != nil {
+		t.Fatalf("workflow result error: %v", err)
+	}
+	if out.Phase != "Succeeded" || callCount != 2 || !sawFeedback {
+		t.Fatalf("expected 2-attempt correction loop ending Succeeded, got phase=%s calls=%d sawFeedback=%v", out.Phase, callCount, sawFeedback)
+	}
+	evBytes, err := os.ReadFile(out.Evidence)
+	if err != nil {
+		t.Fatalf("read sealed evidence: %v", err)
+	}
+	for _, want := range []string{"proposal attempt=1", "gate=RejectWithFeedback", "gate feedback:", "proposal attempt=2"} {
+		if !strings.Contains(string(evBytes), want) {
+			t.Fatalf("expected %q in sealed evidence:\n%s", want, evBytes)
+		}
 	}
 }

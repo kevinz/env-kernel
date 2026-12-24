@@ -280,13 +280,38 @@ func TestResolveRefsFailsExplicitlyOnMissingRefs(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Missing ToolGrant for agent + tool must fail closed at ToolGrantCheck.
+	_, err = r.resolveRefs(context.Background(), run)
+	if !errors.As(err, &lookupErr) || lookupErr.step != "ToolGrantCheck" || lookupErr.reason != "ToolGrantMissing" {
+		t.Fatalf("expected ToolGrantMissing refLookupError, got %v", err)
+	}
+	grant := &v1alpha1.ToolGrant{
+		ObjectMeta: metav1.ObjectMeta{Name: "dataset-correction-orders-daily", Namespace: "analytics-prod"},
+		Spec: v1alpha1.ToolGrantSpec{
+			SubjectRef:     v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
+			Tool:           "dataset-correction",
+			ToolAdapterRef: &v1alpha1.ResourceRef{Kind: "ToolAdapter", Name: "dataset-correction"},
+			TargetRef:      v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
+			Actions:        []string{"apply", "verify"},
+			MaxRisk:        v1alpha1.RiskHigh,
+		},
+	}
+	if err := c.Create(context.Background(), grant); err != nil {
+		t.Fatal(err)
+	}
+
 	resolved, err := r.resolveRefs(context.Background(), run)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// Submitter routing inputs are ignored/scrubbed; queue comes from the
-	// ToolAdapter registration (ADR-0005 C1).
-	run.Spec.Inputs = map[string]string{"toolTaskQueue": "attacker-queue", "tool": "evil", "targetDir": "/data/x"}
+	// Submitter routing/grant inputs are ignored/scrubbed; queue comes from the
+	// ToolAdapter registration and grant comes from the resolved ToolGrant.
+	run.Spec.Inputs = map[string]string{
+		"toolTaskQueue": "attacker-queue",
+		"tool":          "evil",
+		"toolGrant":     "spoofed-grant",
+		"targetDir":     "/data/x",
+	}
 	in, err := r.buildWorkflowInput(run, resolved, "prod")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -294,14 +319,18 @@ func TestResolveRefsFailsExplicitlyOnMissingRefs(t *testing.T) {
 	if in.Principal != "analytics-prod/sre-agent" || in.Resource != "orders-daily" || in.ResourceKind != "Dataset" {
 		t.Fatalf("unexpected identity in workflow input: %+v", in)
 	}
-	if in.Tool != "dataset-correction" || in.ToolAdapter != "dataset-correction" || in.ToolTaskQueue != "env-kernel-tools-dataset" {
-		t.Fatalf("routing not resolved from ToolAdapter: %+v", in)
+	if in.Tool != "dataset-correction" || in.ToolAdapter != "dataset-correction" ||
+		in.ToolTaskQueue != "env-kernel-tools-dataset" || in.ToolGrant != "dataset-correction-orders-daily" {
+		t.Fatalf("routing/grant not resolved from ToolAdapter/ToolGrant: %+v", in)
 	}
 	if _, ok := in.Params["toolTaskQueue"]; ok {
 		t.Fatalf("toolTaskQueue must be scrubbed from params: %+v", in.Params)
 	}
 	if _, ok := in.Params["tool"]; ok {
 		t.Fatalf("tool must be scrubbed from params: %+v", in.Params)
+	}
+	if _, ok := in.Params["toolGrant"]; ok {
+		t.Fatalf("toolGrant must be scrubbed from params: %+v", in.Params)
 	}
 }
 
@@ -344,11 +373,22 @@ func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "analytics-prod"},
 		Spec:       v1alpha1.ToolAdapterSpec{Tool: "git-config-rollback", TaskQueue: "env-kernel-tools-sre"},
 	}
+	grant := &v1alpha1.ToolGrant{
+		ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback-payment-config", Namespace: "analytics-prod"},
+		Spec: v1alpha1.ToolGrantSpec{
+			SubjectRef:     v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
+			Tool:           "git-config-rollback",
+			ToolAdapterRef: &v1alpha1.ResourceRef{Kind: "ToolAdapter", Name: "git-config-rollback"},
+			TargetRef:      v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
+			Actions:        []string{"apply", "verify"},
+			MaxRisk:        v1alpha1.RiskHigh,
+		},
+	}
 	run := &v1alpha1.PathRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "analytics-prod", UID: "uid-1"},
 		Spec:       validSpec(),
 	}
-	c := newMemClient(scheme, path, agent, binding, adapter, run)
+	c := newMemClient(scheme, path, agent, binding, adapter, grant, run)
 	r := &PathRunReconciler{Client: c, Scheme: scheme}
 	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "analytics-prod", Name: "run-1"}}
 

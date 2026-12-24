@@ -141,6 +141,32 @@
                       "type": "string"
                     }
                   },
+                  "credential": {
+                    "type": "object",
+                    "required": [
+                      "required"
+                    ],
+                    "properties": {
+                      "required": {
+                        "type": "boolean"
+                      },
+                      "brokerRef": {
+                        "type": "string"
+                      },
+                      "scopes": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "maxTTL": {
+                        "type": "string"
+                      },
+                      "purpose": {
+                        "type": "string"
+                      }
+                    }
+                  },
                   "dryRun": {
                     "type": "object",
                     "required": [

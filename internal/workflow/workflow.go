@@ -45,9 +45,15 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 	}
 
 	if in.LockedGoldenPathDigest != "" {
-		record("digest locked goldenPath=" + in.LockedGoldenPathDigest +
+		msg := "digest locked goldenPath=" + in.LockedGoldenPathDigest +
 			" policy=" + in.LockedPolicyDigest +
-			" toolAdapter=" + in.ToolAdapter + " toolTaskQueue=" + in.ToolTaskQueue)
+			" toolAdapter=" + in.ToolAdapter + " toolTaskQueue=" + in.ToolTaskQueue
+		if in.ToolGrant != "" {
+			msg += " toolGrant=" + in.ToolGrant
+		}
+		record(msg)
+	} else if in.ToolGrant != "" {
+		record("toolGrant=" + in.ToolGrant)
 	}
 
 	proposal, proceed, err := resolveApprovedProposal(ctx, &act, in, &state, record)
@@ -60,6 +66,25 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 	}
 
 	state.Step = "ToolApply"
+	// Enforce CredentialBroker preconditions before dispatching Apply (ADR-0006):
+	// ToolGrant must precede any brokered credential request, and the spec must
+	// satisfy platform baseline constraints (non-wildcard scopes, TTL ceiling).
+	if in.Credential != nil && in.Credential.Required {
+		if strings.TrimSpace(in.ToolGrant) == "" {
+			record("credential broker denied: toolGrant missing")
+			out.Phase = "Denied"
+			state.Phase = "Denied"
+			state.Step = "CredentialBroker"
+			return seal(ctx, &act, in, out)
+		}
+		if err := in.Credential.Validate(); err != nil {
+			record("credential broker denied: " + err.Error())
+			out.Phase = "Denied"
+			state.Phase = "Denied"
+			state.Step = "CredentialBroker"
+			return seal(ctx, &act, in, out)
+		}
+	}
 	// Tool adapter extension point: apply/verify/compensate activities may
 	// live on an extension worker's own task queue (same activity contract:
 	// generic Apply/Verify/Compensate names, idempotent by operation ID).
@@ -78,7 +103,38 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 	toolCtx := workflow.WithActivityOptions(ctx, toolOpts)
 	var apply contract.ApplyResult
 	if err := workflow.ExecuteActivity(toolCtx, contract.ActivityApply, in, proposal).Get(ctx, &apply); err != nil {
+		if in.Credential != nil && in.Credential.Required {
+			record("credential broker failed: " + err.Error())
+			out.Phase = "Failed"
+			state.Phase = "Failed"
+			state.Step = "CredentialBroker"
+			return seal(ctx, &act, in, out)
+		}
 		return out, err
+	}
+	if apply.CredentialDenied != "" {
+		record("credential broker denied: " + apply.CredentialDenied)
+		out.Phase = "Denied"
+		state.Phase = "Denied"
+		state.Step = "CredentialBroker"
+		return seal(ctx, &act, in, out)
+	}
+	if in.Credential != nil && in.Credential.Required {
+		if apply.CredentialRef == nil || apply.CredentialRef.Ref == "" || apply.CredentialRef.Broker == "" || apply.CredentialRef.ExpiresAt.IsZero() {
+			record("credential broker denied: executor returned no credential reference")
+			out.Phase = "Denied"
+			state.Phase = "Denied"
+			state.Step = "CredentialBroker"
+			return seal(ctx, &act, in, out)
+		}
+	}
+	if apply.CredentialRef != nil {
+		out.CredentialRef = apply.CredentialRef
+		record(fmt.Sprintf("credential issued ref=%s broker=%s purpose=%s expiresAt=%s",
+			apply.CredentialRef.Ref,
+			apply.CredentialRef.Broker,
+			apply.CredentialRef.Purpose,
+			apply.CredentialRef.ExpiresAt.UTC().Format(time.RFC3339)))
 	}
 	out.Revision = apply.Revision
 	out.Duplicate = apply.Duplicate

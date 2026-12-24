@@ -10,19 +10,26 @@ import (
 	"flag"
 	"log"
 	"net/http"
+	"strings"
 )
 
-const proposalJSON = `{"complete":true,"files":["config/payment.yaml"],"target":"config/payment.yaml","content":"timeout_ms: 3000\nretries: 2\nfeature_flag: stable\n","summary":"roll back payment config to last known good values (fake-model)"}`
+const (
+	defaultModel            = "fake-sre-1"
+	correctionModel         = "fake-sre-correction-1"
+	proposalJSON            = `{"complete":true,"files":["config/payment.yaml"],"target":"config/payment.yaml","content":"timeout_ms: 3000\nretries: 2\nfeature_flag: stable\n","summary":"roll back payment config to last known good values (fake-model)"}`
+	incompleteProposalJSON  = `{"complete":false,"files":["config/payment.yaml"],"target":"config/payment.yaml","content":"","summary":"incomplete initial proposal awaiting gate feedback"}`
+	gateFeedbackPromptToken = "Gate feedback on your previous proposal:"
+)
 
-func main() {
-	addr := flag.String("addr", ":8080", "listen address")
-	flag.Parse()
-
+func newHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{
 			"object": "list",
-			"data":   []map[string]any{{"id": "fake-sre-1", "object": "model"}},
+			"data": []map[string]any{
+				{"id": defaultModel, "object": "model"},
+				{"id": correctionModel, "object": "model"},
+			},
 		})
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
@@ -30,13 +37,38 @@ func main() {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		var req struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		model := req.Model
+		if model == "" {
+			model = defaultModel
+		}
+		content := proposalJSON
+		if model == correctionModel {
+			hasFeedback := false
+			for _, m := range req.Messages {
+				if strings.Contains(m.Content, gateFeedbackPromptToken) {
+					hasFeedback = true
+					break
+				}
+			}
+			if !hasFeedback {
+				content = incompleteProposalJSON
+			}
+		}
 		writeJSON(w, map[string]any{
 			"id":     "chatcmpl-fake",
 			"object": "chat.completion",
-			"model":  "fake-sre-1",
+			"model":  model,
 			"choices": []map[string]any{{
 				"index":         0,
-				"message":       map[string]string{"role": "assistant", "content": proposalJSON},
+				"message":       map[string]string{"role": "assistant", "content": content},
 				"finish_reason": "stop",
 			}},
 		})
@@ -45,9 +77,15 @@ func main() {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	return mux
+}
+
+func main() {
+	addr := flag.String("addr", ":8080", "listen address")
+	flag.Parse()
 
 	log.Printf("fake-model listening on %s (OpenAI-compatible demo endpoint)", *addr)
-	log.Fatal(http.ListenAndServe(*addr, mux))
+	log.Fatal(http.ListenAndServe(*addr, newHandler()))
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

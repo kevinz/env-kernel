@@ -446,3 +446,80 @@ func TestPathRunWorkflowVerifyFailedCompensateErrorStillSealsFailed(t *testing.T
 		t.Fatalf("expected evidence file sealed: %v", err)
 	}
 }
+
+func TestPathRunWorkflowRecordsToolGrantInSealedEvidence(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(PathRunWorkflow)
+
+	act := &Activities{}
+	env.RegisterActivity(act.AgentProposal)
+	env.RegisterActivity(act.CedarEvaluate)
+	env.RegisterActivity(act.WriteEvidence)
+
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
+		if in.ToolGrant != "dataset-correction-orders-daily" {
+			return contract.ApplyResult{}, errors.New("ToolGrant missing on activity Input")
+		}
+		return contract.ApplyResult{Revision: "rev-99", Operation: in.PathRunID + ":" + p.Digest}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityApply})
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult) (contract.VerifyResult, error) {
+		return contract.VerifyResult{OK: true, Detail: "verified"}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityVerify})
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
+	}, 0)
+
+	in := contract.Input{
+		PathRunID:              "wf-grant-evidence",
+		EvidenceDir:            t.TempDir(),
+		Environment:            "prod",
+		Risk:                   "High",
+		AgentProvider:          "mock",
+		Principal:              "analytics-prod/data-agent",
+		Resource:               "orders-daily",
+		ResourceKind:           "Dataset",
+		Tool:                   "dataset-correction",
+		ToolAdapter:            "dataset-correction",
+		ToolTaskQueue:          "env-kernel-tools-dataset",
+		ToolGrant:              "dataset-correction-orders-daily",
+		LockedGoldenPathDigest: "sha256:gp-locked",
+		LockedPolicyDigest:     "sha256:pol-locked",
+		ProposalTarget:         "data/orders_daily.csv",
+		ProposalContent:        "date,orders\n2026-12-17,1204\n",
+		ProposalSummary:        "dedupe orders",
+	}
+	env.ExecuteWorkflow(PathRunWorkflow, in)
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var out contract.Output
+	if err := env.GetWorkflowResult(&out); err != nil {
+		t.Fatalf("workflow result error: %v", err)
+	}
+	if out.Phase != "Succeeded" {
+		t.Fatalf("expected Succeeded, got %+v", out)
+	}
+	joined := strings.Join(out.History, "\n")
+	if !strings.Contains(joined, "toolGrant=dataset-correction-orders-daily") {
+		t.Fatalf("expected toolGrant in workflow history, got:\n%s", joined)
+	}
+	evBytes, err := os.ReadFile(out.Evidence)
+	if err != nil {
+		t.Fatalf("read sealed evidence: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(evBytes, &doc); err != nil {
+		t.Fatalf("unmarshal sealed evidence: %v", err)
+	}
+	if doc["toolGrant"] != "dataset-correction-orders-daily" {
+		t.Fatalf("expected toolGrant=dataset-correction-orders-daily in sealed evidence, got %v", doc["toolGrant"])
+	}
+	if doc["lockedGoldenPathDigest"] != "sha256:gp-locked" {
+		t.Fatalf("expected lockedGoldenPathDigest in sealed evidence, got %v", doc["lockedGoldenPathDigest"])
+	}
+}

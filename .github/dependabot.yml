@@ -1,0 +1,13 @@
+# Keeps GitHub Actions versions current via PRs, so workflow YAML never
+# needs a manual paste just to bump an action. (This file is not under
+# .github/workflows/, so it can be pushed by the GitHub App.)
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directories: ["/", "/examples/*"]
+    schedule:
+      interval: weekly

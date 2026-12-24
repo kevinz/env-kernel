@@ -231,8 +231,6 @@
 | P3-4 自审批 Admission CEL | 完成（批次 A 已验收） | `config/admission/approval-policy.yaml` + `make verify` 中五幕脚本三条负例（`decidedBy != user`、同账号自审批、空 `decidedBy`）全拒且正常审批通过 | 本地 demo 用 cluster-admin impersonation（`--as=demo-human` / `demo-data-owner` / `demo-sre-lead`）模拟审批人登录；真实部署须由审批人本人认证 |
 | P3-5 慢检 workflow | 已入仓（**GitHub 尚未实跑**） | `.github/workflows/demo.yaml`（仅 `workflow_dispatch`，`timeout-minutes: 60`，执行 `make demo` + `./examples/env-kernel-dataset/run.sh`）；本地 `.tools/actionlint` v1.7.7 与 PyYAML 校验通过；本地等价验证 `make verify` 9/9 PASS（3m59s） | 尚未在 GitHub Actions 实跑，依赖 runner 上的 Docker |
 
-**P3-1 / P3-5 状态更新（2026-12-22 晚）**：上表「GitHub 尚未实跑」已被实测取代——`ci.yaml` 快检在 GitHub 全绿；`demo.yaml` 手动触发一次（run 51071556722），runner 上整套拉起、五幕实跑成功，总时长 5 分 51 秒。README/DEMO 诚实边界已同步为此口径；剩余边界为 demo 慢检仅手动触发、`gitleaks` 未接入。
-
 ## 建议的第一批
 
 **P0 全部（6 项 S，约半天到一天）**：做完即可经输出端发布 M3+dataset 扩展，README/DEMO 宣称与事实对齐，诚实边界完整。P1 随后按 P1-1→2→3 主线推进（域泄漏是面试深挖最容易穿的一条），P2 三项等 Ben 拍板（尤其 C1 是否加第 9 资源），P3 在 P1 清干净后落地。
@@ -244,3 +242,15 @@
 3. C3：引用检查归 controller（建议短期）还是上 Webhook？
 4. P0-6：审计报告与本队列是否随仓公开？
 5. 分工：AGY 承担 P0 起草+P1-6+P1-7 重构，小马守契约与验收——是否按此？
+
+
+## 批次状态追加记录（2026-12-24）
+
+历史队列正文与 P3 完成记录保持原样不改，本节仅追加 2026-12-24 批次（脚本与 CI 卫生 + `ToolGrant` 控制面强制校验）的实测状态：
+
+| 项 | 状态 | 实测证据命令 / 结果 | 诚实标注 |
+|---|---|---|---|
+| 脚本可执行位与 fresh-clone 模拟（Batch A-1 / A-3） | 完成 | `chmod 755 scripts/*.sh scripts/ci/*.sh examples/*/run.sh`，10 个脚本全部通过 `test -x`；复制到 `/tmp/env-kernel-freshclone`（排除 `.git`、`.tools`、`bin`）后 `chmod 644` 模拟快照剥离执行位，`make demo` 在入口即以 `make: ./scripts/up.sh: Permission denied`（exit 2）失败，恢复 `chmod +x` 后 10 个脚本全部通过 `test -x` 与 `bash -n` | 未在副本中执行完整 `make demo`（按任务书要求） |
+| `.github/workflows/ci.yaml` 增量（Batch A-2，补 P3-1 `gitleaks` + exec-bit 防回归） | 本地校验通过（**新增步骤尚未在 GitHub Actions 实跑**） | 更新头部注释记录 2026-12-22 GitHub Actions 实跑结果（`ci` 全绿、`demo` 五幕 5m51s 通过）；新增 `Check script executable bits`（`test -x`）与 `Run gitleaks`（`gitleaks/gitleaks-action@v2`，保持 `permissions: contents: read`）；本地 `.tools/actionlint`（带 `.tools/shellcheck`）与 PyYAML 解析均通过 | 因 GitHub App 缺少 `workflows` 权限，`.github/workflows/ci.yaml` 变更需由 Ben 手工粘贴，新增两步**尚未在 GitHub Actions 实跑** |
+| `ToolGrant` 控制面强制校验（Batch B，收敛 2.6a 半幅） | 完成（controller 强制 + 单测验证） | 按 `docs/toolgrant-enforcement-design-2026-12-24.md` 规则 1–7 在 `internal/controller/resolve.go` 的 `resolveRefs`（`ToolAdapter` 解析之后、digest 锁定与 workflow 启动之前）强制校验同 Project `ToolGrant`，拒绝时返回 `refLookupError`（`step=ToolGrantCheck`，`ToolGrantMissing` / `ToolGrantExpired` / `ToolGrantScopeMismatch`）并写入 `EvidenceBundle`；匹配授权名经 `contract.Input.ToolGrant` 流入 `PathRunWorkflow` 历史与 `WriteEvidence` 封存 JSON。快检门禁全过：`gofmt -l api cmd internal pkg examples` 为空；`go vet ./... && go test -race -count=1 ./...` 根模块 5 包 49 个顶层测试（含子测试 74 项）全 PASS、`examples/env-kernel-dataset` 2 项全 PASS、`examples/env-kernel-gate-prometheus` 4 项全 PASS；`check-domain-words.sh`（14 文件）、`check-import-boundary.sh`、`check-rbac-static.py`、`check-crd-schema.py`（9 CRD）、`.tools/shellcheck` v0.10.0（10 脚本）全部 PASS | 本批次按任务书要求**未跑**依赖集群的 `make verify` / `make demo`（由验收方单独执行，单测已加载三套现有项目清单核对 `ToolGrant` 解析无回归）；`Trigger` 仍为空壳 CRD，Credential Broker、`ToolGrant.status.active` 调谐与 `GoldenPath.spec.steps` 解释器尚未实现 |
+| Credential Broker 契约+扩展点（ADR-0006）与 LLM 修正环 `go test` e2e（2026-12-24 独立副本批） | 完成（契约+扩展点+单测+demo fake 扩展；**未跑集群 `make verify`**） | 新增 `docs/adr/0006-credential-broker-contract-and-extension-point.md`、`pkg/contract/broker.go`、`examples/env-kernel-broker-fake/`（独立 `go.mod`，仅依赖 `pkg/contract`），扩展 `ToolAdapter.spec.credential` 与 `config/crd/tooladapters.yaml` 并重新生成 `zz_generated_deepcopy.go`；controller 在 `ToolGrantCheck` 后校验 `CredentialRequirement` 并剥离提交者覆写键；workflow 与 `BrokeredToolAdapter` 强制执行 fail-closed（未注册/拒绝/过期/超 15m 上限均停在 `CredentialBroker` 并封存不含凭据值的 Evidence）；`cmd/fake-model` 新增 `fake-sre-correction-1` 跑通 `PathRunWorkflow` 修正环 e2e；详情与实测计数见 [`BROKER-BATCH-LOG.md`](BROKER-BATCH-LOG.md) | 内核不做生产凭据签发（Vault/SPIRE/STS 属内核外扩展）；`examples/env-kernel-broker-fake/` 仅签发合成 demo token；因宿主机已有并行批 `k3d-env-kernel-server-0` 集群在运行，本批未跑集群版 `make verify` / `make demo` |

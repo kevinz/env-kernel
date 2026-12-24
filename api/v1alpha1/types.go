@@ -200,6 +200,19 @@ type CapabilityDeclaration struct {
 	Notes     string `json:"notes,omitempty"`
 }
 
+// CredentialRequirement declares that a ToolAdapter requires short-lived,
+// scoped credentials issued by a registered CredentialBroker extension
+// before Executor tool invocation (ADR-0006). Platform-managed on
+// ToolAdapter; agents cannot write tooladapters and submitter inputs
+// cannot override or widen brokerRef, scopes, or maxTTL.
+type CredentialRequirement struct {
+	Required  bool     `json:"required"`
+	BrokerRef string   `json:"brokerRef,omitempty"`
+	Scopes    []string `json:"scopes,omitempty"`
+	MaxTTL    string   `json:"maxTTL,omitempty"`
+	Purpose   string   `json:"purpose,omitempty"`
+}
+
 // ToolAdapterSpec is the platform-managed registration contract for one
 // concrete tool executor (ADR-0005 C1, the ninth kernel resource). The
 // controller resolves a GoldenPath Tool step to a ToolAdapter in the same
@@ -220,10 +233,13 @@ type ToolAdapterSpec struct {
 	Idempotency string `json:"idempotency"`
 	// Config holds platform-managed registration configuration copied into the
 	// workflow input by the controller, never populated from submitter inputs.
-	Config     map[string]string     `json:"config,omitempty"`
-	DryRun     CapabilityDeclaration `json:"dryRun"`
-	Verify     CapabilityDeclaration `json:"verify"`
-	Compensate CapabilityDeclaration `json:"compensate"`
+	Config map[string]string `json:"config,omitempty"`
+	// Credential declares an optional CredentialBroker requirement enforced
+	// fail-closed after ToolGrant authorization (ADR-0006).
+	Credential *CredentialRequirement `json:"credential,omitempty"`
+	DryRun     CapabilityDeclaration  `json:"dryRun"`
+	Verify     CapabilityDeclaration  `json:"verify"`
+	Compensate CapabilityDeclaration  `json:"compensate"`
 }
 
 type ToolAdapterStatus struct {

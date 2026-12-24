@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -115,11 +116,15 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		evidenceDir = r.EvidenceDir
 	}
 
-	// Scrub routing keys from params: inputs.tool / inputs.toolTaskQueue are
-	// rejected at admission and ignored here as defence in depth.
+	// Scrub routing/grant/credential keys from params: inputs.tool /
+	// inputs.toolTaskQueue are rejected at admission and ignored here as
+	// defence in depth; credential settings come only from ToolAdapter.
 	params := make(map[string]string, len(run.Spec.Inputs))
 	for k, v := range run.Spec.Inputs {
-		if k == "tool" || k == "toolTaskQueue" {
+		switch k {
+		case "tool", "toolTaskQueue", "toolGrant",
+			"credentialBroker", "credentialRef", "credentialScopes",
+			"credentialMaxTTL", "credentialSecret", "brokerRef":
 			continue
 		}
 		params[k] = v
@@ -148,6 +153,10 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 			}
 		}
 		compensateDeclared = resolved.Adapter.Spec.Compensate.Supported
+	}
+	toolGrantName := ""
+	if resolved.Grant != nil {
+		toolGrantName = resolved.Grant.Name
 	}
 	prompt := contract.PromptBundle{
 		SystemPrompt: path.Annotations["envkernel.io/prompt-system"],
@@ -184,6 +193,12 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		mockIncompleteAttempts = n
 	}
 
+	var credSpec *contract.CredentialSpec
+	if resolved.Credential != nil && resolved.Credential.Required {
+		c := *resolved.Credential
+		c.Scopes = slices.Clone(resolved.Credential.Scopes)
+		credSpec = &c
+	}
 	in := contract.Input{
 		PathRunID:                 string(run.UID),
 		EvidenceDir:               evidenceDir,
@@ -198,8 +213,10 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		Tool:                      resolved.Tool,
 		ToolAdapter:               toolAdapterName,
 		ToolTaskQueue:             toolTaskQueue,
+		ToolGrant:                 toolGrantName,
 		ToolConfig:                toolConfig,
 		CompensateDeclared:        compensateDeclared,
+		Credential:                credSpec,
 		Params:                    params,
 		Prompt:                    prompt,
 		Validation:                validation,

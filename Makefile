@@ -1,7 +1,7 @@
 GO ?= go
 IMAGE_TAG ?= dev
 
-.PHONY: test vet demo mock-demo up down fmt build images verify
+.PHONY: test vet demo mock-demo up down fmt build images verify ci release
 # One command, out of the box: local cluster + in-cluster kernel + five scenes.
 # Requires Docker, bash, and curl/wget (if tools are missing); reuses host kubectl/k3d/kind or fetches pinned copies into .tools/.
 demo:
@@ -53,8 +53,18 @@ images:
 	  docker build $$host_net $$build_args --target "$$target" -t "env-kernel/$$target:$(IMAGE_TAG)" . || exit 1; \
 	done
 
-# Full verification: vet/test (root + dataset + gate-prometheus modules) ->
+# Full verification: vet/test (root + dataset + gate-prometheus + broker-fake modules) ->
 # five-scene demo -> dataset extension -> gate-prometheus extension (two acts).
 # Any failure exits non-zero with a step summary.
 verify:
 	./scripts/verify.sh
+
+# Fast CI checks (no cluster): exec bits, gofmt/vet/test for every module,
+# static checks, shellcheck. This is what .github/workflows/ci.yaml runs;
+# change checks in scripts/ci/run.sh, never in the workflow YAML.
+ci:
+	./scripts/ci/run.sh
+
+# Release binaries into dist/ (used by the tag-triggered release job).
+release:
+	./scripts/ci/release.sh

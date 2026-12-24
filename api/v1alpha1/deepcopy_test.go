@@ -91,11 +91,18 @@ func TestToolAdapterDeepCopyIndependence(t *testing.T) {
 	orig := &ToolAdapter{
 		ObjectMeta: metav1.ObjectMeta{Name: "tool-1", Namespace: "payment-prod"},
 		Spec: ToolAdapterSpec{
-			Tool:            "tool-1",
-			TaskQueue:       "q-1",
-			Risk:            RiskHigh,
-			Idempotency:     "op-id",
-			Config:          map[string]string{"threshold": "0.05"},
+			Tool:        "tool-1",
+			TaskQueue:   "q-1",
+			Risk:        RiskHigh,
+			Idempotency: "op-id",
+			Config:      map[string]string{"threshold": "0.05"},
+			Credential: &CredentialRequirement{
+				Required:  true,
+				BrokerRef: "vault-demo",
+				Scopes:    []string{"repo:write"},
+				MaxTTL:    "5m",
+				Purpose:   "tool-apply",
+			},
 			InputSchemaRef:  &GitRef{Repository: "repo", Revision: "main", Path: "in.json"},
 			OutputSchemaRef: &GitRef{Repository: "repo", Revision: "main", Path: "out.json"},
 			DryRun:          CapabilityDeclaration{Supported: false},
@@ -110,12 +117,17 @@ func TestToolAdapterDeepCopyIndependence(t *testing.T) {
 
 	cp := orig.DeepCopyObject().(*ToolAdapter)
 	cp.Spec.Config["threshold"] = "999"
+	cp.Spec.Credential.BrokerRef = "mutated-broker"
+	cp.Spec.Credential.Scopes[0] = "mutated-scope"
 	cp.Spec.InputSchemaRef.Path = "mutated-in.json"
 	cp.Spec.OutputSchemaRef.Path = "mutated-out.json"
 	cp.Status.Conditions[0].Reason = "MUTATED"
 
 	if orig.Spec.Config["threshold"] != "0.05" {
 		t.Fatalf("Spec.Config mutated: %v", orig.Spec.Config)
+	}
+	if orig.Spec.Credential.BrokerRef != "vault-demo" || orig.Spec.Credential.Scopes[0] != "repo:write" {
+		t.Fatalf("Spec.Credential mutated: %+v", orig.Spec.Credential)
 	}
 	if orig.Spec.InputSchemaRef.Path != "in.json" || orig.Spec.OutputSchemaRef.Path != "out.json" {
 		t.Fatalf("SchemaRef mutated: in=%+v out=%+v", orig.Spec.InputSchemaRef, orig.Spec.OutputSchemaRef)

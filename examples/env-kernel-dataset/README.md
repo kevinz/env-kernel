@@ -78,7 +78,9 @@ KUBECONFIG=.tools/kubeconfig kubectl -n analytics-prod \
   `internal/workflow/llm.go` currently sends no API-key `Authorization`
   header and hardcodes SRE `config-rollback` prompt/validation (tracked
   in [`FIX-QUEUE.md`](../../FIX-QUEUE.md) P1).
-- `ToolGrant` is declarative registration today; enforcement of grant
-  expiry/scope at the adapter is future kernel work, as is the Credential
-  Broker for warehouse credentials (the executor must never hand them to
-  the agent).
+- `ToolGrant` scope, risk tier, and optional RFC3339 expiry are enforced
+  fail-closed by the controller before digest locking / workflow start
+  (never trusted to extension adapter code); the Credential Broker for
+  short-lived warehouse credentials and `ToolGrant.status.active`
+  reconciliation remain future kernel work (the Executor must never hand
+  credentials to the agent).

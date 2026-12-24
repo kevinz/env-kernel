@@ -62,11 +62,13 @@ type Input struct {
 	ResourceKind string
 
 	// Tool adapter routing, resolved by the controller from the GoldenPath
-	// Tool step and its ToolAdapter registration (ADR-0005 C1). Submitters
-	// cannot choose it. Empty ToolTaskQueue falls back to the kernel queue.
+	// Tool step and its ToolAdapter registration (ADR-0005 C1), plus the
+	// authorizing same-Project ToolGrant name. Submitters cannot choose it.
+	// Empty ToolTaskQueue falls back to the kernel queue.
 	Tool          string
 	ToolAdapter   string
 	ToolTaskQueue string
+	ToolGrant     string
 
 	// Platform-managed registration config copied from ToolAdapter.Spec.Config
 	// by the controller. Submitter inputs never populate this map.
@@ -74,6 +76,11 @@ type Input struct {
 	// CompensateDeclared reflects ToolAdapter.Spec.Compensate.Supported,
 	// copied by the controller from the registration.
 	CompensateDeclared bool
+
+	// Credential holds the platform-managed CredentialBroker requirement
+	// resolved from ToolAdapter.Spec.Credential (ADR-0006). Submitter
+	// inputs never populate or widen this field.
+	Credential *CredentialSpec `json:"credential,omitempty"`
 
 	// Control-plane-locked definition digests (ADR-0005 C2), recorded in
 	// evidence. Never submitter-supplied.
@@ -122,9 +129,11 @@ type GateResult struct {
 
 // ApplyResult is returned by an adapter's Apply activity.
 type ApplyResult struct {
-	Revision  string
-	Operation string
-	Duplicate bool
+	Revision         string
+	Operation        string
+	Duplicate        bool
+	CredentialRef    *CredentialRef `json:"credentialRef,omitempty"`
+	CredentialDenied string         `json:"credentialDenied,omitempty"`
 }
 
 // VerifyCheck records one deterministic post-apply verification check.
@@ -153,13 +162,14 @@ type CompensateResult struct {
 
 // Output is the terminal workflow output sealed into evidence.
 type Output struct {
-	PathRunID string
-	Phase     string // Succeeded | Failed | Denied
-	History   []string
-	Revision  string
-	Duplicate bool
-	Evidence  string
-	Digest    string
+	PathRunID     string
+	Phase         string // Succeeded | Failed | Denied
+	History       []string
+	Revision      string
+	Duplicate     bool
+	CredentialRef *CredentialRef `json:"credentialRef,omitempty"`
+	Evidence      string
+	Digest        string
 }
 
 // Approval is the human approval signal forwarded from an Approval resource.

@@ -89,7 +89,7 @@ func (Activities) WriteEvidence(ctx context.Context, in contract.Input, out cont
 	if err := os.MkdirAll(in.EvidenceDir, 0o755); err != nil {
 		return out, err
 	}
-	payload, err := json.MarshalIndent(map[string]any{
+	doc := map[string]any{
 		"pathRunID":              in.PathRunID,
 		"agentProvider":          in.AgentProvider,
 		"model":                  in.Model,
@@ -99,13 +99,20 @@ func (Activities) WriteEvidence(ctx context.Context, in contract.Input, out cont
 		"tool":                   in.Tool,
 		"toolAdapter":            in.ToolAdapter,
 		"toolTaskQueue":          in.ToolTaskQueue,
+		"toolGrant":              in.ToolGrant,
 		"lockedGoldenPathDigest": in.LockedGoldenPathDigest,
 		"lockedPolicyDigest":     in.LockedPolicyDigest,
 		"phase":                  out.Phase,
 		"history":                out.History,
 		"revision":               out.Revision,
 		"duplicate":              out.Duplicate,
-	}, "", "  ")
+	}
+	if out.CredentialRef != nil {
+		// Record non-secret credential metadata (ref, broker, purpose, scopes,
+		// issuedAt, expiresAt) only; secret values never reach Evidence.
+		doc["credentialRef"] = out.CredentialRef
+	}
+	payload, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return out, err
 	}

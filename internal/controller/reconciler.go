@@ -34,6 +34,8 @@ type PathRunReconciler struct {
 	// execution. Nil keeps the in-controller semantic skeleton.
 	Temporal    temporalclient.Client
 	EvidenceDir string
+	// Now, when non-nil, overrides time.Now for deterministic grant-expiry checks.
+	Now func() time.Time
 }
 
 func (r *PathRunReconciler) executionDriver() ExecutionDriver {
