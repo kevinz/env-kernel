@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Temporary guard: snapshot publishing dropped the executable bit
       # (100755 -> 100644) on all shell scripts. Remove once the git tree
