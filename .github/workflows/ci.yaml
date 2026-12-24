@@ -24,7 +24,7 @@ jobs:
         run: chmod +x scripts/*.sh scripts/ci/*.sh examples/*/run.sh
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
 
