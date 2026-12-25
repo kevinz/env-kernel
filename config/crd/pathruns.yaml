@@ -170,6 +170,16 @@
                       "policyDigest": {
                         "type": "string"
                       },
+                      "baselinePolicyDigest": {
+                        "type": "string"
+                      },
+                      "toolGrantName": {
+                        "type": "string"
+                      },
+                      "toolGrantGeneration": {
+                        "type": "integer",
+                        "format": "int64"
+                      },
                       "skillDigests": {
                         "type": "array",
                         "items": {
@@ -260,6 +270,16 @@
                       },
                       "policyDigest": {
                         "type": "string"
+                      },
+                      "baselinePolicyDigest": {
+                        "type": "string"
+                      },
+                      "toolGrantName": {
+                        "type": "string"
+                      },
+                      "toolGrantGeneration": {
+                        "type": "integer",
+                        "format": "int64"
                       },
                       "skillDigests": {
                         "type": "array",

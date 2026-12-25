@@ -6,7 +6,6 @@ import (
 	"time"
 
 	temporalclient "go.temporal.io/sdk/client"
-	corev1 "k8s.io/api/core/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -65,10 +64,19 @@ func (r *PathRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return r.updatePathRunStatus(ctx, &run, 0)
 	}
 
-	// Reference existence/kind/same-Project checks and ToolAdapter
-	// resolution belong to the controller (ADR-0005 C1/C3): Admission CEL
-	// only validates field shape. Missing references fail the PathRun
-	// before any workflow starts.
+	// Preserve strict pinning for already-started Temporal workflows and
+	// runs waiting for approval: declaration edits after workflow start do
+	// not recompile or crash in-flight runs; approval forwarding performs a
+	// dedicated ToolGrant liveness check before signaling Approved (ADR-0007).
+	if (r.Temporal != nil && r.Driver == nil && run.Status.WorkflowID != "") ||
+		run.Status.Phase == v1alpha1.PathRunWaitingApproval {
+		return r.executionDriver().ReconcileRun(ctx, &run, nil, "")
+	}
+
+	// Reference existence/kind/same-Project checks, ToolAdapter resolution,
+	// ToolGrant enforcement, and policy compilation belong to the controller
+	// (ADR-0005 C1/C3, ADR-0007): Admission CEL only validates field shape.
+	// Failures abort the PathRun before any workflow starts.
 	resolved, err := r.resolveRefs(ctx, &run)
 	if err != nil {
 		var lookupErr *refLookupError
@@ -87,27 +95,7 @@ func (r *PathRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{Requeue: true}, nil
 	}
 
-	environment, err := r.projectEnvironment(ctx, run.Namespace)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	return r.executionDriver().ReconcileRun(ctx, &run, resolved, environment)
-}
-
-func (r *PathRunReconciler) projectEnvironment(ctx context.Context, namespace string) (string, error) {
-	environment := "prod"
-	var ns corev1.Namespace
-	if err := r.Get(ctx, types.NamespacedName{Name: namespace}, &ns); err != nil {
-		if kerrors.IsNotFound(err) {
-			return environment, nil
-		}
-		return "", err
-	}
-	if v := ns.Labels["envkernel.io/environment"]; v != "" {
-		environment = v
-	}
-	return environment, nil
+	return r.executionDriver().ReconcileRun(ctx, &run, resolved, resolved.NamespaceMeta.Environment)
 }
 
 func (r *PathRunReconciler) failPathRun(ctx context.Context, run *v1alpha1.PathRun, step, reason, message string) (ctrl.Result, error) {
@@ -182,6 +170,13 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 		}
 		switch approval.Spec.Decision {
 		case v1alpha1.ApprovalApproved:
+			if err := r.verifyToolGrantAlive(ctx, run); err != nil {
+				var revokedErr *grantRevokedError
+				if errors.As(err, &revokedErr) {
+					return r.failPathRun(ctx, run, "ApprovalGrantCheck", "ToolGrantRevoked", revokedErr.Error())
+				}
+				return ctrl.Result{}, err
+			}
 			run.Status.Phase = v1alpha1.PathRunSucceeded
 			run.Status.CurrentStep = "EvidenceSealed"
 			if err := r.ensureEvidence(ctx, run); err != nil {
@@ -225,15 +220,28 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 		resourceKind = run.Spec.TargetRef.Kind
 	}
 
-	result, err := cedarpolicy.Evaluate(cedarpolicy.Input{
+	risk := string(resolved.EffectiveRisk)
+	if risk == "" {
+		risk = string(path.Spec.Risk)
+	}
+	evalIn := cedarpolicy.Input{
 		Principal:        principal,
 		Resource:         resource,
 		ResourceKind:     resourceKind,
-		Risk:             string(path.Spec.Risk),
+		Risk:             risk,
 		Environment:      environment,
 		ProposalComplete: true,
 		FilesChanged:     1,
-	})
+	}
+	var (
+		result cedarpolicy.Result
+		err    error
+	)
+	if resolved.Compiled != nil {
+		result, err = cedarpolicy.EvaluateCompiled(resolved.Compiled.Digest, resolved.Compiled.CedarText, evalIn)
+	} else {
+		result, err = cedarpolicy.Evaluate(evalIn)
+	}
 	if err != nil {
 		return r.failPathRun(ctx, run, "Gate", "GateEvaluationError", err.Error())
 	}

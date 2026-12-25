@@ -1,0 +1,281 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	enumspb "go.temporal.io/api/enums/v1"
+	temporalclient "go.temporal.io/sdk/client"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"envkernel.io/kernel/api/v1alpha1"
+	"envkernel.io/kernel/pkg/contract"
+)
+
+type recordedSignal struct {
+	workflowID string
+	signalName string
+	arg        any
+}
+
+type fakeSignalTemporalClient struct {
+	temporalclient.Client
+	signals []recordedSignal
+}
+
+func (f *fakeSignalTemporalClient) SignalWorkflow(_ context.Context, workflowID, _ string, signalName string, arg any) error {
+	f.signals = append(f.signals, recordedSignal{workflowID: workflowID, signalName: signalName, arg: arg})
+	return nil
+}
+
+func TestToolGrantAmbiguousFailsClosed(t *testing.T) {
+	scheme := newTestScheme(t)
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-amb", Namespace: "payment-prod", UID: "uid-amb"},
+		Spec:       validSpec(),
+	}
+	g1 := validTestToolGrant()
+	g1.Name = "grant-a"
+	g2 := validTestToolGrant()
+	g2.Name = "grant-b"
+
+	c := newMemClient(scheme, append(baseToolGrantTestObjects(), g1, g2, run)...)
+	r := &PathRunReconciler{Client: c, Scheme: scheme}
+	assertReconcileFailsWithReason(t, r, c, run, "ToolGrantCheck", "ToolGrantAmbiguous")
+}
+
+func TestEffectiveRiskBlocksLowMaxRiskToolGrant(t *testing.T) {
+	scheme := newTestScheme(t)
+	_ = corev1.AddToScheme(scheme)
+
+	objs := baseToolGrantTestObjects()
+	// GoldenPath is Low, but ResourceBinding is High.
+	objs[0].(*v1alpha1.GoldenPath).Spec.Risk = v1alpha1.RiskLow
+	objs[2].(*v1alpha1.ResourceBinding).Spec.Risk = v1alpha1.RiskHigh
+	objs[3].(*v1alpha1.ToolAdapter).Spec.Risk = v1alpha1.RiskLow
+
+	grant := validTestToolGrant()
+	grant.Spec.MaxRisk = v1alpha1.RiskLow
+
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-risk", Namespace: "payment-prod", UID: "uid-risk"},
+		Spec:       validSpec(),
+	}
+	c := newMemClient(scheme, append(objs, grant, run)...)
+	r := &PathRunReconciler{Client: c, Scheme: scheme}
+	assertReconcileFailsWithReason(t, r, c, run, "ToolGrantCheck", "ToolGrantScopeMismatch")
+}
+
+func TestPolicyRelaxationRejectedWithEvidence(t *testing.T) {
+	max50 := int64(50)
+	falseVal := false
+	cases := []struct {
+		name string
+		cond *v1alpha1.ToolGrantConditions
+	}{
+		{name: "maxFilesChanged 50", cond: &v1alpha1.ToolGrantConditions{MaxFilesChanged: &max50}},
+		{name: "requireApproval false", cond: &v1alpha1.ToolGrantConditions{RequireApproval: &falseVal}},
+		{name: "allowedPaths secrets", cond: &v1alpha1.ToolGrantConditions{AllowedPaths: []string{"secrets/"}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newTestScheme(t)
+			run := &v1alpha1.PathRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "run-relax", Namespace: "payment-prod", UID: "uid-relax"},
+				Spec:       validSpec(),
+			}
+			grant := validTestToolGrant()
+			grant.Spec.Conditions = tc.cond
+			c := newMemClient(scheme, append(baseToolGrantTestObjects(), grant, run)...)
+			r := &PathRunReconciler{Client: c, Scheme: scheme}
+			assertReconcileFailsWithReason(t, r, c, run, "PolicyCompile", "PolicyRelaxationRejected")
+
+			var got v1alpha1.PathRun
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "run-relax"}, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Status.WorkflowID != "" {
+				t.Fatalf("expected no workflow started on compile rejection, got %q", got.Status.WorkflowID)
+			}
+		})
+	}
+}
+
+func TestToolGrantConditionsChangeLockedPolicyDigest(t *testing.T) {
+	scheme := newTestScheme(t)
+	grant := validTestToolGrant()
+	run1 := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "payment-prod", UID: "uid-1"},
+		Spec:       validSpec(),
+	}
+	c := newMemClient(scheme, append(baseToolGrantTestObjects(), grant, run1)...)
+	r := &PathRunReconciler{Client: c, Scheme: scheme}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "run-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	var got1 v1alpha1.PathRun
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "run-1"}, &got1); err != nil {
+		t.Fatal(err)
+	}
+	d1 := got1.Status.Pinned.PolicyDigest
+	b1 := got1.Status.Pinned.BaselinePolicyDigest
+
+	// Patch maxFilesChanged=3 on ToolGrant; new PathRun gets a new PolicyDigest,
+	// same BaselinePolicyDigest, while run-1 keeps d1 pinned.
+	max3 := int64(3)
+	var g v1alpha1.ToolGrant
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: grant.Name}, &g); err != nil {
+		t.Fatal(err)
+	}
+	g.Spec.Conditions = &v1alpha1.ToolGrantConditions{MaxFilesChanged: &max3}
+	if err := c.Update(context.Background(), &g); err != nil {
+		t.Fatal(err)
+	}
+
+	run2 := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-2", Namespace: "payment-prod", UID: "uid-2"},
+		Spec:       validSpec(),
+	}
+	if err := c.Create(context.Background(), run2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "run-2"}}); err != nil {
+		t.Fatal(err)
+	}
+	var got2 v1alpha1.PathRun
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "run-2"}, &got2); err != nil {
+		t.Fatal(err)
+	}
+	if got2.Status.Pinned.PolicyDigest == d1 {
+		t.Fatalf("expected PolicyDigest to change when ToolGrant conditions changed (both %s)", d1)
+	}
+	if got2.Status.Pinned.BaselinePolicyDigest != b1 {
+		t.Fatalf("expected BaselinePolicyDigest unchanged: %s vs %s", got2.Status.Pinned.BaselinePolicyDigest, b1)
+	}
+	if got2.Status.Pinned.ToolGrantName != grant.Name {
+		t.Fatalf("expected ToolGrantName=%s, got %q", grant.Name, got2.Status.Pinned.ToolGrantName)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "run-1"}, &got1); err != nil {
+		t.Fatal(err)
+	}
+	if got1.Status.Pinned.PolicyDigest != d1 {
+		t.Fatalf("run-1 pinned PolicyDigest drifted: %s -> %s", d1, got1.Status.Pinned.PolicyDigest)
+	}
+}
+
+func TestApprovalBlocksRevokedToolGrantInTemporalSignalAndMockDriver(t *testing.T) {
+	t.Run("syncApprovalSignal blocks Approved and sends abort signal", func(t *testing.T) {
+		scheme := newTestScheme(t)
+		_ = corev1.AddToScheme(scheme)
+		fakeTC := &fakeSignalTemporalClient{}
+
+		run := &v1alpha1.PathRun{
+			ObjectMeta: metav1.ObjectMeta{Name: "run-rev", Namespace: "payment-prod", UID: "uid-rev"},
+			Spec:       validSpec(),
+			Status: v1alpha1.PathRunStatus{
+				Phase:       v1alpha1.PathRunWaitingApproval,
+				WorkflowID:  "pathrun-uid-rev",
+				ApprovalRef: &v1alpha1.ResourceRef{Kind: "Approval", Name: "run-rev-approval", Namespace: "payment-prod"},
+				Pinned: &v1alpha1.PinnedDefinitions{
+					GoldenPathDigest: "sha256:gp",
+					PolicyDigest:     "sha256:pol",
+					ToolGrantName:    "grant-payment-config",
+				},
+			},
+		}
+		approval := &v1alpha1.Approval{
+			ObjectMeta: metav1.ObjectMeta{Name: "run-rev-approval", Namespace: "payment-prod"},
+			Spec: v1alpha1.ApprovalSpec{
+				PathRunRef:  v1alpha1.ResourceRef{Kind: "PathRun", Name: "run-rev", Namespace: "payment-prod"},
+				Decision:    v1alpha1.ApprovalApproved,
+				DecidedBy:   "demo-human",
+				RequestedBy: "sre-agent",
+			},
+		}
+		// ToolGrant intentionally absent (revoked while waiting approval).
+		c := newMemClient(scheme, append(baseToolGrantTestObjects(), run, approval)...)
+		r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC}
+
+		err := r.syncApprovalSignal(context.Background(), run, run.Status.WorkflowID)
+		var revokedErr *grantRevokedError
+		if !errors.As(err, &revokedErr) {
+			t.Fatalf("expected grantRevokedError, got %v", err)
+		}
+		if len(fakeTC.signals) != 1 {
+			t.Fatalf("expected exactly 1 abort signal, got %+v", fakeTC.signals)
+		}
+		sig, ok := fakeTC.signals[0].arg.(contract.Approval)
+		if !ok || sig.Approved {
+			t.Fatalf("expected Approved=false abort signal, got %+v", fakeTC.signals[0].arg)
+		}
+		if !strings.Contains(sig.Reason, "ToolGrantRevoked") {
+			t.Fatalf("expected ToolGrantRevoked in abort signal reason, got %q", sig.Reason)
+		}
+	})
+
+	t.Run("mockDriver fails closed on expired ToolGrant before Succeeded", func(t *testing.T) {
+		scheme := newTestScheme(t)
+		_ = corev1.AddToScheme(scheme)
+		fixedNow := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+
+		grant := validTestToolGrant()
+		grant.Spec.ExpiresAt = "2026-12-25T13:00:00Z"
+		run := &v1alpha1.PathRun{
+			ObjectMeta: metav1.ObjectMeta{Name: "run-exp-app", Namespace: "payment-prod", UID: "uid-exp-app"},
+			Spec:       validSpec(),
+		}
+		c := newMemClient(scheme, append(baseToolGrantTestObjects(), grant, run)...)
+		r := &PathRunReconciler{Client: c, Scheme: scheme, Now: func() time.Time { return fixedNow }}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "run-exp-app"}}
+
+		// Lock -> Running -> WaitingApproval
+		for i := 0; i < 3; i++ {
+			if _, err := r.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("reconcile %d: %v", i, err)
+			}
+		}
+		// Advance clock past expiry and approve.
+		fixedNow = time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC)
+		var app v1alpha1.Approval
+		if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "run-exp-app-approval"}, &app); err != nil {
+			t.Fatal(err)
+		}
+		app.Spec.Decision = v1alpha1.ApprovalApproved
+		if err := c.Update(context.Background(), &app); err != nil {
+			t.Fatal(err)
+		}
+		assertReconcileFailsWithReason(t, r, c, run, "ApprovalGrantCheck", "ToolGrantRevoked")
+	})
+}
+
+func TestBuildWorkflowInputParsesProposalFilesAndScrubsPolicyKeys(t *testing.T) {
+	run, resolved := resolvedFixture()
+	run.Spec.Inputs = map[string]string{
+		"proposalFiles":        "config/a.yaml, config/b.yaml\nconfig/c.yaml",
+		"compiledPolicy":       "permit(principal, action, resource);",
+		"lockedPolicyDigest":   "sha256:spoofed",
+		"baselinePolicyDigest": "sha256:spoofed-base",
+		"policySources":        "{}",
+	}
+	r := &PathRunReconciler{}
+	in, err := r.buildWorkflowInput(run, resolved, "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(in.ProposalFiles) != 3 || in.ProposalFiles[2] != "config/c.yaml" {
+		t.Fatalf("unexpected ProposalFiles: %+v", in.ProposalFiles)
+	}
+	for _, k := range []string{"compiledPolicy", "lockedPolicyDigest", "baselinePolicyDigest", "policySources"} {
+		if _, exists := in.Params[k]; exists {
+			t.Fatalf("policy key %q was not scrubbed from Params", k)
+		}
+	}
+	_ = enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+}

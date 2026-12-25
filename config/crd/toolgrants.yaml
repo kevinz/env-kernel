@@ -147,6 +147,36 @@
                   },
                   "expiresAt": {
                     "type": "string"
+                  },
+                  "conditions": {
+                    "type": "object",
+                    "properties": {
+                      "environments": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "requireApproval": {
+                        "type": "boolean"
+                      },
+                      "maxFilesChanged": {
+                        "type": "integer",
+                        "format": "int64"
+                      },
+                      "forbidPaths": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "allowedPaths": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
                   }
                 }
               },

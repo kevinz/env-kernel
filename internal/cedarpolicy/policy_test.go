@@ -231,3 +231,182 @@ func TestBusinessDatasetPrincipalSameGateSemantics(t *testing.T) {
 		t.Fatalf("secrets must still deny, got %s", r.Decision)
 	}
 }
+
+func TestBaselineMaxFilesChangedConstantMatchesCedar(t *testing.T) {
+	want := "context.filesChanged <= 10"
+	if !strings.Contains(policyText, want) {
+		t.Fatalf("embedded policy.cedar missing %q (must match BaselineMaxFilesChanged=%d)", want, BaselineMaxFilesChanged)
+	}
+	if BaselineMaxFilesChanged != 10 {
+		t.Fatalf("unexpected BaselineMaxFilesChanged=%d", BaselineMaxFilesChanged)
+	}
+}
+
+func TestPathTraversalRejectedFailClosed(t *testing.T) {
+	cases := []string{
+		"config/../secrets/api-key.yaml",
+		"../secrets/api-key.yaml",
+		"/etc/passwd",
+		`secrets\api-key.yaml`,
+		"config/a\x00b.yaml",
+		"",
+		".",
+		"./",
+	}
+	for _, bad := range cases {
+		in := baseInput()
+		in.Approved = true
+		in.ChangedPaths = []string{bad}
+		r, err := Evaluate(in)
+		if err != nil {
+			t.Fatalf("path %q returned error instead of fail-closed Deny: %v", bad, err)
+		}
+		if r.Decision != Deny {
+			t.Fatalf("path %q expected Deny, got %s (%v)", bad, r.Decision, r.Reasons)
+		}
+		if !strings.Contains(strings.Join(r.Reasons, "; "), "invalid path") {
+			t.Fatalf("path %q expected invalid path reason, got %v", bad, r.Reasons)
+		}
+	}
+}
+
+func TestPerPathForbidSecrets(t *testing.T) {
+	in := baseInput()
+	in.Approved = true
+	in.FilesChanged = 2
+	in.ChangedPaths = []string{"config/payment.yaml", "./app/secrets/token.yaml"}
+	r, err := Evaluate(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Decision != Deny {
+		t.Fatalf("expected Deny for nested secrets path, got %s (%v)", r.Decision, r.Reasons)
+	}
+	if !strings.Contains(strings.Join(r.Reasons, "; "), "forbid-secrets") {
+		t.Fatalf("expected forbid-secrets reason, got %v", r.Reasons)
+	}
+}
+
+func TestNonShortCircuitForbidCounterfactualProbes(t *testing.T) {
+	src := policyText + `
+@id("grant:test:require-approval")
+@reason("test grant requires human approval")
+forbid (principal, action == Action::"apply", resource)
+when { context.approved == false };
+
+@id("grant:test:max-files")
+@reason("test grant caps filesChanged at 3")
+forbid (principal, action == Action::"apply", resource)
+when { context.filesChanged > 3 };
+
+@id("grant:test:forbid-path-0")
+@reason("test grant forbids config/critical/")
+forbid (principal, action == Action::"apply", resource)
+when { context.path == "config/critical" || context.path like "config/critical/*" };
+`
+	ev, err := NewEvaluator("test:non-short-circuit", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. require-approval forbid must yield RequireApproval, not hard Deny.
+	in := baseInput()
+	in.Environment = "staging"
+	in.Risk = "Medium"
+	in.Approved = false
+	r, err := ev.Evaluate(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Decision != RequireApproval {
+		t.Fatalf("expected RequireApproval, got %s (%v)", r.Decision, r.Reasons)
+	}
+	if !strings.Contains(strings.Join(r.Reasons, "; "), "grant:test:require-approval") {
+		t.Fatalf("expected grant:test:require-approval in reasons, got %v", r.Reasons)
+	}
+
+	// 2. max-files forbid must yield RejectWithFeedback, not hard Deny.
+	in2 := baseInput()
+	in2.Approved = true
+	in2.FilesChanged = 5
+	r2, err := ev.Evaluate(in2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.Decision != RejectWithFeedback {
+		t.Fatalf("expected RejectWithFeedback, got %s (%v)", r2.Decision, r2.Reasons)
+	}
+	if !strings.Contains(strings.Join(r2.Reasons, "; "), "grant:test:max-files") {
+		t.Fatalf("expected grant:test:max-files in reasons, got %v", r2.Reasons)
+	}
+
+	// 3. Hard forbid-path must still Deny even when approved=true and filesChanged=1.
+	in3 := baseInput()
+	in3.Approved = true
+	in3.FilesChanged = 1
+	in3.ChangedPaths = []string{"config/critical/db.yaml"}
+	r3, err := ev.Evaluate(in3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r3.Decision != Deny {
+		t.Fatalf("expected Deny for forbidden path, got %s (%v)", r3.Decision, r3.Reasons)
+	}
+	if !strings.Contains(strings.Join(r3.Reasons, "; "), "grant:test:forbid-path-0") {
+		t.Fatalf("expected grant:test:forbid-path-0 in reasons, got %v", r3.Reasons)
+	}
+
+	// 4. Combined hard forbid + max-files must remain hard Deny (not RejectWithFeedback).
+	in4 := baseInput()
+	in4.Approved = true
+	in4.FilesChanged = 5
+	in4.ChangedPaths = []string{"config/critical/db.yaml"}
+	r4, err := ev.Evaluate(in4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r4.Decision != Deny {
+		t.Fatalf("expected Deny when hard forbid and max-files both hit, got %s (%v)", r4.Decision, r4.Reasons)
+	}
+}
+
+func TestEvaluatorCacheHitEvictionAndTamperFailClosed(t *testing.T) {
+	cache := NewEvaluatorCache(2)
+	d1 := Digest(policyText)
+
+	ev1, err := cache.GetOrCompile(d1, policyText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev1Again, err := cache.GetOrCompile(d1, policyText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev1 != ev1Again {
+		t.Fatal("expected cache hit returning same Evaluator pointer")
+	}
+
+	// Tampered digest or tampered source must fail closed.
+	if _, err := cache.GetOrCompile("sha256:0000", policyText); err == nil {
+		t.Fatal("expected error on digest mismatch")
+	}
+	if _, err := cache.GetOrCompile("", policyText); err == nil {
+		t.Fatal("expected error on empty expectedDigest")
+	}
+	if _, err := cache.GetOrCompile(d1, policyText+"\n// tampered\n"); err == nil {
+		t.Fatal("expected error on tampered policy source")
+	}
+
+	// Bounded eviction at capacity=2.
+	p2 := policyText + "\n// v2\n"
+	p3 := policyText + "\n// v3\n"
+	if _, err := cache.GetOrCompile(Digest(p2), p2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.GetOrCompile(Digest(p3), p3); err != nil {
+		t.Fatal(err)
+	}
+	if cache.Len() != 2 {
+		t.Fatalf("expected bounded cache size 2, got %d", cache.Len())
+	}
+}
