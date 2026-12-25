@@ -68,7 +68,7 @@ func (Activities) MockAgentProposal(ctx context.Context, in contract.Input, atte
 }
 
 func (Activities) CedarEvaluate(ctx context.Context, in contract.Input, p contract.Proposal, approved bool) (contract.GateResult, error) {
-	r, err := cedarpolicy.Evaluate(cedarpolicy.Input{
+	cedarIn := cedarpolicy.Input{
 		Principal:        in.Principal,
 		Resource:         in.Resource,
 		ResourceKind:     in.ResourceKind,
@@ -78,11 +78,37 @@ func (Activities) CedarEvaluate(ctx context.Context, in contract.Input, p contra
 		ProposalComplete: p.Complete,
 		FilesChanged:     len(p.Files),
 		ChangedPaths:     p.Files,
-	})
+	}
+	var (
+		r   cedarpolicy.Result
+		err error
+	)
+	if in.CompiledPolicy != "" {
+		if in.LockedPolicyDigest == "" {
+			return contract.GateResult{}, fmt.Errorf("cedar evaluation fail-closed: lockedPolicyDigest is required when compiledPolicy is present")
+		}
+		r, err = cedarpolicy.EvaluateCompiled(in.LockedPolicyDigest, in.CompiledPolicy, cedarIn)
+	} else {
+		r, err = cedarpolicy.Evaluate(cedarIn)
+	}
 	if err != nil {
 		return contract.GateResult{}, err
 	}
-	return contract.GateResult{Decision: string(r.Decision), Reasons: r.Reasons}, nil
+	matched := make([]contract.MatchedPolicy, 0, len(r.MatchedPolicies))
+	for _, mp := range r.MatchedPolicies {
+		matched = append(matched, contract.MatchedPolicy{
+			PolicyID:     mp.PolicyID,
+			AnnotationID: mp.AnnotationID,
+			Reason:       mp.Reason,
+		})
+	}
+	return contract.GateResult{
+		Decision:           string(r.Decision),
+		Reasons:            r.Reasons,
+		PolicyDigest:       r.PolicyDigest,
+		MatchedPolicies:    matched,
+		EvalDurationMicros: r.EvalDurationMicros,
+	}, nil
 }
 
 func (Activities) WriteEvidence(ctx context.Context, in contract.Input, out contract.Output) (contract.Output, error) {
@@ -106,6 +132,18 @@ func (Activities) WriteEvidence(ctx context.Context, in contract.Input, out cont
 		"history":                out.History,
 		"revision":               out.Revision,
 		"duplicate":              out.Duplicate,
+	}
+	if in.BaselinePolicyDigest != "" {
+		doc["baselinePolicyDigest"] = in.BaselinePolicyDigest
+	}
+	if in.CompiledPolicy != "" {
+		doc["compiledPolicy"] = in.CompiledPolicy
+	}
+	if in.PolicySources != nil {
+		doc["policySources"] = in.PolicySources
+	}
+	if len(out.PolicyDecisions) > 0 {
+		doc["policyDecisions"] = out.PolicyDecisions
 	}
 	if out.CredentialRef != nil {
 		// Record non-secret credential metadata (ref, broker, purpose, scopes,

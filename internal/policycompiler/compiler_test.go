@@ -1,0 +1,522 @@
+package policycompiler
+
+import (
+	"errors"
+	"fmt"
+	"math/rand"
+	"strings"
+	"testing"
+
+	"github.com/cedar-policy/cedar-go"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"envkernel.io/kernel/api/v1alpha1"
+	"envkernel.io/kernel/internal/cedarpolicy"
+)
+
+func boolPtr(v bool) *bool    { return &v }
+func int64Ptr(v int64) *int64 { return &v }
+
+func sampleCompileInput() CompileInput {
+	return CompileInput{
+		Namespace:     "payment-prod",
+		ProjectLabel:  "payment",
+		Environment:   "prod",
+		NamespaceRisk: "high",
+		GoldenPath: &v1alpha1.GoldenPath{
+			ObjectMeta: metav1.ObjectMeta{Name: "config-rollback", Namespace: "payment-prod", Generation: 2, UID: "gp-uid"},
+			Spec:       v1alpha1.GoldenPathSpec{Risk: v1alpha1.RiskHigh},
+		},
+		Agent: &v1alpha1.AgentDefinition{
+			ObjectMeta: metav1.ObjectMeta{Name: "sre-agent", Namespace: "payment-prod", Generation: 3, UID: "ag-uid"},
+			Spec:       v1alpha1.AgentDefinitionSpec{ServiceAccount: "sre-agent", MaxRisk: v1alpha1.RiskHigh},
+		},
+		ResourceBinding: &v1alpha1.ResourceBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "payment-prod", Generation: 1, UID: "rb-uid"},
+			Spec: v1alpha1.ResourceBindingSpec{
+				Form:      v1alpha1.OwnershipBound,
+				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
+				Risk:      v1alpha1.RiskHigh,
+			},
+		},
+		ToolAdapter: &v1alpha1.ToolAdapter{
+			ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "payment-prod", Generation: 1, UID: "ta-uid"},
+			Spec:       v1alpha1.ToolAdapterSpec{Tool: "git-config-rollback", TaskQueue: "env-kernel-tools-sre", Risk: v1alpha1.RiskHigh},
+		},
+		ToolGrant: &v1alpha1.ToolGrant{
+			ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback-payment-config", Namespace: "payment-prod", Generation: 4, UID: "tg-uid", ResourceVersion: "99"},
+			Spec: v1alpha1.ToolGrantSpec{
+				SubjectRef: v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
+				Tool:       "git-config-rollback",
+				TargetRef:  v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
+				Actions:    []string{"apply", "verify"},
+				MaxRisk:    v1alpha1.RiskHigh,
+			},
+		},
+	}
+}
+
+func cedarInputFor(in CompileInput) cedarpolicy.Input {
+	return cedarpolicy.Input{
+		Principal:        in.Namespace + "/" + in.Agent.Spec.ServiceAccount,
+		Resource:         in.ResourceBinding.Spec.TargetRef.Name,
+		ResourceKind:     in.ResourceBinding.Spec.TargetRef.Kind,
+		Environment:      in.Environment,
+		Risk:             string(in.GoldenPath.Spec.Risk),
+		ProposalComplete: true,
+		FilesChanged:     1,
+		ChangedPaths:     []string{"config/payment.yaml"},
+	}
+}
+
+func TestBaselineEquivalenceWithoutConditions(t *testing.T) {
+	in := sampleCompileInput()
+	compiled, err := Compile(in)
+	if err != nil {
+		t.Fatalf("Compile failed: %v", err)
+	}
+	if compiled.BaselineDigest != cedarpolicy.PolicyDigest() {
+		t.Fatalf("baseline digest mismatch: got %s want %s", compiled.BaselineDigest, cedarpolicy.PolicyDigest())
+	}
+	ev, err := cedarpolicy.NewEvaluator("compiled-equiv", compiled.CedarText)
+	if err != nil {
+		t.Fatalf("NewEvaluator failed: %v", err)
+	}
+
+	envs := []string{"prod"}
+	risks := []string{"High"}
+	for _, env := range envs {
+		for _, risk := range risks {
+			for _, approved := range []bool{false, true} {
+				for _, complete := range []bool{false, true} {
+					for _, files := range []int{1, 5, 10, 12} {
+						for _, paths := range [][]string{
+							{"config/payment.yaml"},
+							{"secrets/key.yaml"},
+							{"app/secrets/tok.yaml"},
+						} {
+							ci := cedarpolicy.Input{
+								Principal:        "payment-prod/sre-agent",
+								Resource:         "payment-api-config",
+								ResourceKind:     "GitRepository",
+								Environment:      env,
+								Risk:             risk,
+								Approved:         approved,
+								ProposalComplete: complete,
+								FilesChanged:     files,
+								ChangedPaths:     paths,
+							}
+							gotBase, err := cedarpolicy.Evaluate(ci)
+							if err != nil {
+								t.Fatalf("baseline eval: %v", err)
+							}
+							gotComp, err := ev.Evaluate(ci)
+							if err != nil {
+								t.Fatalf("compiled eval: %v", err)
+							}
+							if gotBase.Decision != gotComp.Decision {
+								t.Fatalf("equivalence mismatch for %+v: baseline=%s compiled=%s (%v)",
+									ci, gotBase.Decision, gotComp.Decision, gotComp.Reasons)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestTighteningConditionsBehavior(t *testing.T) {
+	t.Run("maxFilesChanged 10 -> 3 yields RejectWithFeedback", func(t *testing.T) {
+		in := sampleCompileInput()
+		in.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{MaxFilesChanged: int64Ptr(3)}
+		compiled, err := Compile(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev, err := cedarpolicy.NewEvaluator("max-files", compiled.CedarText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ci := cedarInputFor(in)
+		ci.Approved = true
+		ci.FilesChanged = 5
+		ci.ChangedPaths = []string{"config/a.yaml", "config/b.yaml", "config/c.yaml", "config/d.yaml", "config/e.yaml"}
+
+		res, err := ev.Evaluate(ci)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Decision != cedarpolicy.RejectWithFeedback {
+			t.Fatalf("expected RejectWithFeedback, got %s (%v)", res.Decision, res.Reasons)
+		}
+		if !strings.Contains(strings.Join(res.Reasons, "; "), "max-files") {
+			t.Fatalf("expected max-files diagnostic, got %v", res.Reasons)
+		}
+
+		// 3 files still passes.
+		ci.FilesChanged = 3
+		ci.ChangedPaths = ci.ChangedPaths[:3]
+		resOK, err := ev.Evaluate(ci)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resOK.Decision != cedarpolicy.Allow {
+			t.Fatalf("expected Allow for 3 files, got %s (%v)", resOK.Decision, resOK.Reasons)
+		}
+	})
+
+	t.Run("forbidPaths yields hard Deny", func(t *testing.T) {
+		in := sampleCompileInput()
+		in.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{ForbidPaths: []string{"config/critical/"}}
+		compiled, err := Compile(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev, err := cedarpolicy.NewEvaluator("forbid-paths", compiled.CedarText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ci := cedarInputFor(in)
+		ci.Approved = true
+		ci.ChangedPaths = []string{"config/critical/db.yaml"}
+		res, err := ev.Evaluate(ci)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Decision != cedarpolicy.Deny {
+			t.Fatalf("expected Deny, got %s (%v)", res.Decision, res.Reasons)
+		}
+		if !strings.Contains(strings.Join(res.Reasons, "; "), "forbid-path-0") {
+			t.Fatalf("expected forbid-path-0 reason, got %v", res.Reasons)
+		}
+	})
+
+	t.Run("allowedPaths rejects out-of-list and empty paths", func(t *testing.T) {
+		in := sampleCompileInput()
+		in.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{AllowedPaths: []string{"config/"}}
+		compiled, err := Compile(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev, err := cedarpolicy.NewEvaluator("allowed-paths", compiled.CedarText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ci := cedarInputFor(in)
+		ci.Approved = true
+		ci.ChangedPaths = []string{"config/ok.yaml"}
+		if res, err := ev.Evaluate(ci); err != nil || res.Decision != cedarpolicy.Allow {
+			t.Fatalf("expected Allow for config/ok.yaml, got %+v err=%v", res, err)
+		}
+		ci.ChangedPaths = []string{"infra/other.yaml"}
+		if res, err := ev.Evaluate(ci); err != nil || res.Decision != cedarpolicy.Deny {
+			t.Fatalf("expected Deny for infra/other.yaml, got %+v err=%v", res, err)
+		}
+		ci.ChangedPaths = nil
+		if res, err := ev.Evaluate(ci); err != nil || res.Decision != cedarpolicy.Deny {
+			t.Fatalf("expected Deny for empty ChangedPaths, got %+v err=%v", res, err)
+		}
+	})
+
+	t.Run("requireApproval flips Allow -> RequireApproval in staging", func(t *testing.T) {
+		in := sampleCompileInput()
+		in.Environment = "staging"
+		in.NamespaceRisk = "medium"
+		in.GoldenPath.Spec.Risk = v1alpha1.RiskMedium
+		in.ResourceBinding.Spec.Risk = v1alpha1.RiskMedium
+		in.ToolAdapter.Spec.Risk = v1alpha1.RiskMedium
+
+		baseComp, err := Compile(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baseEv, _ := cedarpolicy.NewEvaluator("base", baseComp.CedarText)
+		ci := cedarInputFor(in)
+		ci.Risk = "Medium"
+		ci.Approved = false
+		if r, err := baseEv.Evaluate(ci); err != nil || r.Decision != cedarpolicy.Allow {
+			t.Fatalf("expected Allow before requireApproval, got %+v err=%v", r, err)
+		}
+
+		in.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{RequireApproval: boolPtr(true)}
+		tightComp, err := Compile(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tightComp.Digest == baseComp.Digest {
+			t.Fatal("expected policy digest to change when requireApproval=true is added")
+		}
+		tightEv, _ := cedarpolicy.NewEvaluator("tight", tightComp.CedarText)
+		r, err := tightEv.Evaluate(ci)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Decision != cedarpolicy.RequireApproval {
+			t.Fatalf("expected RequireApproval, got %s (%v)", r.Decision, r.Reasons)
+		}
+	})
+
+	t.Run("environments whitelist denies non-matching env", func(t *testing.T) {
+		in := sampleCompileInput()
+		in.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{Environments: []string{"staging"}}
+		compiled, err := Compile(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ev, _ := cedarpolicy.NewEvaluator("envs", compiled.CedarText)
+		ci := cedarInputFor(in)
+		ci.Approved = true
+		if r, err := ev.Evaluate(ci); err != nil || r.Decision != cedarpolicy.Deny {
+			t.Fatalf("expected Deny in prod when environments=[staging], got %+v err=%v", r, err)
+		}
+	})
+}
+
+func TestEffectiveRiskMaxAcrossFourSourcesAndAgentCap(t *testing.T) {
+	in := sampleCompileInput()
+	in.NamespaceRisk = "low"
+	in.ResourceBinding.Spec.Risk = v1alpha1.RiskLow
+	in.GoldenPath.Spec.Risk = v1alpha1.RiskLow
+	in.ToolAdapter.Spec.Risk = v1alpha1.RiskLow
+	in.Agent.Spec.MaxRisk = v1alpha1.RiskCritical
+	in.ToolGrant.Spec.MaxRisk = v1alpha1.RiskCritical
+
+	cases := []struct {
+		name   string
+		mutate func(*CompileInput)
+		want   v1alpha1.RiskLevel
+	}{
+		{name: "namespace raises risk", mutate: func(c *CompileInput) { c.NamespaceRisk = "high" }, want: v1alpha1.RiskHigh},
+		{name: "binding raises risk", mutate: func(c *CompileInput) { c.ResourceBinding.Spec.Risk = v1alpha1.RiskHigh }, want: v1alpha1.RiskHigh},
+		{name: "goldenPath raises risk", mutate: func(c *CompileInput) { c.GoldenPath.Spec.Risk = v1alpha1.RiskMedium }, want: v1alpha1.RiskMedium},
+		{name: "toolAdapter raises risk", mutate: func(c *CompileInput) { c.ToolAdapter.Spec.Risk = v1alpha1.RiskCritical }, want: v1alpha1.RiskCritical},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ci := in
+			gp := *in.GoldenPath
+			rb := *in.ResourceBinding
+			ta := *in.ToolAdapter
+			ci.GoldenPath, ci.ResourceBinding, ci.ToolAdapter = &gp, &rb, &ta
+			tc.mutate(&ci)
+			compiled, err := Compile(ci)
+			if err != nil {
+				t.Fatalf("Compile failed: %v", err)
+			}
+			if compiled.EffectiveRisk != tc.want {
+				t.Fatalf("got effectiveRisk=%s want %s", compiled.EffectiveRisk, tc.want)
+			}
+		})
+	}
+
+	// Agent maxRisk below effectiveRisk must fail closed.
+	lowAgent := sampleCompileInput()
+	lowAgent.GoldenPath.Spec.Risk = v1alpha1.RiskLow
+	lowAgent.NamespaceRisk = "high"
+	lowAgent.Agent.Spec.MaxRisk = v1alpha1.RiskLow
+	if _, err := Compile(lowAgent); err == nil {
+		t.Fatal("expected error when Agent.spec.maxRisk < effectiveRisk")
+	}
+}
+
+func TestNegativeRelaxationAndInjectionCases(t *testing.T) {
+	// 1. maxFilesChanged > 10 rejected at compile time.
+	in1 := sampleCompileInput()
+	in1.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{MaxFilesChanged: int64Ptr(50)}
+	if _, err := Compile(in1); err == nil {
+		t.Fatal("expected relaxation error for maxFilesChanged=50")
+	} else {
+		var ce *CompileError
+		if !errors.As(err, &ce) || ce.Reason != ReasonRelaxationRejected {
+			t.Fatalf("expected PolicyRelaxationRejected, got %v", err)
+		}
+	}
+
+	// 2. requireApproval: false rejected at compile time.
+	in2 := sampleCompileInput()
+	in2.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{RequireApproval: boolPtr(false)}
+	if _, err := Compile(in2); err == nil {
+		t.Fatal("expected relaxation error for requireApproval=false")
+	} else {
+		var ce *CompileError
+		if !errors.As(err, &ce) || ce.Reason != ReasonRelaxationRejected {
+			t.Fatalf("expected PolicyRelaxationRejected, got %v", err)
+		}
+	}
+
+	// 3. allowedPaths targeting secrets rejected at compile time.
+	for _, pat := range []string{"secrets/", "secrets/*", "app/secrets/", "secrets"} {
+		in3 := sampleCompileInput()
+		in3.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{AllowedPaths: []string{pat}}
+		if _, err := Compile(in3); err == nil {
+			t.Fatalf("expected relaxation error for allowedPaths=%q", pat)
+		} else {
+			var ce *CompileError
+			if !errors.As(err, &ce) || ce.Reason != ReasonRelaxationRejected {
+				t.Fatalf("expected PolicyRelaxationRejected for %q, got %v", pat, err)
+			}
+		}
+	}
+
+	// 4. Risk downgrade attempt (low GoldenPath under high Namespace) still enforces RequireApproval.
+	in4 := sampleCompileInput()
+	in4.NamespaceRisk = "high"
+	in4.GoldenPath.Spec.Risk = v1alpha1.RiskLow
+	in4.ResourceBinding.Spec.Risk = v1alpha1.RiskLow
+	in4.ToolAdapter.Spec.Risk = v1alpha1.RiskLow
+	comp4, err := Compile(in4)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if comp4.EffectiveRisk != v1alpha1.RiskHigh {
+		t.Fatalf("expected effectiveRisk=High, got %s", comp4.EffectiveRisk)
+	}
+	ev4, _ := cedarpolicy.NewEvaluator("risk-downgrade", comp4.CedarText)
+	req4 := cedarInputFor(in4)
+	req4.Risk = "Low" // attempted runtime downgrade must be blocked by compiled:effective-risk
+	req4.Approved = true
+	if r, err := ev4.Evaluate(req4); err != nil || r.Decision != cedarpolicy.Deny {
+		t.Fatalf("expected Deny on runtime risk downgrade, got %+v err=%v", r, err)
+	}
+	req4.Risk = "High"
+	req4.Approved = false
+	if r, err := ev4.Evaluate(req4); err != nil || r.Decision != cedarpolicy.RequireApproval {
+		t.Fatalf("expected RequireApproval for effectiveRisk=High, got %+v err=%v", r, err)
+	}
+
+	// 5. Cedar injection attempts in forbidPaths / environment / grant name rejected.
+	badPats := []string{
+		`config/"); permit(principal, action, resource); //`,
+		"config/../secrets/",
+		"/abs/path",
+		`config\win`,
+		"config/\npermit",
+	}
+	for _, bad := range badPats {
+		in5 := sampleCompileInput()
+		in5.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{ForbidPaths: []string{bad}}
+		if _, err := Compile(in5); err == nil {
+			t.Fatalf("expected injection/invalid path error for %q", bad)
+		}
+	}
+}
+
+func TestMonotonicityProperty1000(t *testing.T) {
+	const seed int64 = 20261225
+	const trials = 1000
+	rng := rand.New(rand.NewSource(seed))
+
+	envs := []string{"prod", "staging", "dev"}
+	risks := []v1alpha1.RiskLevel{v1alpha1.RiskLow, v1alpha1.RiskMedium, v1alpha1.RiskHigh, v1alpha1.RiskCritical}
+	safePaths := []string{
+		"config/app.yaml",
+		"config/critical/db.yaml",
+		"app/service.yaml",
+		"infra/net.yaml",
+		"secrets/key.yaml",
+		"app/secrets/tok.yaml",
+		"docs/readme.md",
+	}
+	forbidPool := []string{"config/critical/", "infra/", "docs/", "app/service.yaml", "config/*.tmp"}
+	allowPool := []string{"config/", "app/", "infra/", "docs/"}
+
+	for i := 0; i < trials; i++ {
+		env := envs[rng.Intn(len(envs))]
+		gpRisk := risks[rng.Intn(len(risks))]
+		rbRisk := risks[rng.Intn(len(risks))]
+		taRisk := risks[rng.Intn(len(risks))]
+
+		in := sampleCompileInput()
+		in.Environment = env
+		in.NamespaceRisk = ""
+		in.GoldenPath.Spec.Risk = gpRisk
+		in.ResourceBinding.Spec.Risk = rbRisk
+		in.ToolAdapter.Spec.Risk = taRisk
+		in.Agent.Spec.MaxRisk = v1alpha1.RiskCritical
+		in.ToolGrant.Spec.MaxRisk = v1alpha1.RiskCritical
+
+		cond := &v1alpha1.ToolGrantConditions{}
+		if rng.Intn(2) == 0 {
+			maxF := int64(1 + rng.Intn(int(BaselineMaxFilesChanged)))
+			cond.MaxFilesChanged = &maxF
+		}
+		if rng.Intn(2) == 0 {
+			cond.RequireApproval = boolPtr(true)
+		}
+		if rng.Intn(2) == 0 {
+			cond.Environments = []string{envs[rng.Intn(len(envs))]}
+		}
+		nf := rng.Intn(3)
+		for j := 0; j < nf; j++ {
+			cond.ForbidPaths = append(cond.ForbidPaths, forbidPool[rng.Intn(len(forbidPool))])
+		}
+		if rng.Intn(3) == 0 {
+			na := 1 + rng.Intn(2)
+			for j := 0; j < na; j++ {
+				cond.AllowedPaths = append(cond.AllowedPaths, allowPool[rng.Intn(len(allowPool))])
+			}
+		}
+		in.ToolGrant.Spec.Conditions = cond
+
+		compiled, err := Compile(in)
+		if err != nil {
+			t.Fatalf("trial %d compile failed unexpectedly: %v (cond=%+v)", i, err, cond)
+		}
+		// AST check: exactly 1 permit statement in compiled PolicySet.
+		ps, err := cedar.NewPolicySetFromBytes("prop", []byte(compiled.CedarText))
+		if err != nil {
+			t.Fatalf("trial %d parse failed: %v", i, err)
+		}
+		permits := 0
+		for _, p := range ps.All() {
+			if p.Effect() == cedar.Permit {
+				permits++
+			}
+		}
+		if permits != 1 {
+			t.Fatalf("trial %d violated permit==1 invariant: got %d", i, permits)
+		}
+
+		ev, err := cedarpolicy.NewEvaluator(fmt.Sprintf("prop-%d", i), compiled.CedarText)
+		if err != nil {
+			t.Fatalf("trial %d evaluator failed: %v", i, err)
+		}
+
+		// Evaluate against identical effective environment & risk on both baseline and compiled.
+		numPaths := 1 + rng.Intn(4)
+		paths := make([]string, numPaths)
+		for j := 0; j < numPaths; j++ {
+			paths[j] = safePaths[rng.Intn(len(safePaths))]
+		}
+		req := cedarpolicy.Input{
+			Principal:        compiled.Principal,
+			Resource:         compiled.Resource,
+			ResourceKind:     compiled.ResourceKind,
+			Environment:      compiled.EffectiveEnvironment,
+			Risk:             string(compiled.EffectiveRisk),
+			Approved:         rng.Intn(2) == 0,
+			ProposalComplete: rng.Intn(2) == 0,
+			FilesChanged:     1 + rng.Intn(15),
+			ChangedPaths:     paths,
+		}
+		baseRes, err := cedarpolicy.Evaluate(req)
+		if err != nil {
+			t.Fatalf("trial %d baseline eval error: %v", i, err)
+		}
+		compRes, err := ev.Evaluate(req)
+		if err != nil {
+			t.Fatalf("trial %d compiled eval error: %v", i, err)
+		}
+		// Monotonicity invariants:
+		// 1. If baseline != Allow, compiled must NEVER be Allow.
+		if baseRes.Decision != cedarpolicy.Allow && compRes.Decision == cedarpolicy.Allow {
+			t.Fatalf("trial %d RELAXATION: baseline=%s compiled=Allow req=%+v cond=%+v", i, baseRes.Decision, req, cond)
+		}
+		// 2. If baseline == Deny, compiled MUST remain Deny.
+		if baseRes.Decision == cedarpolicy.Deny && compRes.Decision != cedarpolicy.Deny {
+			t.Fatalf("trial %d RELAXATION: baseline=Deny compiled=%s req=%+v cond=%+v", i, compRes.Decision, req, cond)
+		}
+	}
+	t.Logf("TestMonotonicityProperty1000 PASS (seed=%d, trials=%d, 0 relaxations)", seed, trials)
+}

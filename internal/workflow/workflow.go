@@ -56,7 +56,11 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 		record("toolGrant=" + in.ToolGrant)
 	}
 
-	proposal, proceed, err := resolveApprovedProposal(ctx, &act, in, &state, record)
+	recordDecision := func(rec contract.PolicyDecisionRecord) {
+		out.PolicyDecisions = append(out.PolicyDecisions, rec)
+	}
+
+	proposal, proceed, err := resolveApprovedProposal(ctx, &act, in, &state, record, recordDecision)
 	if err != nil {
 		return out, err
 	}
@@ -205,6 +209,7 @@ func resolveApprovedProposal(
 	in contract.Input,
 	state *contract.State,
 	record func(string),
+	recordDecision func(contract.PolicyDecisionRecord),
 ) (contract.Proposal, bool, error) {
 	proposalCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
 		StartToCloseTimeout: 180 * time.Second,
@@ -231,6 +236,7 @@ func resolveApprovedProposal(
 			return contract.Proposal{}, false, err
 		}
 		record(formatGateRecord("gate", gate))
+		recordDecision(newPolicyDecisionRecord(attempt, "pre-approval", in, proposal, approved, gate))
 
 		switch gate.Decision {
 		case "Allow":
@@ -263,6 +269,7 @@ func resolveApprovedProposal(
 				return contract.Proposal{}, false, err
 			}
 			record(formatGateRecord("gate after approval", gate2))
+			recordDecision(newPolicyDecisionRecord(attempt, "post-approval", in, proposal, approved, gate2))
 			if gate2.Decision != "Allow" {
 				state.Phase = "Denied"
 				return contract.Proposal{}, false, nil
@@ -278,6 +285,32 @@ func resolveApprovedProposal(
 	state.Phase = "Failed"
 	record("correction attempts exhausted")
 	return contract.Proposal{}, false, nil
+}
+
+func newPolicyDecisionRecord(attempt int, stage string, in contract.Input, p contract.Proposal, approved bool, gate contract.GateResult) contract.PolicyDecisionRecord {
+	paths := make([]string, len(p.Files))
+	copy(paths, p.Files)
+	return contract.PolicyDecisionRecord{
+		Attempt:      attempt,
+		Stage:        stage,
+		PolicyDigest: gate.PolicyDigest,
+		Request: contract.PolicyEvalRequest{
+			Principal:        in.Principal,
+			Action:           "apply",
+			ResourceKind:     in.ResourceKind,
+			Resource:         in.Resource,
+			Environment:      in.Environment,
+			Risk:             in.Risk,
+			Approved:         approved,
+			ProposalComplete: p.Complete,
+			FilesChanged:     len(p.Files),
+			ChangedPaths:     paths,
+		},
+		Decision:           gate.Decision,
+		Reasons:            gate.Reasons,
+		MatchedPolicies:    gate.MatchedPolicies,
+		EvalDurationMicros: gate.EvalDurationMicros,
+	}
 }
 
 func formatGateRecord(label string, gate contract.GateResult) string {

@@ -9,7 +9,11 @@ forbid (
     action == Action::"apply",
     resource
 ) when {
-    context.touchesSecrets == true
+    context.touchesSecrets == true ||
+    context.path == "secrets" ||
+    context.path like "secrets/*" ||
+    context.path like "*/secrets" ||
+    context.path like "*/secrets/*"
 };
 
 // Baseline permit is domain-free: any Project agent may apply to its

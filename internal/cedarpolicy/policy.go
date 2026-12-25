@@ -5,13 +5,19 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"fmt"
+	"path"
 	"strings"
+	"time"
 
 	"github.com/cedar-policy/cedar-go"
 )
 
 //go:embed policy.cedar
 var policyText string
+
+// BaselineMaxFilesChanged is the immutable platform baseline limit enforced by
+// permit-apply in policy.cedar. A unit test asserts this matches policy.cedar.
+const BaselineMaxFilesChanged int64 = 10
 
 type Decision string
 
@@ -21,6 +27,14 @@ const (
 	RejectWithFeedback Decision = "RejectWithFeedback"
 	RequireApproval    Decision = "RequireApproval"
 )
+
+// MatchedPolicy captures structured diagnostic identity from a Cedar policy
+// hit (for Evidence provenance and offline replay).
+type MatchedPolicy struct {
+	PolicyID     string `json:"policyID"`
+	AnnotationID string `json:"annotationID,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
 
 type Input struct {
 	Principal        string // e.g. project-prod/agent (required)
@@ -35,9 +49,23 @@ type Input struct {
 }
 
 type Result struct {
-	Decision Decision
-	Reasons  []string
-	Policy   string
+	Decision           Decision
+	Reasons            []string
+	Policy             string
+	PolicyDigest       string
+	MatchedPolicies    []MatchedPolicy
+	EvalDurationMicros int64
+}
+
+// BaselinePolicy returns the embedded platform baseline Cedar source verbatim.
+func BaselinePolicy() string {
+	return policyText
+}
+
+// Digest returns the canonical SHA-256 digest string for any Cedar source text.
+func Digest(src string) string {
+	sum := sha256.Sum256([]byte(src))
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // PolicyDigest returns the SHA-256 of the embedded Cedar baseline source.
@@ -45,14 +73,14 @@ type Result struct {
 // PathRun digests (ADR-0005 C2), so a baseline policy change is visible in
 // locked digests.
 func PolicyDigest() string {
-	sum := sha256.Sum256([]byte(policyText))
-	return "sha256:" + hex.EncodeToString(sum[:])
+	return Digest(policyText)
 }
 
 // Evaluator holds a precompiled Cedar PolicySet so policies are parsed once
 // and remain the single source of truth for authorization decisions.
 type Evaluator struct {
 	name     string
+	digest   string
 	policies *cedar.PolicySet
 }
 
@@ -84,13 +112,44 @@ func NewEvaluator(name, policySrc string) (*Evaluator, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse cedar policy %q: %w", name, err)
 	}
-	return &Evaluator{name: name, policies: policies}, nil
+	return &Evaluator{name: name, digest: Digest(policySrc), policies: policies}, nil
+}
+
+// NormalizePath validates and cleans a proposal path before Cedar evaluation.
+// Backslashes, control characters, absolute paths, and traversal segments (..)
+// are rejected so forbid rules cannot be bypassed via path obfuscation.
+func NormalizePath(raw string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("empty path")
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", fmt.Errorf("control character in path %q", raw)
+		}
+	}
+	if strings.Contains(raw, "\\") {
+		return "", fmt.Errorf("backslash not allowed in path %q", raw)
+	}
+	if strings.HasPrefix(raw, "/") {
+		return "", fmt.Errorf("absolute path not allowed: %q", raw)
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("parent traversal not allowed in path %q", raw)
+		}
+	}
+	clean := path.Clean(raw)
+	clean = strings.TrimPrefix(clean, "./")
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("normalized path escapes root: %q", raw)
+	}
+	return clean, nil
 }
 
 func touchesSecrets(paths []string) bool {
 	for _, p := range paths {
 		clean := strings.TrimPrefix(p, "./")
-		if clean == "secrets" || strings.HasPrefix(clean, "secrets/") || strings.Contains(clean, "/secrets/") {
+		if clean == "secrets" || strings.HasPrefix(clean, "secrets/") || strings.Contains(clean, "/secrets/") || strings.HasSuffix(clean, "/secrets") {
 			return true
 		}
 	}
@@ -108,6 +167,12 @@ func Evaluate(in Input) (Result, error) {
 // Evaluate derives the four-state Gate decision solely from stepwise Cedar
 // evaluation and diagnostics (never duplicating .cedar rules in Go).
 // Missing Principal, Resource, or ResourceKind fails closed with an error.
+//
+// Step 1 intentionally does NOT short-circuit on Cedar forbid hits: tightening
+// forbid rules (e.g. requireApproval, maxFilesChanged) depend on approved or
+// filesChanged and are resolved accurately by counterfactual probes in Steps 2
+// and 3, while hard forbids (e.g. secrets, forbidPaths, allowedPaths, scope,
+// environment, maxRisk) continue matching in every probe and still yield Deny.
 func (e *Evaluator) Evaluate(in Input) (Result, error) {
 	if e == nil || e.policies == nil {
 		return Result{}, fmt.Errorf("cedarpolicy: evaluator not initialized")
@@ -122,108 +187,157 @@ func (e *Evaluator) Evaluate(in Input) (Result, error) {
 		return Result{}, fmt.Errorf("cedarpolicy: ResourceKind is required")
 	}
 
-	secrets := touchesSecrets(in.ChangedPaths)
+	start := time.Now()
+	finish := func(res Result) Result {
+		res.Policy = e.name
+		res.PolicyDigest = e.digest
+		res.EvalDurationMicros = time.Since(start).Microseconds()
+		return res
+	}
+
+	var paths []string
+	if len(in.ChangedPaths) > 0 {
+		paths = make([]string, 0, len(in.ChangedPaths))
+		for _, raw := range in.ChangedPaths {
+			norm, err := NormalizePath(raw)
+			if err != nil {
+				return finish(Result{
+					Decision: Deny,
+					Reasons:  []string{"invalid path (traversal rejected): " + err.Error()},
+				}), nil
+			}
+			paths = append(paths, norm)
+		}
+	} else {
+		paths = []string{""}
+	}
+
+	secrets := touchesSecrets(paths)
 
 	// Step 1: evaluate the actual request against the compiled PolicySet.
-	decision, diag := e.policies.IsAuthorized(cedar.EntityMap{}, buildRequest(in, secrets, in.Approved, in.ProposalComplete, in.FilesChanged))
-	if len(diag.Errors) > 0 {
-		return Result{}, fmt.Errorf("cedarpolicy: authorization errors: %s", formatDiagErrors(diag))
+	allAllowed, matched1, reasons1, err := e.evalAllPaths(in, paths, secrets, in.Approved, in.ProposalComplete, in.FilesChanged)
+	if err != nil {
+		return Result{}, fmt.Errorf("cedarpolicy: authorization errors: %w", err)
 	}
-	if decision == cedar.Allow {
-		return Result{
-			Decision: Allow,
-			Reasons:  prefixedReasons("cedar permit", formatDiagReasons(e.policies, diag)),
-			Policy:   e.name,
-		}, nil
-	}
-	if len(diag.Reasons) > 0 {
-		// A Cedar forbid policy matched explicitly; approval and edits cannot override it.
-		return Result{
-			Decision: Deny,
-			Reasons:  prefixedReasons("cedar forbid", formatDiagReasons(e.policies, diag)),
-			Policy:   e.name,
-		}, nil
+	if allAllowed {
+		return finish(Result{
+			Decision:        Allow,
+			Reasons:         prefixedReasons("cedar permit", reasons1),
+			MatchedPolicies: matched1,
+		}), nil
 	}
 
 	// Step 2: counterfactual probe — would human approval alone permit this request?
 	if !in.Approved {
-		probeDec, probeDiag := e.policies.IsAuthorized(cedar.EntityMap{}, buildRequest(in, secrets, true, in.ProposalComplete, in.FilesChanged))
-		if len(probeDiag.Errors) > 0 {
-			return Result{}, fmt.Errorf("cedarpolicy: approval probe errors: %s", formatDiagErrors(probeDiag))
+		probeAllowed, probeMatched, probeReasons, err := e.evalAllPaths(in, paths, secrets, true, in.ProposalComplete, in.FilesChanged)
+		if err != nil {
+			return Result{}, fmt.Errorf("cedarpolicy: approval probe errors: %w", err)
 		}
-		if probeDec == cedar.Allow {
-			return Result{
-				Decision: RequireApproval,
-				Reasons:  prefixedReasons("cedar requires approval for permit", formatDiagReasons(e.policies, probeDiag)),
-				Policy:   e.name,
-			}, nil
+		if probeAllowed {
+			combinedReasons := make([]string, 0, len(reasons1)+len(probeReasons))
+			combinedReasons = append(combinedReasons, prefixedReasons("cedar forbid", reasons1)...)
+			combinedReasons = append(combinedReasons, prefixedReasons("cedar requires approval for permit", probeReasons)...)
+			return finish(Result{
+				Decision:        RequireApproval,
+				Reasons:         combinedReasons,
+				MatchedPolicies: mergeMatched(matched1, probeMatched),
+			}), nil
 		}
 	}
 
 	// Step 3: counterfactual probes for agent-correctable proposal attributes.
 	if !in.ProposalComplete {
-		probeDec, probeDiag := e.policies.IsAuthorized(cedar.EntityMap{}, buildRequest(in, secrets, true, true, in.FilesChanged))
-		if len(probeDiag.Errors) > 0 {
-			return Result{}, fmt.Errorf("cedarpolicy: completeness probe errors: %s", formatDiagErrors(probeDiag))
+		probeAllowed, probeMatched, probeReasons, err := e.evalAllPaths(in, paths, secrets, true, true, in.FilesChanged)
+		if err != nil {
+			return Result{}, fmt.Errorf("cedarpolicy: completeness probe errors: %w", err)
 		}
-		if probeDec == cedar.Allow {
-			reasons := append(
-				[]string{"proposal incomplete: proposalComplete=false prevented permit"},
-				prefixedReasons("cedar permit with complete proposal", formatDiagReasons(e.policies, probeDiag))...,
-			)
-			return Result{
-				Decision: RejectWithFeedback,
-				Reasons:  reasons,
-				Policy:   e.name,
-			}, nil
+		if probeAllowed {
+			reasons := []string{"proposal incomplete: proposalComplete=false prevented permit"}
+			reasons = append(reasons, prefixedReasons("cedar forbid", reasons1)...)
+			reasons = append(reasons, prefixedReasons("cedar permit with complete proposal", probeReasons)...)
+			return finish(Result{
+				Decision:        RejectWithFeedback,
+				Reasons:         reasons,
+				MatchedPolicies: mergeMatched(matched1, probeMatched),
+			}), nil
 		}
 	}
 	if in.FilesChanged != 1 {
-		probeDec, probeDiag := e.policies.IsAuthorized(cedar.EntityMap{}, buildRequest(in, secrets, true, in.ProposalComplete, 1))
-		if len(probeDiag.Errors) > 0 {
-			return Result{}, fmt.Errorf("cedarpolicy: blast-radius probe errors: %s", formatDiagErrors(probeDiag))
+		probeAllowed, probeMatched, probeReasons, err := e.evalAllPaths(in, paths, secrets, true, in.ProposalComplete, 1)
+		if err != nil {
+			return Result{}, fmt.Errorf("cedarpolicy: blast-radius probe errors: %w", err)
 		}
-		if probeDec == cedar.Allow {
-			reasons := append(
-				[]string{fmt.Sprintf("blast radius rejected by policy: filesChanged=%d prevented permit", in.FilesChanged)},
-				prefixedReasons("cedar permit with filesChanged=1", formatDiagReasons(e.policies, probeDiag))...,
-			)
-			return Result{
-				Decision: RejectWithFeedback,
-				Reasons:  reasons,
-				Policy:   e.name,
-			}, nil
+		if probeAllowed {
+			reasons := []string{fmt.Sprintf("blast radius rejected by policy: filesChanged=%d prevented permit", in.FilesChanged)}
+			reasons = append(reasons, prefixedReasons("cedar forbid", reasons1)...)
+			reasons = append(reasons, prefixedReasons("cedar permit with filesChanged=1", probeReasons)...)
+			return finish(Result{
+				Decision:        RejectWithFeedback,
+				Reasons:         reasons,
+				MatchedPolicies: mergeMatched(matched1, probeMatched),
+			}), nil
 		}
 	}
 	if !in.ProposalComplete && in.FilesChanged != 1 {
-		probeDec, probeDiag := e.policies.IsAuthorized(cedar.EntityMap{}, buildRequest(in, secrets, true, true, 1))
-		if len(probeDiag.Errors) > 0 {
-			return Result{}, fmt.Errorf("cedarpolicy: combined proposal probe errors: %s", formatDiagErrors(probeDiag))
+		probeAllowed, probeMatched, probeReasons, err := e.evalAllPaths(in, paths, secrets, true, true, 1)
+		if err != nil {
+			return Result{}, fmt.Errorf("cedarpolicy: combined proposal probe errors: %w", err)
 		}
-		if probeDec == cedar.Allow {
-			reasons := append(
-				[]string{
-					fmt.Sprintf("proposal incomplete and blast radius rejected by policy: proposalComplete=false filesChanged=%d prevented permit", in.FilesChanged),
-				},
-				prefixedReasons("cedar permit with complete proposal and filesChanged=1", formatDiagReasons(e.policies, probeDiag))...,
-			)
-			return Result{
-				Decision: RejectWithFeedback,
-				Reasons:  reasons,
-				Policy:   e.name,
-			}, nil
+		if probeAllowed {
+			reasons := []string{
+				fmt.Sprintf("proposal incomplete and blast radius rejected by policy: proposalComplete=false filesChanged=%d prevented permit", in.FilesChanged),
+			}
+			reasons = append(reasons, prefixedReasons("cedar forbid", reasons1)...)
+			reasons = append(reasons, prefixedReasons("cedar permit with complete proposal and filesChanged=1", probeReasons)...)
+			return finish(Result{
+				Decision:        RejectWithFeedback,
+				Reasons:         reasons,
+				MatchedPolicies: mergeMatched(matched1, probeMatched),
+			}), nil
 		}
 	}
 
-	// Step 4: default deny when no permit matches.
-	return Result{
+	// Step 4: hard Deny — either a non-overridable forbid matched or no permit matched.
+	if len(matched1) > 0 {
+		return finish(Result{
+			Decision:        Deny,
+			Reasons:         prefixedReasons("cedar forbid", reasons1),
+			MatchedPolicies: matched1,
+		}), nil
+	}
+	return finish(Result{
 		Decision: Deny,
 		Reasons:  []string{"cedar deny: no permit matched"},
-		Policy:   e.name,
-	}, nil
+	}), nil
 }
 
-func buildRequest(in Input, secrets, approved, complete bool, filesChanged int) cedar.Request {
+func (e *Evaluator) evalAllPaths(in Input, paths []string, secrets, approved, complete bool, filesChanged int) (bool, []MatchedPolicy, []string, error) {
+	allAllowed := true
+	seen := make(map[string]struct{}, 4)
+	var matched []MatchedPolicy
+	var reasons []string
+
+	for _, p := range paths {
+		dec, diag := e.policies.IsAuthorized(cedar.EntityMap{}, buildRequest(in, p, secrets, approved, complete, filesChanged))
+		if len(diag.Errors) > 0 {
+			return false, nil, nil, fmt.Errorf("%s", formatDiagErrors(diag))
+		}
+		if dec != cedar.Allow {
+			allAllowed = false
+		}
+		for _, mp := range extractMatchedPolicies(e.policies, diag) {
+			if _, exists := seen[mp.PolicyID]; exists {
+				continue
+			}
+			seen[mp.PolicyID] = struct{}{}
+			matched = append(matched, mp)
+			reasons = append(reasons, formatMatchedPolicy(mp))
+		}
+	}
+	return allAllowed, matched, reasons, nil
+}
+
+func buildRequest(in Input, normPath string, secrets, approved, complete bool, filesChanged int) cedar.Request {
 	return cedar.Request{
 		Principal: cedar.NewEntityUID("Agent", cedar.String(in.Principal)),
 		Action:    cedar.NewEntityUID("Action", "apply"),
@@ -235,28 +349,57 @@ func buildRequest(in Input, secrets, approved, complete bool, filesChanged int) 
 			"proposalComplete": cedar.Boolean(complete),
 			"filesChanged":     cedar.Long(filesChanged),
 			"touchesSecrets":   cedar.Boolean(secrets),
+			"path":             cedar.String(normPath),
 		}),
 	}
 }
 
-func formatDiagReasons(ps *cedar.PolicySet, diag cedar.Diagnostic) []string {
-	out := make([]string, 0, len(diag.Reasons))
+func extractMatchedPolicies(ps *cedar.PolicySet, diag cedar.Diagnostic) []MatchedPolicy {
+	out := make([]MatchedPolicy, 0, len(diag.Reasons))
 	for _, r := range diag.Reasons {
-		label := string(r.PolicyID)
+		mp := MatchedPolicy{PolicyID: string(r.PolicyID)}
 		if p := ps.Get(r.PolicyID); p != nil {
 			anns := p.Annotations()
-			id := string(anns[annKeyID])
-			reason := string(anns[annKeyReason])
-			switch {
-			case id != "" && reason != "":
-				label = fmt.Sprintf("%s (%s): %s", r.PolicyID, id, reason)
-			case id != "":
-				label = fmt.Sprintf("%s (%s)", r.PolicyID, id)
-			case reason != "":
-				label = fmt.Sprintf("%s: %s", r.PolicyID, reason)
-			}
+			mp.AnnotationID = string(anns[annKeyID])
+			mp.Reason = string(anns[annKeyReason])
 		}
-		out = append(out, label)
+		out = append(out, mp)
+	}
+	return out
+}
+
+func formatMatchedPolicy(mp MatchedPolicy) string {
+	switch {
+	case mp.AnnotationID != "" && mp.Reason != "":
+		return fmt.Sprintf("%s (%s): %s", mp.PolicyID, mp.AnnotationID, mp.Reason)
+	case mp.AnnotationID != "":
+		return fmt.Sprintf("%s (%s)", mp.PolicyID, mp.AnnotationID)
+	case mp.Reason != "":
+		return fmt.Sprintf("%s: %s", mp.PolicyID, mp.Reason)
+	default:
+		return mp.PolicyID
+	}
+}
+
+func mergeMatched(a, b []MatchedPolicy) []MatchedPolicy {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]MatchedPolicy, 0, len(a)+len(b))
+	for _, mp := range a {
+		if _, ok := seen[mp.PolicyID]; ok {
+			continue
+		}
+		seen[mp.PolicyID] = struct{}{}
+		out = append(out, mp)
+	}
+	for _, mp := range b {
+		if _, ok := seen[mp.PolicyID]; ok {
+			continue
+		}
+		seen[mp.PolicyID] = struct{}{}
+		out = append(out, mp)
 	}
 	return out
 }

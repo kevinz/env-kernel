@@ -119,11 +119,14 @@ func (p PathRunPhase) Terminal() bool {
 // struct may appear in spec.pinned from older clients; that copy is
 // deprecated, ignored, and never trusted.
 type PinnedDefinitions struct {
-	GoldenPathDigest string   `json:"goldenPathDigest"`
-	PolicyDigest     string   `json:"policyDigest"`
-	SkillDigests     []string `json:"skillDigests,omitempty"`
-	PromptDigest     string   `json:"promptDigest,omitempty"`
-	AgentGeneration  int64    `json:"agentGeneration,omitempty"`
+	GoldenPathDigest     string   `json:"goldenPathDigest"`
+	PolicyDigest         string   `json:"policyDigest"`
+	BaselinePolicyDigest string   `json:"baselinePolicyDigest,omitempty"`
+	ToolGrantName        string   `json:"toolGrantName,omitempty"`
+	ToolGrantGeneration  int64    `json:"toolGrantGeneration,omitempty"`
+	SkillDigests         []string `json:"skillDigests,omitempty"`
+	PromptDigest         string   `json:"promptDigest,omitempty"`
+	AgentGeneration      int64    `json:"agentGeneration,omitempty"`
 }
 
 type PathRunSpec struct {
@@ -173,16 +176,28 @@ type TriggerStatus struct {
 	Conditions      []Condition  `json:"conditions,omitempty"`
 }
 
+// ToolGrantConditions declares optional data-plane tightening rules on a
+// ToolGrant (ADR-0007). Declarations can only tighten the immutable platform
+// baseline policy; attempts to relax the baseline fail closed at compile time.
+type ToolGrantConditions struct {
+	Environments    []string `json:"environments,omitempty"`
+	RequireApproval *bool    `json:"requireApproval,omitempty"`
+	MaxFilesChanged *int64   `json:"maxFilesChanged,omitempty"`
+	ForbidPaths     []string `json:"forbidPaths,omitempty"`
+	AllowedPaths    []string `json:"allowedPaths,omitempty"`
+}
+
 type ToolGrantSpec struct {
 	SubjectRef ResourceRef `json:"subjectRef"`
 	Tool       string      `json:"tool"`
 	// ToolAdapterRef optionally binds the grant to a ToolAdapter
 	// registration in the same Project (ADR-0005 C1).
-	ToolAdapterRef *ResourceRef `json:"toolAdapterRef,omitempty"`
-	TargetRef      ResourceRef  `json:"targetRef"`
-	Actions        []string     `json:"actions"`
-	MaxRisk        RiskLevel    `json:"maxRisk"`
-	ExpiresAt      string       `json:"expiresAt,omitempty"`
+	ToolAdapterRef *ResourceRef         `json:"toolAdapterRef,omitempty"`
+	TargetRef      ResourceRef          `json:"targetRef"`
+	Actions        []string             `json:"actions"`
+	MaxRisk        RiskLevel            `json:"maxRisk"`
+	ExpiresAt      string               `json:"expiresAt,omitempty"`
+	Conditions     *ToolGrantConditions `json:"conditions,omitempty"`
 }
 
 type ToolGrantStatus struct {

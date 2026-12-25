@@ -45,21 +45,27 @@ type temporalDriver struct {
 // a projection.
 func (d *temporalDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, resolved *resolvedRefs, environment string) (ctrl.Result, error) {
 	r := d.r
-	workflowID := fmt.Sprintf("pathrun-%s", run.UID)
-	run.Status.WorkflowID = workflowID
-
-	in, err := r.buildWorkflowInput(run, resolved, environment)
-	if err != nil {
-		var lookupErr *refLookupError
-		if errors.As(err, &lookupErr) {
-			return r.failPathRun(ctx, run, lookupErr.step, lookupErr.reason, lookupErr.Error())
+	workflowID := run.Status.WorkflowID
+	if workflowID == "" {
+		workflowID = fmt.Sprintf("pathrun-%s", run.UID)
+		in, err := r.buildWorkflowInput(run, resolved, environment)
+		if err != nil {
+			var lookupErr *refLookupError
+			if errors.As(err, &lookupErr) {
+				return r.failPathRun(ctx, run, lookupErr.step, lookupErr.reason, lookupErr.Error())
+			}
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
-	}
-	if err := r.ensureWorkflowStarted(ctx, workflowID, in); err != nil {
-		return ctrl.Result{}, err
+		if err := r.ensureWorkflowStarted(ctx, workflowID, in); err != nil {
+			return ctrl.Result{}, err
+		}
+		run.Status.WorkflowID = workflowID
 	}
 	if err := r.syncApprovalSignal(ctx, run, workflowID); err != nil {
+		var revokedErr *grantRevokedError
+		if errors.As(err, &revokedErr) {
+			return r.failPathRun(ctx, run, "ApprovalGrantCheck", "ToolGrantRevoked", revokedErr.Error())
+		}
 		return ctrl.Result{}, err
 	}
 	return r.projectWorkflowState(ctx, run, workflowID)
@@ -116,15 +122,17 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		evidenceDir = r.EvidenceDir
 	}
 
-	// Scrub routing/grant/credential keys from params: inputs.tool /
+	// Scrub routing/grant/credential/policy keys from params: inputs.tool /
 	// inputs.toolTaskQueue are rejected at admission and ignored here as
-	// defence in depth; credential settings come only from ToolAdapter.
+	// defence in depth; credential and policy settings come only from the
+	// control plane.
 	params := make(map[string]string, len(run.Spec.Inputs))
 	for k, v := range run.Spec.Inputs {
 		switch k {
 		case "tool", "toolTaskQueue", "toolGrant",
 			"credentialBroker", "credentialRef", "credentialScopes",
-			"credentialMaxTTL", "credentialSecret", "brokerRef":
+			"credentialMaxTTL", "credentialSecret", "brokerRef",
+			"compiledPolicy", "lockedPolicyDigest", "baselinePolicyDigest", "policySources":
 			continue
 		}
 		params[k] = v
@@ -193,6 +201,25 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		mockIncompleteAttempts = n
 	}
 
+	effectiveEnv := environment
+	effectiveRisk := string(resolved.EffectiveRisk)
+	if effectiveRisk == "" {
+		effectiveRisk = string(path.Spec.Risk)
+	}
+	var compiledPolicy, baselineDigest string
+	var policySources *contract.PolicySources
+	if resolved.Compiled != nil {
+		compiledPolicy = resolved.Compiled.CedarText
+		baselineDigest = resolved.Compiled.BaselineDigest
+		policySources = resolved.Compiled.Sources
+		if resolved.Compiled.EffectiveEnvironment != "" {
+			effectiveEnv = resolved.Compiled.EffectiveEnvironment
+		}
+		if resolved.Compiled.EffectiveRisk != "" {
+			effectiveRisk = string(resolved.Compiled.EffectiveRisk)
+		}
+	}
+
 	var credSpec *contract.CredentialSpec
 	if resolved.Credential != nil && resolved.Credential.Required {
 		c := *resolved.Credential
@@ -202,8 +229,8 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 	in := contract.Input{
 		PathRunID:                 string(run.UID),
 		EvidenceDir:               evidenceDir,
-		Environment:               environment,
-		Risk:                      string(path.Spec.Risk),
+		Environment:               effectiveEnv,
+		Risk:                      effectiveRisk,
 		AgentProvider:             provider,
 		ModelEndpoint:             endpoint,
 		Model:                     model,
@@ -217,10 +244,14 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		ToolConfig:                toolConfig,
 		CompensateDeclared:        compensateDeclared,
 		Credential:                credSpec,
+		CompiledPolicy:            compiledPolicy,
+		BaselinePolicyDigest:      baselineDigest,
+		PolicySources:             policySources,
 		Params:                    params,
 		Prompt:                    prompt,
 		Validation:                validation,
 		ProposalTarget:            run.Spec.Inputs["proposalTarget"],
+		ProposalFiles:             splitProposalFiles(run.Spec.Inputs["proposalFiles"]),
 		ProposalContent:           run.Spec.Inputs["proposalContent"],
 		ProposalSummary:           run.Spec.Inputs["proposalSummary"],
 		MockIncompleteAttempts:    mockIncompleteAttempts,
@@ -229,6 +260,11 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 	if run.Status.Pinned != nil {
 		in.LockedGoldenPathDigest = run.Status.Pinned.GoldenPathDigest
 		in.LockedPolicyDigest = run.Status.Pinned.PolicyDigest
+		if in.BaselinePolicyDigest == "" {
+			in.BaselinePolicyDigest = run.Status.Pinned.BaselinePolicyDigest
+		}
+	} else if resolved.Compiled != nil {
+		in.LockedPolicyDigest = resolved.Compiled.Digest
 	}
 	return in, nil
 }
@@ -264,8 +300,34 @@ func (r *PathRunReconciler) syncApprovalSignal(ctx context.Context, run *v1alpha
 	}
 	decision := string(approval.Spec.Decision)
 	if (approval.Spec.Decision != v1alpha1.ApprovalApproved && approval.Spec.Decision != v1alpha1.ApprovalRejected) ||
-		approval.Annotations[approvalSignalAnnotation] == decision {
+		approval.Annotations[approvalSignalAnnotation] == decision ||
+		approval.Annotations[approvalSignalAnnotation] == "Revoked" {
 		return nil
+	}
+	if approval.Spec.Decision == v1alpha1.ApprovalApproved {
+		if err := r.verifyToolGrantAlive(ctx, run); err != nil {
+			var revokedErr *grantRevokedError
+			if errors.As(err, &revokedErr) {
+				abortSig := contract.Approval{
+					Approved: false,
+					By:       "envkernel-controller",
+					Reason:   "ToolGrantRevoked: " + revokedErr.Error(),
+				}
+				if sigErr := r.Temporal.SignalWorkflow(ctx, workflowID, "", contract.ApprovalSignal, abortSig); sigErr != nil {
+					logger.Error(sigErr, "best-effort abort signal failed after ToolGrant revocation", "workflowID", workflowID)
+				}
+				if approval.Annotations == nil {
+					approval.Annotations = map[string]string{}
+				}
+				approval.Annotations[approvalSignalAnnotation] = "Revoked"
+				if updErr := r.Update(ctx, &approval); updErr != nil && !kerrors.IsConflict(updErr) {
+					logger.Error(updErr, "best-effort approval annotation update failed after ToolGrant revocation", "workflowID", workflowID)
+				}
+				logger.Info("approval blocked: pinned ToolGrant revoked or expired", "workflowID", workflowID, "reason", revokedErr.Error())
+				return revokedErr
+			}
+			return err
+		}
 	}
 	sig := contract.Approval{
 		Approved: approval.Spec.Decision == v1alpha1.ApprovalApproved,
@@ -399,6 +461,19 @@ func splitNonEmptyLines(raw string) []string {
 	var out []string
 	for _, line := range strings.Split(raw, "\n") {
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func splitProposalFiles(raw string) []string {
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == '\n' || r == ',' }) {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
 			out = append(out, trimmed)
 		}
 	}

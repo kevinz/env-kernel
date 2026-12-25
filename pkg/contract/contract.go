@@ -87,6 +87,13 @@ type Input struct {
 	LockedGoldenPathDigest string
 	LockedPolicyDigest     string
 
+	// Flattened Cedar policy compiled by the controller at digest lock time
+	// (ADR-0007). The tokenless Executor verifies sha256(CompiledPolicy) ==
+	// LockedPolicyDigest before caching and evaluating locally.
+	CompiledPolicy       string         `json:"compiledPolicy,omitempty"`
+	BaselinePolicyDigest string         `json:"baselinePolicyDigest,omitempty"`
+	PolicySources        *PolicySources `json:"policySources,omitempty"`
+
 	// Generic domain parameters forwarded to prompt context lookup and tool
 	// adapters (for example targetDir).
 	Params map[string]string
@@ -123,8 +130,11 @@ type Proposal struct {
 
 // GateResult is the deterministic gate outcome for a proposal.
 type GateResult struct {
-	Decision string
-	Reasons  []string
+	Decision           string          `json:"decision"`
+	Reasons            []string        `json:"reasons,omitempty"`
+	PolicyDigest       string          `json:"policyDigest,omitempty"`
+	MatchedPolicies    []MatchedPolicy `json:"matchedPolicies,omitempty"`
+	EvalDurationMicros int64           `json:"evalDurationMicros"`
 }
 
 // ApplyResult is returned by an adapter's Apply activity.
@@ -162,14 +172,15 @@ type CompensateResult struct {
 
 // Output is the terminal workflow output sealed into evidence.
 type Output struct {
-	PathRunID     string
-	Phase         string // Succeeded | Failed | Denied
-	History       []string
-	Revision      string
-	Duplicate     bool
-	CredentialRef *CredentialRef `json:"credentialRef,omitempty"`
-	Evidence      string
-	Digest        string
+	PathRunID       string
+	Phase           string // Succeeded | Failed | Denied
+	History         []string
+	PolicyDecisions []PolicyDecisionRecord `json:"policyDecisions,omitempty"`
+	Revision        string
+	Duplicate       bool
+	CredentialRef   *CredentialRef `json:"credentialRef,omitempty"`
+	Evidence        string
+	Digest          string
 }
 
 // Approval is the human approval signal forwarded from an Approval resource.
