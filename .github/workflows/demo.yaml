@@ -1,13 +1,34 @@
-# NOTE: This workflow has NOT been run on GitHub Actions yet.
-# Manual verification after push; depends on Docker on the runner
-# (仓库发布归输出端，push 后需在 GitHub 实跑验证).
+# env-kernel slow demo — FINAL thin-shell version (2026-12-24).
+# Same rule as ci.yaml: never edit again; work is `make verify` in the
+# repo. Triggers: manual dispatch + weekly schedule (dependency rot).
+# Secret/var slots, post hook, and artifact slots mirror ci.yaml.
+# Baseline verified on GitHub Actions 2026-12-22 (five scenes, 5m51s);
+# this trigger set has not run yet — first run after paste verifies it.
 name: demo
 
 on:
   workflow_dispatch:
+    inputs:
+      full_verify:
+        description: "Run full make verify (off = five-scene demo only)"
+        type: boolean
+        default: true
+      args:
+        description: "Free-form args passed to scripts as CI_ARGS"
+        type: string
+        default: ""
+  schedule:
+    # Weekly, Monday 03:17 UTC (11:17 Asia/Shanghai).
+    - cron: "17 3 * * 1"
 
 permissions:
   contents: read
+  actions: read
+  issues: write # lets post.sh open an issue when the weekly run rots
+
+concurrency:
+  group: demo-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
 
 jobs:
   demo:
@@ -17,19 +38,51 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Temporary guard: snapshot publishing dropped the executable bit
-      # (100755 -> 100644) on all shell scripts. Remove once the git tree
-      # modes are restored; see execbit-fix.md.
-      - name: Restore script executable bits
-        run: chmod +x scripts/*.sh scripts/ci/*.sh examples/*/run.sh
-
-      - name: Set up Go
+      - name: Set up Go (version from go.mod)
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: true
+          cache-dependency-path: "**/go.sum"
 
-      - name: Run five-scene demo
+      - name: Full verification (make verify)
+        if: github.event_name == 'schedule' || inputs.full_verify
+        timeout-minutes: 55
+        env:
+          CI_ARGS: ${{ inputs.args }}
+          CI_SECRETS_JSON: ${{ secrets.CI_SECRETS_JSON }}
+          CI_VARS_JSON: ${{ toJSON(vars) }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make verify
+
+      - name: Five-scene demo only (make demo)
+        if: github.event_name == 'workflow_dispatch' && !inputs.full_verify
+        timeout-minutes: 55
+        env:
+          CI_ARGS: ${{ inputs.args }}
+          CI_SECRETS_JSON: ${{ secrets.CI_SECRETS_JSON }}
+          CI_VARS_JSON: ${{ toJSON(vars) }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: make demo
 
-      - name: Run dataset extension demo
-        run: ./examples/env-kernel-dataset/run.sh
+      - name: Post hook (notifications / log dump, if script present)
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CI_SECRETS_JSON: ${{ secrets.CI_SECRETS_JSON }}
+          CI_VARS_JSON: ${{ toJSON(vars) }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: if [ -x scripts/ci/post.sh ]; then ./scripts/ci/post.sh; fi
+
+      - name: Upload artifacts (logs on failure, artifacts/ always)
+        if: always() && (failure() || hashFiles('artifacts/**') != '')
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            logs/**
+            artifacts/**
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
+

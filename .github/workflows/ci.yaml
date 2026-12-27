@@ -1,70 +1,213 @@
-# First run 2026-12-22: setup-go/gofmt/vet/test green; static-check step
-# failed on lost script executable bits (see chmod guard below).
+# env-kernel CI — FINAL thin-shell version (2026-12-24, AGY-reviewed).
+#
+# Design rule: this file should never need editing again. All logic lives
+# in the repo (scripts/ci/run.sh via `make ci`, scripts/ci/release.sh via
+# `make release`, optional scripts/ci/post.sh hook); this workflow only
+# provides triggers, permissions, caches, secret/var slots, and upload
+# slots. The GitHub App lacks `workflows` permission, so every YAML edit
+# costs Ben a manual paste — this design makes that a one-time event.
+#
+# Pre-buried slots (foreseeable futures need no YAML change):
+#   triggers    push main/release/**, tags v* and */v*, PRs, dispatch
+#               (run_demo / race / args inputs); weekly slow check is
+#               in demo.yaml
+#   secrets     CI_SECRETS_JSON / RELEASE_SECRETS_JSON: single JSON
+#               objects in repo Settings; scripts unpack+mask them, so
+#               adding any secret (webhook, codecov, registry, model
+#               key) is a Settings edit, never a YAML edit. Fork PRs
+#               get empty secrets from GitHub automatically.
+#   vars        CI_VARS_JSON passes all repo variables; CI_OS_MATRIX
+#               (JSON list) expands the runner matrix from Settings.
+#   permissions minimal set once; release job (tag push only) also gets
+#               packages/id-token/attestations write for future GHCR
+#               images, cosign signing, and build provenance.
+#   uploads     sarif/*.sarif -> Security tab; logs/** on failure and
+#               artifacts/** always -> workflow artifacts.
+#   post hook   scripts/ci/post.sh (if present) always runs at job end
+#               with JOB_STATUS — notifications, log dumps, cleanup.
+#   release     v* tag push builds via make release and publishes a
+#               GitHub Release from the script (gh CLI, prerelease-aware).
+#   versions    Go from go.mod; actions on major tags, Dependabot PRs
+#               propose major bumps (merge click, not a paste).
+#
+# NOT yet run on GitHub Actions in this form (baseline ci/demo verified
+# 2026-12-22). First run after paste is the verification.
 name: ci
 
 on:
   push:
+    branches: [main, "release/**"]
+    tags: ["v*", "**/v*"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_demo:
+        description: "Also run the slow full verification (make verify)"
+        type: boolean
+        default: false
+      race:
+        description: "Run go test with -race"
+        type: boolean
+        default: true
+      args:
+        description: "Free-form args passed to scripts as CI_ARGS"
+        type: string
+        default: ""
 
 permissions:
   contents: read
+  actions: read
+  pull-requests: read
+  security-events: write
+
+# Newer push supersedes in-flight run for same ref; manual dispatches
+# never cancel (or get cancelled by) push runs; tags never cancelled.
+concurrency:
+  group: ci-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   ci:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(vars.CI_OS_MATRIX || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history for the gitleaks scan in make ci
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: "**/go.sum"
+
+      # All fast checks live in the repo: tool install, secret scan
+      # (gitleaks CLI), exec bits, gofmt/vet/test for every module,
+      # static checks, shellcheck — all auto-discovered. Edit
+      # scripts/ci/run.sh to change them.
+      - name: Fast checks (make ci)
+        timeout-minutes: 15
+        env:
+          RACE: ${{ (github.event_name != 'workflow_dispatch' || inputs.race) && '1' || '0' }}
+          CI_ARGS: ${{ inputs.args }}
+          CI_SECRETS_JSON: ${{ secrets.CI_SECRETS_JSON }}
+          CI_VARS_JSON: ${{ toJSON(vars) }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make ci
+
+      - name: Upload SARIF (if produced)
+        if: >-
+          always() && hashFiles('sarif/*.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: sarif
+          category: ci-${{ matrix.os }}
+
+      - name: Post hook (notifications / log dump, if script present)
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CI_SECRETS_JSON: ${{ secrets.CI_SECRETS_JSON }}
+          CI_VARS_JSON: ${{ toJSON(vars) }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: if [ -x scripts/ci/post.sh ]; then ./scripts/ci/post.sh; fi
+
+      - name: Upload artifacts (logs on failure, artifacts/ always)
+        if: always() && (failure() || hashFiles('artifacts/**') != '')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            logs/**
+            sarif/**
+            artifacts/**
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
+
+  # Slow end-to-end check on demand. Weekly scheduled run is in demo.yaml.
+  demo:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_demo
+    needs: ci
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Temporary guard: snapshot publishing dropped the executable bit
-      # (100755 -> 100644) on all shell scripts. Remove once the git tree
-      # modes are restored; see execbit-fix.md.
-      - name: Restore script executable bits
-        run: chmod +x scripts/*.sh scripts/ci/*.sh examples/*/run.sh
-
-      - name: Set up Go
+      - name: Set up Go (version from go.mod)
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: true
+          cache-dependency-path: "**/go.sum"
 
-      - name: Check gofmt
-        run: |
-          out="$(gofmt -l api cmd internal pkg examples)"
-          if [ -n "$out" ]; then
-            echo "gofmt needed on:"
-            printf '%s\n' "$out"
-            exit 1
-          fi
+      - name: Full verification (make verify)
+        timeout-minutes: 55
+        env:
+          CI_ARGS: ${{ inputs.args }}
+          CI_SECRETS_JSON: ${{ secrets.CI_SECRETS_JSON }}
+          CI_VARS_JSON: ${{ toJSON(vars) }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make verify
 
-      - name: Vet and test root module
-        run: |
-          go vet ./...
-          go test -race ./...
+      - name: Post hook (notifications / log dump, if script present)
+        if: always()
+        env:
+          JOB_STATUS: ${{ job.status }}
+          CI_SECRETS_JSON: ${{ secrets.CI_SECRETS_JSON }}
+          CI_VARS_JSON: ${{ toJSON(vars) }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: if [ -x scripts/ci/post.sh ]; then ./scripts/ci/post.sh; fi
 
-      - name: Vet and test dataset extension
-        working-directory: examples/env-kernel-dataset
-        run: |
-          go vet ./...
-          go test -race ./...
+      - name: Upload artifacts (logs on failure, artifacts/ always)
+        if: always() && (failure() || hashFiles('artifacts/**') != '')
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            logs/**
+            artifacts/**
+          if-no-files-found: ignore
+          retention-days: 14
+          overwrite: true
 
-      - name: Vet and test gate-prometheus extension
-        working-directory: examples/env-kernel-gate-prometheus
-        run: |
-          go vet ./...
-          go test -race ./...
+  # Release slot: tag push only (never dispatch, never PR). The script
+  # builds and publishes; future GHCR images / signing / provenance land
+  # in scripts/ci/release.sh using the permissions pre-granted here.
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Install shellcheck and PyYAML
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends shellcheck python3-yaml
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: "**/go.sum"
 
-      - name: Run kernel boundary and schema checks
-        run: |
-          ./scripts/ci/check-domain-words.sh
-          ./scripts/ci/check-import-boundary.sh
-          python3 scripts/ci/check-rbac-static.py
-          python3 scripts/ci/check-crd-schema.py
+      - name: Build and publish release (make release)
+        env:
+          RELEASE_SECRETS_JSON: ${{ secrets.RELEASE_SECRETS_JSON }}
+          CI_VARS_JSON: ${{ toJSON(vars) }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: make release
 
-      - name: Run shellcheck
-        run: shellcheck scripts/*.sh scripts/ci/*.sh examples/*/run.sh
