@@ -1,0 +1,103 @@
+# Deliberately unbound Consumer Project used in Act 2 to verify fail-closed
+# rejection when no ServiceBinding exists in risk-prod.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rogue-prod
+  labels:
+    envkernel.io/project: rogue
+    envkernel.io/environment: prod
+    envkernel.io/risk: high
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sre-agent
+  namespace: rogue-prod
+---
+apiVersion: envkernel.io/v1alpha1
+kind: AgentDefinition
+metadata:
+  name: sre-agent
+  namespace: rogue-prod
+spec:
+  displayName: Unbound Rogue Agent
+  serviceAccount: sre-agent
+  maxRisk: High
+  provider: mock
+---
+apiVersion: envkernel.io/v1alpha1
+kind: ResourceBinding
+metadata:
+  name: risk-check-shared
+  namespace: rogue-prod
+spec:
+  form: SharedProvider
+  targetRef:
+    kind: ServiceExport
+    name: risk-check
+    namespace: risk-prod
+  risk: High
+---
+apiVersion: envkernel.io/v1alpha1
+kind: ToolAdapter
+metadata:
+  name: risk-check-caller
+  namespace: rogue-prod
+spec:
+  tool: risk-check-caller
+  taskQueue: env-kernel-tools-service-binding
+  config:
+    provider.url: "http://risk-service.risk-prod.svc.cluster.local:8080"
+    provider.namespace: "risk-prod"
+    provider.export: "risk-check"
+    binding.namespace: "rogue-prod"
+    binding.name: "rogue-to-risk-check"
+  credential:
+    required: true
+    brokerRef: obo-service-binding
+    scopes: ["ops/evaluate-change"]
+    maxTTL: "5m"
+    purpose: "unauthorized-attempt"
+  risk: High
+  idempotency: "correlationID: PathRunID:attempt"
+  dryRun: { supported: false }
+  verify: { supported: true, activity: Verify }
+  compensate: { supported: false }
+---
+apiVersion: envkernel.io/v1alpha1
+kind: ToolGrant
+metadata:
+  name: risk-check-caller-grant
+  namespace: rogue-prod
+spec:
+  subjectRef: { kind: AgentDefinition, name: sre-agent }
+  tool: risk-check-caller
+  toolAdapterRef: { kind: ToolAdapter, name: risk-check-caller }
+  targetRef: { kind: ResourceBinding, name: risk-check-shared }
+  actions: ["apply", "verify"]
+  maxRisk: High
+---
+apiVersion: envkernel.io/v1alpha1
+kind: GoldenPath
+metadata:
+  name: risk-check-call
+  namespace: rogue-prod
+spec:
+  displayName: Unbound rogue risk check attempt
+  owner: rogue
+  risk: High
+  definition:
+    repository: "git:rogue-paths"
+    revision: main
+    path: paths/risk-check-call.yaml
+  policyRef:
+    repository: "git:rogue-policies"
+    revision: main
+    path: policies/rogue-prod.yaml
+  steps:
+    - { name: propose, type: Agent }
+    - { name: gate, type: Gate }
+    - { name: approve, type: Approval }
+    - { name: apply, type: Tool, ref: risk-check-caller }
+    - { name: verify, type: Verify }

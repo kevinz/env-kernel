@@ -1,0 +1,63 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: envkernel-service-binding-approval-policy
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["collab.envkernel.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["UPDATE"]
+        resources: ["servicebindingapprovals"]
+  validations:
+    - expression: >-
+        has(oldObject.spec) && has(object.spec) &&
+        object.spec.bindingRef == oldObject.spec.bindingRef &&
+        object.spec.exportName == oldObject.spec.exportName &&
+        object.spec.requestedBy == oldObject.spec.requestedBy &&
+        object.spec.requestedByNamespace == oldObject.spec.requestedByNamespace &&
+        object.spec.requestedOperations == oldObject.spec.requestedOperations &&
+        object.spec.requestedQuota == oldObject.spec.requestedQuota
+      message: "ServiceBindingApproval identity fields are immutable"
+    - expression: >-
+        !(oldObject.spec.decision in ['Rejected', 'Revoked']) ||
+        object.spec == oldObject.spec
+      message: "Rejected or Revoked ServiceBindingApproval is terminal and immutable"
+    - expression: >-
+        oldObject.spec.decision != 'Pending' ||
+        object.spec.decision in ['Pending', 'Approved', 'Rejected']
+      message: "ServiceBindingApproval can only transition from Pending to Approved or Rejected"
+    - expression: >-
+        oldObject.spec.decision != 'Approved' ||
+        object.spec.decision in ['Approved', 'Revoked']
+      message: "Approved ServiceBindingApproval can only transition to Revoked"
+    - expression: >-
+        object.spec.decision != 'Pending' ||
+        (!has(object.spec.decidedBy) || object.spec.decidedBy == '')
+      message: "decidedBy must be empty while ServiceBindingApproval decision is Pending"
+    - expression: >-
+        object.spec.decision == oldObject.spec.decision ||
+        (has(object.spec.decidedBy) && object.spec.decidedBy != '' &&
+         object.spec.decidedBy == request.userInfo.username)
+      message: "decidedBy must be non-empty and equal the requesting user"
+    - expression: >-
+        !(oldObject.spec.decision == 'Pending' &&
+          object.spec.decision in ['Approved', 'Rejected']) ||
+        (object.spec.decidedBy != oldObject.spec.requestedBy &&
+         request.userInfo.username != 'system:serviceaccount:' + oldObject.spec.requestedByNamespace + ':' + oldObject.spec.requestedBy &&
+         request.userInfo.username != 'system:serviceaccount:' + object.metadata.namespace + ':' + oldObject.spec.requestedBy)
+      message: "self-approval is forbidden: decidedBy cannot equal requestedBy"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: envkernel-service-binding-approval-policy
+spec:
+  policyName: envkernel-service-binding-approval-policy
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: envkernel.io/project
+          operator: Exists
