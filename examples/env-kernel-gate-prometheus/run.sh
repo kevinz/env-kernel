@@ -188,6 +188,8 @@ esac
 
 POD="$(k -n "$NS" get pod -l app=env-kernel-gate-prometheus-worker --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')"
 SYS_POD="$(k -n "$SYS_NS" get pod -l app=envkernel-worker --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')"
+k -n "$NS" wait --for=condition=Ready pod/"$POD" --timeout=120s >/dev/null
+k -n "$SYS_NS" wait --for=condition=Ready pod/"$SYS_POD" --timeout=120s >/dev/null
 
 reset_bad_config() {
   k -n "$NS" exec "$POD" -- /bin/sh -c "
