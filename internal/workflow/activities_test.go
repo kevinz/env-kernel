@@ -16,7 +16,27 @@ import (
 	"envkernel.io/kernel/pkg/contract"
 )
 
-func signalApprovalWithQueriedDigest(t *testing.T, env *testsuite.TestWorkflowEnvironment, by, reason string) {
+func standardWriteSteps(tool string) []contract.StepSpec {
+	return []contract.StepSpec{
+		{Name: "propose", Type: contract.StepTypeAgent},
+		{Name: "gate", Type: contract.StepTypeGate},
+		{Name: "approve", Type: contract.StepTypeApproval},
+		{Name: "apply", Type: contract.StepTypeTool, Ref: tool},
+		{Name: "verify", Type: contract.StepTypeVerify},
+	}
+}
+
+func standardWriteStepsWithCompensate(tool string) []contract.StepSpec {
+	return append(standardWriteSteps(tool), contract.StepSpec{Name: "compensate", Type: contract.StepTypeCompensate})
+}
+
+const defaultTestWFID = "default-test-workflow-id"
+
+func testApprovalHMACKey() string {
+	return "workflow-test-hmac-" + "key-" + "0123456789abcdef"
+}
+
+func signalApprovalWithQueriedDigest(t *testing.T, env *testsuite.TestWorkflowEnvironment, pathRunID, by, reason string) {
 	t.Helper()
 	val, err := env.QueryWorkflow(contract.StatusQuery)
 	if err != nil {
@@ -26,15 +46,31 @@ func signalApprovalWithQueriedDigest(t *testing.T, env *testsuite.TestWorkflowEn
 	if err := val.Get(&st); err != nil {
 		t.Fatalf("decode status query result: %v", err)
 	}
-	if st.ProposalDigest == "" {
-		t.Fatalf("expected non-empty ProposalDigest in WaitingApproval state: %+v", st)
+	if st.ProposalDigest == "" || st.PreviewDigest == "" || st.ApprovalExpiresAt == "" {
+		t.Fatalf("expected ProposalDigest/PreviewDigest/ApprovalExpiresAt in WaitingApproval state: %+v", st)
 	}
-	env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{
+	sig := contract.Approval{
 		Approved:       true,
 		By:             by,
 		Reason:         reason,
 		ProposalDigest: st.ProposalDigest,
+		PreviewDigest:  st.PreviewDigest,
+		ExpiresAt:      st.ApprovalExpiresAt,
+	}
+	tag, err := contract.SignApprovalSignal(testApprovalHMACKey(), contract.VerifySignatureRequest{
+		WorkflowID:     defaultTestWFID,
+		PathRunID:      pathRunID,
+		Approved:       sig.Approved,
+		By:             sig.By,
+		ProposalDigest: sig.ProposalDigest,
+		PreviewDigest:  sig.PreviewDigest,
+		ExpiresAt:      sig.ExpiresAt,
 	})
+	if err != nil {
+		t.Fatalf("sign approval signal: %v", err)
+	}
+	sig.Signature = tag
+	env.SignalWorkflow(contract.ApprovalSignal, sig)
 }
 
 // Extension Golden Paths supply the structured proposal via the context
@@ -125,10 +161,12 @@ func TestPathRunWorkflowDispatchesGenericApplyAndVerify(t *testing.T) {
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(PathRunWorkflow)
 
+	t.Setenv(contract.ApprovalHMACKeyEnv, testApprovalHMACKey())
 	act := &Activities{}
 	env.RegisterActivity(act.AgentProposal)
 	env.RegisterActivity(act.CedarEvaluate)
 	env.RegisterActivity(act.WriteEvidence)
+	env.RegisterActivity(act.VerifyApprovalSignature)
 
 	applyCalled := false
 	verifyCalled := false
@@ -153,7 +191,7 @@ func TestPathRunWorkflowDispatchesGenericApplyAndVerify(t *testing.T) {
 	}, activity.RegisterOptions{Name: contract.ActivityVerify})
 
 	env.RegisterDelayedCallback(func() {
-		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+		signalApprovalWithQueriedDigest(t, env, "wf-1", "approver", "ok")
 	}, time.Second)
 
 	in := contract.Input{
@@ -166,6 +204,8 @@ func TestPathRunWorkflowDispatchesGenericApplyAndVerify(t *testing.T) {
 		Resource:        "orders-daily",
 		ResourceKind:    "Dataset",
 		Tool:            "dataset-correction",
+		RequestedBy:     "alice",
+		Steps:           standardWriteSteps("dataset-correction"),
 		ProposalTarget:  "data/orders_daily.csv",
 		ProposalContent: "date,orders,revenue\n2026-12-17,1204,98231.50\n",
 		ProposalSummary: "dedupe orders",
@@ -229,6 +269,7 @@ func TestPathRunWorkflowDeniedRecordsCedarDiagInEvidence(t *testing.T) {
 		Resource:        "orders-daily",
 		ResourceKind:    "Dataset",
 		Tool:            "dataset-correction",
+		Steps:           standardWriteSteps("dataset-correction"),
 		ProposalTarget:  "secrets/api-key.yaml",
 		ProposalContent: "api_key: nope\n",
 		ProposalSummary: "touch secrets",
@@ -261,10 +302,12 @@ func TestPathRunWorkflowVerifyFailedDispatchesCompensateWhenDeclared(t *testing.
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(PathRunWorkflow)
 
+	t.Setenv(contract.ApprovalHMACKeyEnv, testApprovalHMACKey())
 	act := &Activities{}
 	env.RegisterActivity(act.AgentProposal)
 	env.RegisterActivity(act.CedarEvaluate)
 	env.RegisterActivity(act.WriteEvidence)
+	env.RegisterActivity(act.VerifyApprovalSignature)
 
 	compensateCalled := false
 	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
@@ -289,7 +332,7 @@ func TestPathRunWorkflowVerifyFailedDispatchesCompensateWhenDeclared(t *testing.
 	}, activity.RegisterOptions{Name: contract.ActivityCompensate})
 
 	env.RegisterDelayedCallback(func() {
-		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+		signalApprovalWithQueriedDigest(t, env, "wf-comp-ok", "approver", "ok")
 	}, time.Second)
 
 	in := contract.Input{
@@ -303,6 +346,8 @@ func TestPathRunWorkflowVerifyFailedDispatchesCompensateWhenDeclared(t *testing.
 		ResourceKind:       "Dataset",
 		Tool:               "generic-tool",
 		CompensateDeclared: true,
+		RequestedBy:        "alice",
+		Steps:              standardWriteStepsWithCompensate("generic-tool"),
 		ProposalTarget:     "data/orders_daily.csv",
 		ProposalContent:    "date,orders\n2026-12-17,1204\n",
 		ProposalSummary:    "apply change",
@@ -349,10 +394,12 @@ func TestPathRunWorkflowVerifyFailedSkipsCompensateWhenNotDeclared(t *testing.T)
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(PathRunWorkflow)
 
+	t.Setenv(contract.ApprovalHMACKeyEnv, testApprovalHMACKey())
 	act := &Activities{}
 	env.RegisterActivity(act.AgentProposal)
 	env.RegisterActivity(act.CedarEvaluate)
 	env.RegisterActivity(act.WriteEvidence)
+	env.RegisterActivity(act.VerifyApprovalSignature)
 
 	compensateCalled := false
 	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
@@ -367,7 +414,7 @@ func TestPathRunWorkflowVerifyFailedSkipsCompensateWhenNotDeclared(t *testing.T)
 	}, activity.RegisterOptions{Name: contract.ActivityCompensate})
 
 	env.RegisterDelayedCallback(func() {
-		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+		signalApprovalWithQueriedDigest(t, env, "wf-comp-skip", "approver", "ok")
 	}, time.Second)
 
 	in := contract.Input{
@@ -381,6 +428,8 @@ func TestPathRunWorkflowVerifyFailedSkipsCompensateWhenNotDeclared(t *testing.T)
 		ResourceKind:       "Dataset",
 		Tool:               "generic-tool",
 		CompensateDeclared: false,
+		RequestedBy:        "alice",
+		Steps:              standardWriteStepsWithCompensate("generic-tool"),
 		ProposalTarget:     "data/orders_daily.csv",
 		ProposalContent:    "date,orders\n2026-12-17,1204\n",
 		ProposalSummary:    "apply change",
@@ -413,10 +462,12 @@ func TestPathRunWorkflowVerifyFailedCompensateErrorStillSealsFailed(t *testing.T
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(PathRunWorkflow)
 
+	t.Setenv(contract.ApprovalHMACKeyEnv, testApprovalHMACKey())
 	act := &Activities{}
 	env.RegisterActivity(act.AgentProposal)
 	env.RegisterActivity(act.CedarEvaluate)
 	env.RegisterActivity(act.WriteEvidence)
+	env.RegisterActivity(act.VerifyApprovalSignature)
 
 	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
 		return contract.ApplyResult{Revision: "rev-42", Operation: in.PathRunID + ":" + p.Digest}, nil
@@ -429,7 +480,7 @@ func TestPathRunWorkflowVerifyFailedCompensateErrorStillSealsFailed(t *testing.T
 	}, activity.RegisterOptions{Name: contract.ActivityCompensate})
 
 	env.RegisterDelayedCallback(func() {
-		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+		signalApprovalWithQueriedDigest(t, env, "wf-comp-err", "approver", "ok")
 	}, time.Second)
 
 	in := contract.Input{
@@ -443,6 +494,8 @@ func TestPathRunWorkflowVerifyFailedCompensateErrorStillSealsFailed(t *testing.T
 		ResourceKind:       "Dataset",
 		Tool:               "generic-tool",
 		CompensateDeclared: true,
+		RequestedBy:        "alice",
+		Steps:              standardWriteStepsWithCompensate("generic-tool"),
 		ProposalTarget:     "data/orders_daily.csv",
 		ProposalContent:    "date,orders\n2026-12-17,1204\n",
 		ProposalSummary:    "apply change",
@@ -475,10 +528,12 @@ func TestPathRunWorkflowRecordsToolGrantInSealedEvidence(t *testing.T) {
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(PathRunWorkflow)
 
+	t.Setenv(contract.ApprovalHMACKeyEnv, testApprovalHMACKey())
 	act := &Activities{}
 	env.RegisterActivity(act.AgentProposal)
 	env.RegisterActivity(act.CedarEvaluate)
 	env.RegisterActivity(act.WriteEvidence)
+	env.RegisterActivity(act.VerifyApprovalSignature)
 
 	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
 		if in.ToolGrant != "dataset-correction-orders-daily" {
@@ -491,7 +546,7 @@ func TestPathRunWorkflowRecordsToolGrantInSealedEvidence(t *testing.T) {
 	}, activity.RegisterOptions{Name: contract.ActivityVerify})
 
 	env.RegisterDelayedCallback(func() {
-		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+		signalApprovalWithQueriedDigest(t, env, "wf-grant-evidence", "approver", "ok")
 	}, time.Second)
 
 	in := contract.Input{
@@ -509,6 +564,8 @@ func TestPathRunWorkflowRecordsToolGrantInSealedEvidence(t *testing.T) {
 		ToolGrant:              "dataset-correction-orders-daily",
 		LockedGoldenPathDigest: "sha256:gp-locked",
 		LockedPolicyDigest:     "sha256:pol-locked",
+		RequestedBy:            "alice",
+		Steps:                  standardWriteSteps("dataset-correction"),
 		ProposalTarget:         "data/orders_daily.csv",
 		ProposalContent:        "date,orders\n2026-12-17,1204\n",
 		ProposalSummary:        "dedupe orders",
@@ -565,10 +622,12 @@ func TestPathRunWorkflowApprovalDigestMismatchDenied(t *testing.T) {
 			env := suite.NewTestWorkflowEnvironment()
 			env.RegisterWorkflow(PathRunWorkflow)
 
+			t.Setenv(contract.ApprovalHMACKeyEnv, testApprovalHMACKey())
 			act := &Activities{}
 			env.RegisterActivity(act.AgentProposal)
 			env.RegisterActivity(act.CedarEvaluate)
 			env.RegisterActivity(act.WriteEvidence)
+			env.RegisterActivity(act.VerifyApprovalSignature)
 
 			applyCalled := false
 			env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
@@ -579,6 +638,7 @@ func TestPathRunWorkflowApprovalDigestMismatchDenied(t *testing.T) {
 				return contract.VerifyResult{OK: true, Detail: "verified"}, nil
 			}, activity.RegisterOptions{Name: contract.ActivityVerify})
 
+			pathRunID := "wf-digest-" + tc.digestMode
 			var queriedDigest string
 			env.RegisterDelayedCallback(func() {
 				val, err := env.QueryWorkflow(contract.StatusQuery)
@@ -599,16 +659,32 @@ func TestPathRunWorkflowApprovalDigestMismatchDenied(t *testing.T) {
 				case "match":
 					sigDigest = st.ProposalDigest
 				}
-				env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{
+				sig := contract.Approval{
 					Approved:       true,
 					By:             "approver",
 					Reason:         "ok",
 					ProposalDigest: sigDigest,
+					PreviewDigest:  st.PreviewDigest,
+					ExpiresAt:      st.ApprovalExpiresAt,
+				}
+				tag, err := contract.SignApprovalSignal(testApprovalHMACKey(), contract.VerifySignatureRequest{
+					WorkflowID:     defaultTestWFID,
+					PathRunID:      pathRunID,
+					Approved:       sig.Approved,
+					By:             sig.By,
+					ProposalDigest: sig.ProposalDigest,
+					PreviewDigest:  sig.PreviewDigest,
+					ExpiresAt:      sig.ExpiresAt,
 				})
+				if err != nil {
+					t.Fatalf("sign signal: %v", err)
+				}
+				sig.Signature = tag
+				env.SignalWorkflow(contract.ApprovalSignal, sig)
 			}, time.Second)
 
 			in := contract.Input{
-				PathRunID:       "wf-digest-" + tc.digestMode,
+				PathRunID:       pathRunID,
 				EvidenceDir:     t.TempDir(),
 				Environment:     "prod",
 				Risk:            "High",
@@ -617,6 +693,8 @@ func TestPathRunWorkflowApprovalDigestMismatchDenied(t *testing.T) {
 				Resource:        "orders-daily",
 				ResourceKind:    "Dataset",
 				Tool:            "dataset-correction",
+				RequestedBy:     "alice",
+				Steps:           standardWriteSteps("dataset-correction"),
 				ProposalTarget:  "data/orders_daily.csv",
 				ProposalContent: "date,orders\n2026-12-28,10\n",
 				ProposalSummary: "digest check",
@@ -690,6 +768,7 @@ func TestPathRunWorkflowCancelledWhileWaitingApproval(t *testing.T) {
 		Resource:        "orders-daily",
 		ResourceKind:    "Dataset",
 		Tool:            "dataset-correction",
+		Steps:           standardWriteSteps("dataset-correction"),
 		ProposalTarget:  "data/orders_daily.csv",
 		ProposalContent: "date,orders\n2026-12-28,10\n",
 		ProposalSummary: "cancel check",
@@ -708,74 +787,131 @@ func TestPathRunWorkflowCancelledWhileWaitingApproval(t *testing.T) {
 }
 
 func TestPathRunWorkflowPreApplyProposalDigestTamperDenied(t *testing.T) {
-	var suite testsuite.WorkflowTestSuite
-	env := suite.NewTestWorkflowEnvironment()
-	env.RegisterWorkflow(PathRunWorkflow)
+	t.Run("prod High blocked before approval", func(t *testing.T) {
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+		env.RegisterWorkflow(PathRunWorkflow)
 
-	act := &Activities{}
-	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, attempt int, feedback string) (contract.Proposal, error) {
-		p, err := act.AgentProposal(ctx, in, attempt, feedback)
-		if err != nil {
-			return p, err
+		act := &Activities{}
+		env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, attempt int, feedback string) (contract.Proposal, error) {
+			p, err := act.AgentProposal(ctx, in, attempt, feedback)
+			if err != nil {
+				return p, err
+			}
+			p.Digest = "sha256:tampered-does-not-match-content"
+			return p, nil
+		}, activity.RegisterOptions{Name: "AgentProposal"})
+		env.RegisterActivity(act.CedarEvaluate)
+		env.RegisterActivity(act.WriteEvidence)
+
+		applyCalls := 0
+		env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
+			applyCalls++
+			return contract.ApplyResult{Revision: "should-not-apply"}, nil
+		}, activity.RegisterOptions{Name: contract.ActivityApply})
+
+		in := contract.Input{
+			PathRunID:       "wf-tampered-approval",
+			EvidenceDir:     t.TempDir(),
+			Environment:     "prod",
+			Risk:            "High",
+			AgentProvider:   "mock",
+			Principal:       "analytics-prod/data-agent",
+			Resource:        "orders-daily",
+			ResourceKind:    "Dataset",
+			Tool:            "dataset-correction",
+			ToolAdapter:     "dataset-correction",
+			RequestedBy:     "alice",
+			Steps:           standardWriteSteps("dataset-correction"),
+			ProposalTarget:  "data/orders_daily.csv",
+			ProposalContent: "date,orders\n2026-12-28,10\n",
+			ProposalSummary: "tamper check",
 		}
-		// Simulate tampered digest carried through both Proposal and Approval signal.
-		p.Digest = "sha256:tampered-does-not-match-content"
-		return p, nil
-	}, activity.RegisterOptions{Name: "AgentProposal"})
-	env.RegisterActivity(act.CedarEvaluate)
-	env.RegisterActivity(act.WriteEvidence)
+		env.ExecuteWorkflow(PathRunWorkflow, in)
+		if !env.IsWorkflowCompleted() {
+			t.Fatal("workflow did not complete")
+		}
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		var out contract.Output
+		if err := env.GetWorkflowResult(&out); err != nil {
+			t.Fatalf("workflow result error: %v", err)
+		}
+		if out.Phase != "Denied" || applyCalls != 0 {
+			t.Fatalf("expected Denied and apply=0, got %s apply=%d (history=%v)", out.Phase, applyCalls, out.History)
+		}
+		if !strings.Contains(strings.Join(out.History, "\n"), "proposal digest mismatch before approval") {
+			t.Fatalf("expected pre-approval mismatch in history, got %v", out.History)
+		}
+	})
 
-	applyCalls := 0
-	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
-		applyCalls++
-		return contract.ApplyResult{Revision: "should-not-apply"}, nil
-	}, activity.RegisterOptions{Name: contract.ActivityApply})
+	t.Run("dev Low blocked before apply", func(t *testing.T) {
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+		env.RegisterWorkflow(PathRunWorkflow)
 
-	env.RegisterDelayedCallback(func() {
-		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
-	}, time.Second)
+		act := &Activities{}
+		env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, attempt int, feedback string) (contract.Proposal, error) {
+			p, err := act.AgentProposal(ctx, in, attempt, feedback)
+			if err != nil {
+				return p, err
+			}
+			p.Digest = "sha256:tampered-does-not-match-content"
+			return p, nil
+		}, activity.RegisterOptions{Name: "AgentProposal"})
+		env.RegisterActivity(act.CedarEvaluate)
+		env.RegisterActivity(act.WriteEvidence)
 
-	in := contract.Input{
-		PathRunID:       "wf-tampered-digest",
-		EvidenceDir:     t.TempDir(),
-		Environment:     "prod",
-		Risk:            "High",
-		AgentProvider:   "mock",
-		Principal:       "analytics-prod/data-agent",
-		Resource:        "orders-daily",
-		ResourceKind:    "Dataset",
-		Tool:            "dataset-correction",
-		ToolAdapter:     "dataset-correction",
-		ProposalTarget:  "data/orders_daily.csv",
-		ProposalContent: "date,orders\n2026-12-28,10\n",
-		ProposalSummary: "tamper check",
-	}
-	env.ExecuteWorkflow(PathRunWorkflow, in)
-	if !env.IsWorkflowCompleted() {
-		t.Fatal("workflow did not complete")
-	}
-	if err := env.GetWorkflowError(); err != nil {
-		t.Fatalf("workflow error: %v", err)
-	}
-	var out contract.Output
-	if err := env.GetWorkflowResult(&out); err != nil {
-		t.Fatalf("workflow result error: %v", err)
-	}
-	if out.Phase != "Denied" {
-		t.Fatalf("expected Denied on pre-Apply digest mismatch, got %s (history=%v)", out.Phase, out.History)
-	}
-	if applyCalls != 0 {
-		t.Fatalf("expected Apply call count 0, got %d", applyCalls)
-	}
-	joined := strings.Join(out.History, "\n")
-	if !strings.Contains(joined, "proposal digest mismatch before apply") {
-		t.Fatalf("expected pre-Apply mismatch in history, got:\n%s", joined)
-	}
-	evBytes, err := os.ReadFile(out.Evidence)
-	if err != nil {
-		t.Fatalf("read sealed evidence: %v", err)
-	}
-	if !strings.Contains(string(evBytes), "proposal digest mismatch before apply") {
-		t.Fatalf("expected pre-Apply mismatch in evidence, got:\n%s", evBytes)
-	}
+		applyCalls := 0
+		env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
+			applyCalls++
+			return contract.ApplyResult{Revision: "should-not-apply"}, nil
+		}, activity.RegisterOptions{Name: contract.ActivityApply})
+
+		in := contract.Input{
+			PathRunID:       "wf-tampered-digest",
+			EvidenceDir:     t.TempDir(),
+			Environment:     "dev",
+			Risk:            "Low",
+			AgentProvider:   "mock",
+			Principal:       "analytics-prod/data-agent",
+			Resource:        "orders-daily",
+			ResourceKind:    "Dataset",
+			Tool:            "dataset-correction",
+			ToolAdapter:     "dataset-correction",
+			Steps:           standardWriteSteps("dataset-correction"),
+			ProposalTarget:  "data/orders_daily.csv",
+			ProposalContent: "date,orders\n2026-12-28,10\n",
+			ProposalSummary: "tamper check",
+		}
+		env.ExecuteWorkflow(PathRunWorkflow, in)
+		if !env.IsWorkflowCompleted() {
+			t.Fatal("workflow did not complete")
+		}
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		var out contract.Output
+		if err := env.GetWorkflowResult(&out); err != nil {
+			t.Fatalf("workflow result error: %v", err)
+		}
+		if out.Phase != "Denied" {
+			t.Fatalf("expected Denied on pre-Apply digest mismatch, got %s (history=%v)", out.Phase, out.History)
+		}
+		if applyCalls != 0 {
+			t.Fatalf("expected Apply call count 0, got %d", applyCalls)
+		}
+		joined := strings.Join(out.History, "\n")
+		if !strings.Contains(joined, "proposal digest mismatch before apply") {
+			t.Fatalf("expected pre-Apply mismatch in history, got:\n%s", joined)
+		}
+		evBytes, err := os.ReadFile(out.Evidence)
+		if err != nil {
+			t.Fatalf("read sealed evidence: %v", err)
+		}
+		if !strings.Contains(string(evBytes), "proposal digest mismatch before apply") {
+			t.Fatalf("expected pre-Apply mismatch in evidence, got:\n%s", evBytes)
+		}
+	})
 }

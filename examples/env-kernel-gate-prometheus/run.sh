@@ -157,6 +157,35 @@ case "$adm_out" in
     die "admission routing check failed with unexpected error: $adm_out" ;;
 esac
 
+adm_out=""
+adm_rc=0
+adm_out="$(k create --dry-run=server -f - 2>&1 <<EOF
+apiVersion: envkernel.io/v1alpha1
+kind: PathRun
+metadata:
+  name: threshold-override-check
+  namespace: $NS
+  annotations:
+    envkernel.io/submitted-by: "$SUBMITTER"
+spec:
+  goldenPathRef: {kind: GoldenPath, name: config-rollback-metrics}
+  agentRef: {kind: AgentDefinition, name: sre-agent}
+  targetRef: {kind: ResourceBinding, name: payment-config}
+  dedupeKey: "check:threshold-override"
+  inputs:
+    verifyThreshold: "999"
+    verify.threshold: "999"
+    verify.comparator: ">="
+EOF
+)" || adm_rc=$?
+[ "$adm_rc" -ne 0 ] || die "admission check failed: inputs.verifyThreshold/verify.* was accepted"
+case "$adm_out" in
+  *ValidatingAdmissionPolicy*"inputs.toolTaskQueue/inputs.tool are not allowed"*)
+    info "admission check: rejects inputs.verifyThreshold/verify.* = yes" ;;
+  *)
+    die "admission threshold override check failed with unexpected error: $adm_out" ;;
+esac
+
 POD="$(k -n "$NS" get pod -l app=env-kernel-gate-prometheus-worker --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')"
 SYS_POD="$(k -n "$SYS_NS" get pod -l app=envkernel-worker --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}')"
 
@@ -220,10 +249,6 @@ spec:
   agentRef: {kind: AgentDefinition, name: sre-agent}
   targetRef: {kind: ResourceBinding, name: payment-config}
   dedupeKey: "demo:$name"
-  inputs:
-    verifyThreshold: "999"
-    verify.threshold: "999"
-    verify.comparator: ">="
 EOF
 }
 
@@ -262,14 +287,14 @@ assert_evidence_sealed() {
 }
 
 # --- Act A: metric recovers -> Succeeded ---
-say "Act A: metric recovers -> Succeeded (submitter threshold override ignored)"
+say "Act A: metric recovers -> Succeeded"
 k -n "$NS" exec "$POD" -- rm -f "$OVERRIDE_FILE"
 reset_bad_config
 wait_prom_unhealthy "Act A"
 
 NAME_A="metrics-pass-$SUFFIX"
 create_pathrun "$NAME_A"
-info "created PathRun/$NAME_A (with inputs verifyThreshold=999 / verify.threshold=999 override attempt)"
+info "created PathRun/$NAME_A"
 wait_phase "$NAME_A" "WaitingApproval/Approval"
 approve "$NAME_A"
 wait_phase "$NAME_A" "Succeeded/EvidenceSealed"
@@ -306,7 +331,7 @@ wait_prom_unhealthy "Act B"
 
 NAME_B="metrics-fail-$SUFFIX"
 create_pathrun "$NAME_B"
-info "created PathRun/$NAME_B (with inputs verifyThreshold=999 / verify.threshold=999 override attempt)"
+info "created PathRun/$NAME_B"
 wait_phase "$NAME_B" "WaitingApproval/Approval"
 approve "$NAME_B"
 wait_phase "$NAME_B" "Failed/Failed"

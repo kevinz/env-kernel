@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +36,15 @@ type refLookupError struct {
 func (e *refLookupError) Error() string { return e.err.Error() }
 func (e *refLookupError) Unwrap() error { return e.err }
 
+type approvalBlockedError struct {
+	step   string
+	reason string
+	err    error
+}
+
+func (e *approvalBlockedError) Error() string { return e.err.Error() }
+func (e *approvalBlockedError) Unwrap() error { return e.err }
+
 type temporalDriver struct {
 	r *PathRunReconciler
 }
@@ -65,6 +75,10 @@ func (d *temporalDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun
 		var revokedErr *grantRevokedError
 		if errors.As(err, &revokedErr) {
 			return r.failPathRun(ctx, run, "ApprovalGrantCheck", "ToolGrantRevoked", revokedErr.Error())
+		}
+		var blockedErr *approvalBlockedError
+		if errors.As(err, &blockedErr) {
+			return r.failPathRun(ctx, run, blockedErr.step, blockedErr.reason, blockedErr.Error())
 		}
 		return ctrl.Result{}, err
 	}
@@ -110,11 +124,30 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 
 	evidenceDir := r.EvidenceDir
 
-	// Scrub all platform-managed and adapter config keys from params as
-	// defense in depth; admission CEL and ValidatePathRunSpec reject
-	// reserved keys upstream.
-	params := make(map[string]string, len(run.Spec.Inputs))
+	reqBy, err := r.requestedBy(run, agent.Spec.ServiceAccount)
+	if err != nil {
+		return contract.Input{}, &refLookupError{
+			step:   "IdentityCheck",
+			reason: "SubmittedByMissing",
+			err:    err,
+		}
+	}
+	approvalTTL := resolved.ApprovalTTL
+	if approvalTTL == 0 {
+		approvalTTL = contract.DefaultApprovalTTL
+	}
+
+	// Defense in depth: only copy keys declared in GoldenPath.spec.allowedInputs
+	// that are not platform-managed/adapter-config keys (case-insensitive).
+	allowedSet := make(map[string]struct{}, len(path.Spec.AllowedInputs))
+	for _, k := range path.Spec.AllowedInputs {
+		allowedSet[k] = struct{}{}
+	}
+	params := make(map[string]string, len(allowedSet))
 	for k, v := range run.Spec.Inputs {
+		if _, allowed := allowedSet[k]; !allowed {
+			continue
+		}
 		if isScrubbedParamKey(k) {
 			continue
 		}
@@ -194,6 +227,40 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		c.Scopes = slices.Clone(resolved.Credential.Scopes)
 		credSpec = &c
 	}
+
+	readByStep := make(map[string]resolvedReadStep, len(resolved.ReadSteps))
+	for _, rs := range resolved.ReadSteps {
+		readByStep[rs.StepName] = rs
+	}
+	steps := make([]contract.StepSpec, 0, len(path.Spec.Steps))
+	for _, s := range path.Spec.Steps {
+		spec := contract.StepSpec{Name: s.Name, Type: string(s.Type)}
+		switch s.Type {
+		case v1alpha1.StepReadTool:
+			if rs, ok := readByStep[s.Name]; ok && rs.Adapter != nil {
+				spec.Ref = rs.Tool
+				spec.ToolAdapter = rs.Adapter.Name
+				spec.ToolTaskQueue = rs.Adapter.Spec.TaskQueue
+				if rs.Grant != nil {
+					spec.ToolGrant = rs.Grant.Name
+				}
+				spec.ToolConfig = cloneStringMap(rs.Adapter.Spec.Config)
+			} else {
+				spec.Ref = s.Ref
+			}
+		case v1alpha1.StepTool:
+			spec.Ref = resolved.Tool
+			if spec.Ref == "" {
+				spec.Ref = s.Ref
+			}
+			spec.ToolAdapter = toolAdapterName
+			spec.ToolTaskQueue = toolTaskQueue
+			spec.ToolGrant = toolGrantName
+			spec.ToolConfig = cloneStringMap(toolConfig)
+		}
+		steps = append(steps, spec)
+	}
+
 	in := contract.Input{
 		PathRunID:                 string(run.UID),
 		EvidenceDir:               evidenceDir,
@@ -215,6 +282,9 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		CompiledPolicy:            compiledPolicy,
 		BaselinePolicyDigest:      baselineDigest,
 		PolicySources:             policySources,
+		Steps:                     steps,
+		RequestedBy:               reqBy,
+		ApprovalTTL:               approvalTTL,
 		Params:                    params,
 		Prompt:                    prompt,
 		Validation:                validation,
@@ -254,6 +324,24 @@ func (r *PathRunReconciler) ensureWorkflowStarted(ctx context.Context, workflowI
 	return nil
 }
 
+func signApproval(workflowID, pathRunID string, sig *contract.Approval) error {
+	key := os.Getenv(contract.ApprovalHMACKeyEnv)
+	tag, err := contract.SignApprovalSignal(key, contract.VerifySignatureRequest{
+		WorkflowID:     workflowID,
+		PathRunID:      pathRunID,
+		Approved:       sig.Approved,
+		By:             sig.By,
+		ProposalDigest: sig.ProposalDigest,
+		PreviewDigest:  sig.PreviewDigest,
+		ExpiresAt:      sig.ExpiresAt,
+	})
+	if err != nil {
+		return fmt.Errorf("sign approval signal (fail-closed): %w", err)
+	}
+	sig.Signature = tag
+	return nil
+}
+
 func (r *PathRunReconciler) syncApprovalSignal(ctx context.Context, run *v1alpha1.PathRun, workflowID string) error {
 	if run.Status.ApprovalRef == nil {
 		return nil
@@ -267,20 +355,79 @@ func (r *PathRunReconciler) syncApprovalSignal(ctx context.Context, run *v1alpha
 		return err
 	}
 	decision := string(approval.Spec.Decision)
+	sent := approval.Annotations[approvalSignalAnnotation]
 	if (approval.Spec.Decision != v1alpha1.ApprovalApproved && approval.Spec.Decision != v1alpha1.ApprovalRejected) ||
-		approval.Annotations[approvalSignalAnnotation] == decision ||
-		approval.Annotations[approvalSignalAnnotation] == "Revoked" {
+		sent == decision || sent == "Revoked" || sent == "Expired" {
 		return nil
 	}
+
+	now := r.now()
+	exp, err := validateApprovalExpiresAt(approval.Spec.ExpiresAt, now)
+	if err != nil {
+		return &approvalBlockedError{step: "ApprovalTTLCheck", reason: "ApprovalExpiresAtInvalid", err: err}
+	}
+	if !exp.After(now) {
+		abortSig := contract.Approval{
+			Approved:       false,
+			By:             contract.ControllerActor,
+			Reason:         fmt.Sprintf("ApprovalExpired: expired at %s", approval.Spec.ExpiresAt),
+			ProposalDigest: approval.Spec.ProposalDigest,
+			PreviewDigest:  approval.Spec.PreviewDigest,
+			ExpiresAt:      approval.Spec.ExpiresAt,
+		}
+		if err := signApproval(workflowID, string(run.UID), &abortSig); err != nil {
+			return err
+		}
+		if sigErr := r.Temporal.SignalWorkflow(ctx, workflowID, "", contract.ApprovalSignal, abortSig); sigErr != nil {
+			logger.Error(sigErr, "best-effort abort signal failed after approval expiry", "workflowID", workflowID)
+		}
+		if approval.Annotations == nil {
+			approval.Annotations = map[string]string{}
+		}
+		approval.Annotations[approvalSignalAnnotation] = "Expired"
+		if updErr := r.Update(ctx, &approval); updErr != nil && !kerrors.IsConflict(updErr) {
+			logger.Error(updErr, "best-effort approval annotation update failed after expiry", "workflowID", workflowID)
+		}
+		logger.Info("approval blocked: expired", "workflowID", workflowID, "expiresAt", approval.Spec.ExpiresAt)
+		return &approvalBlockedError{
+			step:   "ApprovalTTLCheck",
+			reason: "ApprovalExpired",
+			err:    fmt.Errorf("approval expired at %s", approval.Spec.ExpiresAt),
+		}
+	}
+
+	if approval.Spec.ProposalPreview == nil || strings.TrimSpace(approval.Spec.PreviewDigest) == "" {
+		return &approvalBlockedError{
+			step:   "ApprovalPreviewCheck",
+			reason: "ApprovalPreviewMismatch",
+			err:    errors.New("approval missing proposalPreview or previewDigest"),
+		}
+	}
+	if computed := contract.PreviewDigest(toContractProposalPreview(approval.Spec.ProposalPreview)); computed != approval.Spec.PreviewDigest {
+		return &approvalBlockedError{
+			step:   "ApprovalPreviewCheck",
+			reason: "ApprovalPreviewMismatch",
+			err:    fmt.Errorf("approval previewDigest %q does not match preview %q", approval.Spec.PreviewDigest, computed),
+		}
+	}
+
 	if approval.Spec.Decision == v1alpha1.ApprovalApproved {
+		if err := validateApprovalDecisionIdentity(approval.Spec.RequestedBy, approval.Spec.DecidedBy); err != nil {
+			return err
+		}
 		if err := r.verifyToolGrantAlive(ctx, run); err != nil {
 			var revokedErr *grantRevokedError
 			if errors.As(err, &revokedErr) {
 				abortSig := contract.Approval{
 					Approved:       false,
-					By:             "envkernel-controller",
+					By:             contract.ControllerActor,
 					Reason:         "ToolGrantRevoked: " + revokedErr.Error(),
 					ProposalDigest: approval.Spec.ProposalDigest,
+					PreviewDigest:  approval.Spec.PreviewDigest,
+					ExpiresAt:      approval.Spec.ExpiresAt,
+				}
+				if err := signApproval(workflowID, string(run.UID), &abortSig); err != nil {
+					return err
 				}
 				if sigErr := r.Temporal.SignalWorkflow(ctx, workflowID, "", contract.ApprovalSignal, abortSig); sigErr != nil {
 					logger.Error(sigErr, "best-effort abort signal failed after ToolGrant revocation", "workflowID", workflowID)
@@ -303,6 +450,11 @@ func (r *PathRunReconciler) syncApprovalSignal(ctx context.Context, run *v1alpha
 		By:             approval.Spec.DecidedBy,
 		Reason:         approval.Spec.Reason,
 		ProposalDigest: approval.Spec.ProposalDigest,
+		PreviewDigest:  approval.Spec.PreviewDigest,
+		ExpiresAt:      approval.Spec.ExpiresAt,
+	}
+	if err := signApproval(workflowID, string(run.UID), &sig); err != nil {
+		return err
 	}
 	if err := r.Temporal.SignalWorkflow(ctx, workflowID, "", contract.ApprovalSignal, sig); err != nil {
 		return fmt.Errorf("signal approval for %s: %w", workflowID, err)
@@ -407,11 +559,30 @@ func (r *PathRunReconciler) projectRunningState(ctx context.Context, run *v1alph
 					run.Status.CurrentStep = "Approval"
 					break
 				}
+				if st.ProposalPreview == nil || strings.TrimSpace(st.PreviewDigest) == "" ||
+					contract.PreviewDigest(*st.ProposalPreview) != st.PreviewDigest {
+					logger.Info("workflow waiting approval with missing or mismatched proposalPreview/previewDigest; refusing to create Approval (fail-closed)", "workflowID", workflowID, "pathrun", run.Name)
+					run.Status.Phase = v1alpha1.PathRunWaitingApproval
+					run.Status.CurrentStep = "Approval"
+					break
+				}
+				if _, err := validateApprovalExpiresAt(st.ApprovalExpiresAt, r.now()); err != nil {
+					logger.Info("workflow waiting approval with invalid approvalExpiresAt; refusing to create Approval (fail-closed)", "workflowID", workflowID, "pathrun", run.Name, "error", err)
+					run.Status.Phase = v1alpha1.PathRunWaitingApproval
+					run.Status.CurrentStep = "Approval"
+					break
+				}
 				agentSA := ""
 				if strings.TrimSpace(run.Annotations[submittedByAnnotation]) == "" && r.AllowMissingSubmittedByForTests {
 					agentSA = r.lookupAgentServiceAccount(ctx, run)
 				}
-				approval, err := r.ensureApproval(ctx, run, st.ProposalDigest, agentSA)
+				approval, err := r.ensureApproval(ctx, run, approvalSpecInput{
+					ProposalDigest:  st.ProposalDigest,
+					ProposalPreview: st.ProposalPreview,
+					PreviewDigest:   st.PreviewDigest,
+					ExpiresAt:       st.ApprovalExpiresAt,
+					AgentSA:         agentSA,
+				})
 				if err != nil {
 					return ctrl.Result{}, err
 				}
@@ -470,6 +641,17 @@ func splitNonEmptyLines(raw string) []string {
 		}
 	}
 	return out
+}
+
+func cloneStringMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]string, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
 }
 
 func splitProposalFiles(raw string) []string {

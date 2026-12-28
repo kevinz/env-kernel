@@ -208,6 +208,16 @@ assert_approval_governance() {
   info "Approval/$approval requestedBy=$req_by (want: $SUBMITTER)"
   [ "$req_by" = "$SUBMITTER" ] || { err "Approval/$approval requestedBy=$req_by != submitter $SUBMITTER"; return 1; }
 
+  local preview_target preview_digest expires_at
+  preview_target="$(k -n "$NS" get approval "$approval" -o 'jsonpath={.spec.proposalPreview.target}' 2>/dev/null || true)"
+  preview_digest="$(k -n "$NS" get approval "$approval" -o 'jsonpath={.spec.previewDigest}' 2>/dev/null || true)"
+  expires_at="$(k -n "$NS" get approval "$approval" -o 'jsonpath={.spec.expiresAt}' 2>/dev/null || true)"
+  [ -n "$preview_target" ] || { err "Approval/$approval spec.proposalPreview.target is empty"; return 1; }
+  case "$preview_digest" in sha256:????????????????????????????????????????????????????????????????) ;; *)
+    err "Approval/$approval spec.previewDigest invalid or empty: $preview_digest"; return 1 ;; esac
+  [ -n "$expires_at" ] || { err "Approval/$approval spec.expiresAt is empty"; return 1; }
+  info "Approval/$approval hardening fields present (target=$preview_target previewDigest=$preview_digest expiresAt=$expires_at)"
+
   # 1. decidedBy != request.userInfo.username
   out=""; rc=0
   out="$(k -n "$NS" patch approval "$approval" --as=demo-human --type=merge \
@@ -385,6 +395,45 @@ EOF
       info "negative 4e rejected ($SUBMITTER spoofing decidedBy=demo-human): yes" ;;
     *)
       err "negative case 4e rejected with unexpected error: $out"; return 1 ;;
+  esac
+  assert_approval_pending "$approval" || return 1
+
+  # 4h. Tampering with spec.previewDigest is rejected by CEL
+  out=""; rc=0
+  out="$(k -n "$NS" patch approval "$approval" --as=demo-human --type=merge \
+    -p '{"spec":{"previewDigest":"sha256:1111111111111111111111111111111111111111111111111111111111111111"}}' 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4h FAILED: tampering spec.previewDigest was accepted"; return 1; }
+  case "$out" in
+    *"immutable"*)
+      info "negative 4h rejected (tamper spec.previewDigest): yes" ;;
+    *)
+      err "negative case 4h rejected with unexpected error: $out"; return 1 ;;
+  esac
+  assert_approval_pending "$approval" || return 1
+
+  # 4i. Tampering with spec.expiresAt is rejected by CEL
+  out=""; rc=0
+  out="$(k -n "$NS" patch approval "$approval" --as=demo-human --type=merge \
+    -p '{"spec":{"expiresAt":"2099-01-01T00:00:00Z"}}' 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4i FAILED: tampering spec.expiresAt was accepted"; return 1; }
+  case "$out" in
+    *"immutable"*)
+      info "negative 4i rejected (tamper spec.expiresAt): yes" ;;
+    *)
+      err "negative case 4i rejected with unexpected error: $out"; return 1 ;;
+  esac
+  assert_approval_pending "$approval" || return 1
+
+  # 4j. Controller identity attempting Approved is rejected by CEL
+  out=""; rc=0
+  out="$(k -n "$NS" patch approval "$approval" --as=envkernel-controller --as-group=system:masters --type=merge \
+    -p '{"spec":{"decision":"Approved","decidedBy":"envkernel-controller","reason":"impersonate controller"}}' 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4j FAILED: envkernel-controller Approved was accepted"; return 1; }
+  case "$out" in
+    *"controller identity"*|*"forbidden"*)
+      info "negative 4j rejected (decidedBy=envkernel-controller Approved): yes" ;;
+    *)
+      err "negative case 4j rejected with unexpected error: $out"; return 1 ;;
   esac
   assert_approval_pending "$approval" || return 1
 

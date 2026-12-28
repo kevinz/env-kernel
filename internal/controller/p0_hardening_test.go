@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -84,8 +85,23 @@ func (f *fakeWorkflowTemporalClient) GetWorkflow(_ context.Context, _ string, _ 
 	return nil
 }
 
+func testApprovalHMACKey() string {
+	return "unit-test-approval-" + "mac-key-" + "0123456789abcdef"
+}
+
+func testApprovalPreviewFixture() (contract.ProposalPreview, string, string) {
+	prev := contract.BuildProposalPreview(contract.Input{Tool: "git-config-rollback"}, contract.Proposal{
+		Target:  "config/app.yaml",
+		Files:   []string{"config/app.yaml"},
+		Content: "timeout_ms: 3000\n",
+		Summary: "test preview",
+	})
+	return prev, contract.PreviewDigest(prev), time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+}
+
 func TestEnsureApprovalWritesProposalDigestAndRejectsConflict(t *testing.T) {
 	scheme := newTestScheme(t)
+	fixedNow := time.Date(2026, 12, 28, 6, 0, 0, 0, time.UTC)
 	run := &v1alpha1.PathRun{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "run-digest",
@@ -99,15 +115,33 @@ func TestEnsureApprovalWritesProposalDigestAndRejectsConflict(t *testing.T) {
 		},
 	}
 	c := newMemClient(scheme, run)
-	r := &PathRunReconciler{Client: c, Scheme: scheme}
+	r := &PathRunReconciler{Client: c, Scheme: scheme, Now: func() time.Time { return fixedNow }}
 
 	const realDigest = "sha256:real-proposal-digest-123"
-	approval, err := r.ensureApproval(context.Background(), run, realDigest, "sre-agent")
+	prev := contract.BuildProposalPreview(contract.Input{Tool: "git-config-rollback"}, contract.Proposal{
+		Target:  "config/app.yaml",
+		Files:   []string{"config/app.yaml"},
+		Content: "timeout_ms: 3000\n",
+		Summary: "test",
+	})
+	prevDigest := contract.PreviewDigest(prev)
+	expAt := fixedNow.Add(24 * time.Hour).Format(time.RFC3339)
+	specIn := approvalSpecInput{
+		ProposalDigest:  realDigest,
+		ProposalPreview: &prev,
+		PreviewDigest:   prevDigest,
+		ExpiresAt:       expAt,
+		AgentSA:         "sre-agent",
+	}
+	approval, err := r.ensureApproval(context.Background(), run, specIn)
 	if err != nil {
 		t.Fatalf("ensureApproval failed: %v", err)
 	}
 	if approval.Spec.ProposalDigest != realDigest {
 		t.Fatalf("got ProposalDigest=%q want %q", approval.Spec.ProposalDigest, realDigest)
+	}
+	if approval.Spec.PreviewDigest != prevDigest || approval.Spec.ExpiresAt != expAt || approval.Spec.ProposalPreview == nil {
+		t.Fatalf("missing hardening fields on Approval: %+v", approval.Spec)
 	}
 	if approval.Spec.ProposalDigest == run.Status.Pinned.GoldenPathDigest {
 		t.Fatal("Approval.spec.proposalDigest must not equal GoldenPathDigest")
@@ -116,8 +150,8 @@ func TestEnsureApprovalWritesProposalDigestAndRejectsConflict(t *testing.T) {
 		t.Fatalf("got RequestedBy=%q want alice", approval.Spec.RequestedBy)
 	}
 
-	// Same digest is safely reused.
-	reused, err := r.ensureApproval(context.Background(), run, realDigest, "sre-agent")
+	// Same digest/preview/expiresAt is safely reused.
+	reused, err := r.ensureApproval(context.Background(), run, specIn)
 	if err != nil {
 		t.Fatalf("reusing matching Approval failed: %v", err)
 	}
@@ -125,13 +159,22 @@ func TestEnsureApprovalWritesProposalDigestAndRejectsConflict(t *testing.T) {
 		t.Fatalf("reused Approval digest mismatch: %q", reused.Spec.ProposalDigest)
 	}
 
-	// Conflicting digest must return an explicit error (never silently reuse).
-	if _, err := r.ensureApproval(context.Background(), run, "sha256:other-proposal", "sre-agent"); err == nil {
+	// Conflicting digest, previewDigest, or expiresAt must return an explicit error.
+	badDigest := specIn
+	badDigest.ProposalDigest = "sha256:other-proposal"
+	if _, err := r.ensureApproval(context.Background(), run, badDigest); err == nil {
 		t.Fatal("expected error when existing Approval has a different proposalDigest")
+	}
+	badExp := specIn
+	badExp.ExpiresAt = fixedNow.Add(2 * time.Hour).Format(time.RFC3339)
+	if _, err := r.ensureApproval(context.Background(), run, badExp); err == nil {
+		t.Fatal("expected error when existing Approval has a different expiresAt")
 	}
 
 	// Empty digest must fail closed.
-	if _, err := r.ensureApproval(context.Background(), run, "", "sre-agent"); err == nil {
+	emptyDigest := specIn
+	emptyDigest.ProposalDigest = ""
+	if _, err := r.ensureApproval(context.Background(), run, emptyDigest); err == nil {
 		t.Fatal("expected error when proposalDigest is empty")
 	}
 }
@@ -173,6 +216,18 @@ func TestProjectRunningStateEmptyProposalDigestFailClosed(t *testing.T) {
 }
 
 func TestSyncApprovalSignalCarriesProposalDigest(t *testing.T) {
+	key := testApprovalHMACKey()
+	t.Setenv(contract.ApprovalHMACKeyEnv, key)
+	fixedNow := time.Date(2026, 12, 28, 6, 0, 0, 0, time.UTC)
+	prev := contract.BuildProposalPreview(contract.Input{Tool: "git-config-rollback"}, contract.Proposal{
+		Target:  "config/app.yaml",
+		Files:   []string{"config/app.yaml"},
+		Content: "timeout_ms: 3000\n",
+		Summary: "bound preview",
+	})
+	prevDigest := contract.PreviewDigest(prev)
+	expAt := fixedNow.Add(time.Hour).Format(time.RFC3339)
+
 	scheme := newTestScheme(t)
 	fakeTC := &fakeSignalTemporalClient{}
 	run := &v1alpha1.PathRun{
@@ -187,15 +242,18 @@ func TestSyncApprovalSignalCarriesProposalDigest(t *testing.T) {
 	approval := &v1alpha1.Approval{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-sig-approval", Namespace: "payment-prod"},
 		Spec: v1alpha1.ApprovalSpec{
-			PathRunRef:     v1alpha1.ResourceRef{Kind: "PathRun", Name: "run-sig", Namespace: "payment-prod"},
-			Decision:       v1alpha1.ApprovalApproved,
-			DecidedBy:      "demo-human",
-			RequestedBy:    "alice",
-			ProposalDigest: "sha256:bound-digest",
+			PathRunRef:      v1alpha1.ResourceRef{Kind: "PathRun", Name: "run-sig", Namespace: "payment-prod"},
+			Decision:        v1alpha1.ApprovalApproved,
+			DecidedBy:       "demo-human",
+			RequestedBy:     "alice",
+			ProposalDigest:  "sha256:bound-digest",
+			ProposalPreview: toAPIProposalPreview(&prev),
+			PreviewDigest:   prevDigest,
+			ExpiresAt:       expAt,
 		},
 	}
 	c := newMemClient(scheme, run, approval)
-	r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC}
+	r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC, Now: func() time.Time { return fixedNow }}
 
 	if err := r.syncApprovalSignal(context.Background(), run, run.Status.WorkflowID); err != nil {
 		t.Fatalf("syncApprovalSignal failed: %v", err)
@@ -204,8 +262,21 @@ func TestSyncApprovalSignalCarriesProposalDigest(t *testing.T) {
 		t.Fatalf("expected 1 signal, got %+v", fakeTC.signals)
 	}
 	sig, ok := fakeTC.signals[0].arg.(contract.Approval)
-	if !ok || !sig.Approved || sig.ProposalDigest != "sha256:bound-digest" {
+	if !ok || !sig.Approved || sig.ProposalDigest != "sha256:bound-digest" || sig.PreviewDigest != prevDigest || sig.ExpiresAt != expAt {
 		t.Fatalf("unexpected signal payload: %+v", fakeTC.signals[0].arg)
+	}
+	vr := contract.VerifyApprovalSignal(key, "", contract.VerifySignatureRequest{
+		WorkflowID:     run.Status.WorkflowID,
+		PathRunID:      string(run.UID),
+		Approved:       sig.Approved,
+		By:             sig.By,
+		ProposalDigest: sig.ProposalDigest,
+		PreviewDigest:  sig.PreviewDigest,
+		ExpiresAt:      sig.ExpiresAt,
+		Signature:      sig.Signature,
+	})
+	if !vr.Valid {
+		t.Fatalf("forwarded signal failed HMAC verification: %+v", vr)
 	}
 }
 
@@ -272,6 +343,7 @@ func TestMockDriverApprovalDigestMismatchFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	app.Spec.Decision = v1alpha1.ApprovalApproved
+	app.Spec.DecidedBy = "demo-human"
 	if err := c.Update(context.Background(), &app); err != nil {
 		t.Fatal(err)
 	}
@@ -325,6 +397,7 @@ func TestValidatePathRunSpecRejectsAllPlatformReservedInputs(t *testing.T) {
 
 func TestBuildWorkflowInputIgnoresAndScrubsPlatformReservedInputs(t *testing.T) {
 	run, resolved := resolvedFixture()
+	resolved.Path.Spec.AllowedInputs = []string{"incidentID"}
 	resolved.Agent.Spec.Provider = "openai"
 	resolved.Agent.Spec.ModelEndpoint = "http://platform-model:8080/v1"
 	resolved.Agent.Spec.Model = "platform-model-1"
@@ -411,6 +484,7 @@ func TestRequestedByFailClosedAndTestOnlyFallback(t *testing.T) {
 
 	t.Run("missing or empty annotation fails closed by default", func(t *testing.T) {
 		scheme := newTestScheme(t)
+		prev, prevDigest, expAt := testApprovalPreviewFixture()
 		for _, ann := range []map[string]string{nil, {submittedByAnnotation: "   "}} {
 			run := &v1alpha1.PathRun{
 				ObjectMeta: metav1.ObjectMeta{Name: "run-no-ann", Namespace: "payment-prod", UID: "uid-no-ann", Annotations: ann},
@@ -418,7 +492,13 @@ func TestRequestedByFailClosedAndTestOnlyFallback(t *testing.T) {
 			}
 			c := newMemClient(scheme, run)
 			r := &PathRunReconciler{Client: c, Scheme: scheme}
-			if _, err := r.ensureApproval(context.Background(), run, "sha256:prop", "custom-sa"); err == nil || !strings.Contains(err.Error(), submittedByAnnotation) {
+			if _, err := r.ensureApproval(context.Background(), run, approvalSpecInput{
+				ProposalDigest:  "sha256:prop",
+				ProposalPreview: &prev,
+				PreviewDigest:   prevDigest,
+				ExpiresAt:       expAt,
+				AgentSA:         "custom-sa",
+			}); err == nil || !strings.Contains(err.Error(), submittedByAnnotation) {
 				t.Fatalf("expected fail-closed error mentioning %s for ann=%v, got %v", submittedByAnnotation, ann, err)
 			}
 		}
@@ -426,6 +506,7 @@ func TestRequestedByFailClosedAndTestOnlyFallback(t *testing.T) {
 
 	t.Run("test-only flag allows fallback to full Agent SA username", func(t *testing.T) {
 		scheme := newTestScheme(t)
+		prev, prevDigest, expAt := testApprovalPreviewFixture()
 		agent := &v1alpha1.AgentDefinition{
 			ObjectMeta: metav1.ObjectMeta{Name: "sre-agent", Namespace: "payment-prod"},
 			Spec:       v1alpha1.AgentDefinitionSpec{ServiceAccount: "sre-agent-sa"},
@@ -437,7 +518,14 @@ func TestRequestedByFailClosedAndTestOnlyFallback(t *testing.T) {
 		}
 		fakeTC := &fakeWorkflowTemporalClient{
 			status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
-			state:  contract.State{Phase: "WaitingApproval", Step: "Approval", ProposalDigest: "sha256:prop-sa"},
+			state: contract.State{
+				Phase:             "WaitingApproval",
+				Step:              "Approval",
+				ProposalDigest:    "sha256:prop-sa",
+				ProposalPreview:   &prev,
+				PreviewDigest:     prevDigest,
+				ApprovalExpiresAt: expAt,
+			},
 		}
 		c := newMemClient(scheme, agent, run)
 		r := &PathRunReconciler{
@@ -515,6 +603,8 @@ func TestSuspendedPathRunOptionA(t *testing.T) {
 	})
 
 	t.Run("started and suspended does not cancel and still forwards approval signal", func(t *testing.T) {
+		t.Setenv(contract.ApprovalHMACKeyEnv, testApprovalHMACKey())
+		prev, prevDigest, expAt := testApprovalPreviewFixture()
 		scheme := newTestScheme(t)
 		spec := validSpec()
 		spec.Suspended = true
@@ -536,15 +626,25 @@ func TestSuspendedPathRunOptionA(t *testing.T) {
 		approval := &v1alpha1.Approval{
 			ObjectMeta: metav1.ObjectMeta{Name: "run-susp-1-approval", Namespace: "payment-prod"},
 			Spec: v1alpha1.ApprovalSpec{
-				Decision:       v1alpha1.ApprovalApproved,
-				DecidedBy:      "demo-human",
-				RequestedBy:    "alice",
-				ProposalDigest: "sha256:prop-susp",
+				Decision:        v1alpha1.ApprovalApproved,
+				DecidedBy:       "demo-human",
+				RequestedBy:     "alice",
+				ProposalDigest:  "sha256:prop-susp",
+				ProposalPreview: toAPIProposalPreview(&prev),
+				PreviewDigest:   prevDigest,
+				ExpiresAt:       expAt,
 			},
 		}
 		fakeTC := &fakeWorkflowTemporalClient{
 			status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
-			state:  contract.State{Phase: "WaitingApproval", Step: "Approval", ProposalDigest: "sha256:prop-susp"},
+			state: contract.State{
+				Phase:             "WaitingApproval",
+				Step:              "Approval",
+				ProposalDigest:    "sha256:prop-susp",
+				ProposalPreview:   &prev,
+				PreviewDigest:     prevDigest,
+				ApprovalExpiresAt: expAt,
+			},
 		}
 		c := newMemClient(scheme, run, approval)
 		r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC}

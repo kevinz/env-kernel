@@ -155,13 +155,18 @@ func TestOtherTypesAndListDeepCopyIndependence(t *testing.T) {
 
 	gp := &GoldenPath{
 		Spec: GoldenPathSpec{
-			Steps: []GoldenPathStep{{Name: "apply", Type: StepTool, Ref: "t1"}},
+			Steps:         []GoldenPathStep{{Name: "apply", Type: StepTool, Ref: "t1"}},
+			AllowedInputs: []string{"incidentID"},
 		},
 	}
 	gpCopy := gp.DeepCopy()
 	gpCopy.Spec.Steps[0].Ref = "mutated"
+	gpCopy.Spec.AllowedInputs[0] = "mutated"
 	if gp.Spec.Steps[0].Ref != "t1" {
 		t.Fatalf("GoldenPath mutated: %+v", gp.Spec)
+	}
+	if gp.Spec.AllowedInputs[0] != "incidentID" {
+		t.Fatalf("GoldenPath AllowedInputs mutated: %+v", gp.Spec.AllowedInputs)
 	}
 
 	grant := &ToolGrant{
@@ -184,5 +189,32 @@ func TestOtherTypesAndListDeepCopyIndependence(t *testing.T) {
 	listCopy.Items[0].Name = "mutated"
 	if list.Items[0].Name != "p1" {
 		t.Fatalf("PathRunList mutated: %+v", list.Items)
+	}
+
+	app := &Approval{
+		ObjectMeta: metav1.ObjectMeta{Name: "app-1", Namespace: "payment-prod"},
+		Spec: ApprovalSpec{
+			PathRunRef:     ResourceRef{Kind: "PathRun", Name: "run-1"},
+			Step:           "Approval",
+			ProposalDigest: "sha256:prop",
+			RequestedBy:    "alice",
+			Decision:       ApprovalPending,
+			ProposalPreview: &ProposalPreview{
+				Target:         "config/app.yaml",
+				Files:          []string{"config/app.yaml"},
+				FilesTotal:     1,
+				Summary:        "update",
+				ContentPreview: "k: v\n",
+				ContentBytes:   5,
+			},
+			PreviewDigest: "sha256:prev",
+			ExpiresAt:     "2026-12-29T00:00:00Z",
+		},
+	}
+	appCopy := app.DeepCopyObject().(*Approval)
+	appCopy.Spec.ProposalPreview.Target = "mutated"
+	appCopy.Spec.ProposalPreview.Files[0] = "mutated"
+	if app.Spec.ProposalPreview.Target != "config/app.yaml" || app.Spec.ProposalPreview.Files[0] != "config/app.yaml" {
+		t.Fatalf("Approval.Spec.ProposalPreview mutated: %+v", app.Spec.ProposalPreview)
 	}
 }

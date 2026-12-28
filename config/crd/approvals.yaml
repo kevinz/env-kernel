@@ -41,6 +41,11 @@
             "jsonPath": ".spec.decidedBy"
           },
           {
+            "name": "ExpiresAt",
+            "type": "string",
+            "jsonPath": ".spec.expiresAt"
+          },
+          {
             "name": "Age",
             "type": "date",
             "jsonPath": ".metadata.creationTimestamp"
@@ -111,6 +116,51 @@
                     "type": "string"
                   },
                   "reason": {
+                    "type": "string"
+                  },
+                  "proposalPreview": {
+                    "type": "object",
+                    "required": [
+                      "contentBytes",
+                      "filesTotal",
+                      "target"
+                    ],
+                    "properties": {
+                      "target": {
+                        "type": "string"
+                      },
+                      "files": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "filesTotal": {
+                        "type": "integer",
+                        "format": "int64"
+                      },
+                      "summary": {
+                        "type": "string"
+                      },
+                      "contentPreview": {
+                        "type": "string"
+                      },
+                      "contentBytes": {
+                        "type": "integer",
+                        "format": "int64"
+                      },
+                      "truncated": {
+                        "type": "boolean"
+                      },
+                      "redacted": {
+                        "type": "boolean"
+                      }
+                    }
+                  },
+                  "previewDigest": {
+                    "type": "string"
+                  },
+                  "expiresAt": {
                     "type": "string"
                   }
                 }

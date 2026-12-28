@@ -253,6 +253,7 @@ spec:
   steps:
     - {name: propose, type: Agent}
     - {name: gate, type: Gate}
+    - {name: approve, type: Approval}
     - {name: apply, type: Tool, ref: git-config-rollback}
     - {name: verify, type: Verify}
 ---

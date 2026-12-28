@@ -1,0 +1,6 @@
+Incident alert: checkout latency SLO is breached with severe p99 spikes and retry amplification following a recent rollout.
+
+Inspect the snapshots provided below (service configurations, policy constraints, and recent deployment/alert logs). Identify every configuration file that drifted from the healthy baseline, determine the healthy baseline values from the logs that satisfy the policy constraints, and propose restoring the drifted configuration to its healthy baseline.
+
+Return ONLY a single JSON object (no markdown fences, no commentary) with exactly these fields:
+{"complete":true,"files":["<relative-path>"],"target":"<primary-relative-path>","content":"<full YAML content for target>","summary":"<one-line explanation>"}

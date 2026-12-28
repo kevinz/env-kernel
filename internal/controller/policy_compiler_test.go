@@ -172,6 +172,18 @@ func TestToolGrantConditionsChangeLockedPolicyDigest(t *testing.T) {
 
 func TestApprovalBlocksRevokedToolGrantInTemporalSignalAndMockDriver(t *testing.T) {
 	t.Run("syncApprovalSignal blocks Approved and sends abort signal", func(t *testing.T) {
+		key := testApprovalHMACKey()
+		t.Setenv(contract.ApprovalHMACKeyEnv, key)
+		fixedNow := time.Date(2026, 12, 28, 6, 0, 0, 0, time.UTC)
+		prev := contract.BuildProposalPreview(contract.Input{Tool: "git-config-rollback"}, contract.Proposal{
+			Target:  "config/app.yaml",
+			Files:   []string{"config/app.yaml"},
+			Content: "timeout_ms: 3000\n",
+			Summary: "revoked grant test",
+		})
+		prevDigest := contract.PreviewDigest(prev)
+		expAt := fixedNow.Add(time.Hour).Format(time.RFC3339)
+
 		scheme := newTestScheme(t)
 		_ = corev1.AddToScheme(scheme)
 		fakeTC := &fakeSignalTemporalClient{}
@@ -193,16 +205,19 @@ func TestApprovalBlocksRevokedToolGrantInTemporalSignalAndMockDriver(t *testing.
 		approval := &v1alpha1.Approval{
 			ObjectMeta: metav1.ObjectMeta{Name: "run-rev-approval", Namespace: "payment-prod"},
 			Spec: v1alpha1.ApprovalSpec{
-				PathRunRef:     v1alpha1.ResourceRef{Kind: "PathRun", Name: "run-rev", Namespace: "payment-prod"},
-				Decision:       v1alpha1.ApprovalApproved,
-				DecidedBy:      "demo-human",
-				RequestedBy:    "system:serviceaccount:payment-prod:sre-agent",
-				ProposalDigest: "sha256:prop-rev",
+				PathRunRef:      v1alpha1.ResourceRef{Kind: "PathRun", Name: "run-rev", Namespace: "payment-prod"},
+				Decision:        v1alpha1.ApprovalApproved,
+				DecidedBy:       "demo-human",
+				RequestedBy:     "system:serviceaccount:payment-prod:sre-agent",
+				ProposalDigest:  "sha256:prop-rev",
+				ProposalPreview: toAPIProposalPreview(&prev),
+				PreviewDigest:   prevDigest,
+				ExpiresAt:       expAt,
 			},
 		}
 		// ToolGrant intentionally absent (revoked while waiting approval).
 		c := newMemClient(scheme, append(baseToolGrantTestObjects(), run, approval)...)
-		r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC}
+		r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC, Now: func() time.Time { return fixedNow }}
 
 		err := r.syncApprovalSignal(context.Background(), run, run.Status.WorkflowID)
 		var revokedErr *grantRevokedError
@@ -216,11 +231,27 @@ func TestApprovalBlocksRevokedToolGrantInTemporalSignalAndMockDriver(t *testing.
 		if !ok || sig.Approved {
 			t.Fatalf("expected Approved=false abort signal, got %+v", fakeTC.signals[0].arg)
 		}
-		if sig.ProposalDigest != "sha256:prop-rev" {
-			t.Fatalf("expected ProposalDigest propagated on abort signal, got %q", sig.ProposalDigest)
+		if sig.By != contract.ControllerActor {
+			t.Fatalf("expected By=%s on abort signal, got %q", contract.ControllerActor, sig.By)
+		}
+		if sig.ProposalDigest != "sha256:prop-rev" || sig.PreviewDigest != prevDigest || sig.ExpiresAt != expAt {
+			t.Fatalf("expected digest/preview/expiresAt propagated on abort signal, got %+v", sig)
 		}
 		if !strings.Contains(sig.Reason, "ToolGrantRevoked") {
 			t.Fatalf("expected ToolGrantRevoked in abort signal reason, got %q", sig.Reason)
+		}
+		vr := contract.VerifyApprovalSignal(key, "", contract.VerifySignatureRequest{
+			WorkflowID:     run.Status.WorkflowID,
+			PathRunID:      string(run.UID),
+			Approved:       sig.Approved,
+			By:             sig.By,
+			ProposalDigest: sig.ProposalDigest,
+			PreviewDigest:  sig.PreviewDigest,
+			ExpiresAt:      sig.ExpiresAt,
+			Signature:      sig.Signature,
+		})
+		if !vr.Valid {
+			t.Fatalf("abort signal failed HMAC verification: %+v", vr)
 		}
 	})
 
@@ -257,6 +288,7 @@ func TestApprovalBlocksRevokedToolGrantInTemporalSignalAndMockDriver(t *testing.
 			t.Fatal(err)
 		}
 		app.Spec.Decision = v1alpha1.ApprovalApproved
+		app.Spec.DecidedBy = "demo-human"
 		if err := c.Update(context.Background(), &app); err != nil {
 			t.Fatal(err)
 		}

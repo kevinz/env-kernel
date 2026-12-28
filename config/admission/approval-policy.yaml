@@ -27,12 +27,12 @@
     },
     "validations": [
       {
-        "expression": "request.operation != 'CREATE' || (has(object.spec) && has(object.spec.decision) && object.spec.decision == 'Pending' && (!has(object.spec.decidedBy) || object.spec.decidedBy == ''))",
-        "message": "Approval must be created with decision=Pending and empty decidedBy"
+        "expression": "request.operation != 'CREATE' || (has(object.spec) && has(object.spec.decision) && object.spec.decision == 'Pending' && (!has(object.spec.decidedBy) || object.spec.decidedBy == '') && (!has(object.spec.expiresAt) || object.spec.expiresAt != ''))",
+        "message": "Approval must be created with decision=Pending, empty decidedBy, and non-empty expiresAt if set"
       },
       {
-        "expression": "request.operation != 'UPDATE' || oldObject == null || (has(oldObject.spec) && has(object.spec) && has(oldObject.spec.requestedBy) && has(object.spec.requestedBy) && object.spec.requestedBy == oldObject.spec.requestedBy && has(oldObject.spec.pathRunRef) && has(object.spec.pathRunRef) && object.spec.pathRunRef == oldObject.spec.pathRunRef && has(oldObject.spec.step) && has(object.spec.step) && object.spec.step == oldObject.spec.step && has(oldObject.spec.proposalDigest) && has(object.spec.proposalDigest) && object.spec.proposalDigest == oldObject.spec.proposalDigest)",
-        "message": "Approval identity fields (requestedBy, pathRunRef, step, proposalDigest) are immutable"
+        "expression": "request.operation != 'UPDATE' || oldObject == null || (has(oldObject.spec) && has(object.spec) && has(oldObject.spec.requestedBy) && has(object.spec.requestedBy) && object.spec.requestedBy == oldObject.spec.requestedBy && has(oldObject.spec.pathRunRef) && has(object.spec.pathRunRef) && object.spec.pathRunRef == oldObject.spec.pathRunRef && has(oldObject.spec.step) && has(object.spec.step) && object.spec.step == oldObject.spec.step && has(oldObject.spec.proposalDigest) && has(object.spec.proposalDigest) && object.spec.proposalDigest == oldObject.spec.proposalDigest && (has(oldObject.spec.proposalPreview) ? (has(object.spec.proposalPreview) && object.spec.proposalPreview == oldObject.spec.proposalPreview) : !has(object.spec.proposalPreview)) && (has(oldObject.spec.previewDigest) ? (has(object.spec.previewDigest) && object.spec.previewDigest == oldObject.spec.previewDigest) : !has(object.spec.previewDigest)) && (has(oldObject.spec.expiresAt) ? (has(object.spec.expiresAt) && object.spec.expiresAt == oldObject.spec.expiresAt) : !has(object.spec.expiresAt)))",
+        "message": "Approval identity fields (requestedBy, pathRunRef, step, proposalDigest, proposalPreview, previewDigest, expiresAt) are immutable"
       },
       {
         "expression": "request.operation != 'UPDATE' || oldObject == null || !has(oldObject.spec) || !has(oldObject.spec.decision) || oldObject.spec.decision == 'Pending' || (has(object.spec) && object.spec == oldObject.spec)",
@@ -47,7 +47,11 @@
         "message": "decidedBy must equal the requesting user"
       },
       {
-        "expression": "request.operation != 'UPDATE' || oldObject == null || !(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision in ['Approved', 'Rejected']) || (has(object.spec.decidedBy) && has(oldObject.spec.requestedBy) && object.spec.decidedBy != oldObject.spec.requestedBy && request.userInfo.username != oldObject.spec.requestedBy)",
+        "expression": "request.operation != 'UPDATE' || oldObject == null || !(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision == 'Approved') || (!(has(object.spec.decidedBy) && (object.spec.decidedBy.trim().lowerAscii() == 'envkernel-controller' || object.spec.decidedBy.trim().lowerAscii().startsWith('system:serviceaccount:envkernel-system:'))) && !(request.userInfo.username.trim().lowerAscii() == 'envkernel-controller' || request.userInfo.username.trim().lowerAscii().startsWith('system:serviceaccount:envkernel-system:')))",
+        "message": "controller identity is forbidden from approving an Approval"
+      },
+      {
+        "expression": "request.operation != 'UPDATE' || oldObject == null || !(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision in ['Approved', 'Rejected']) || (has(object.spec.decidedBy) && has(oldObject.spec.requestedBy) && object.spec.decidedBy != oldObject.spec.requestedBy && request.userInfo.username != oldObject.spec.requestedBy && object.spec.decidedBy.trim().lowerAscii() != oldObject.spec.requestedBy.trim().lowerAscii() && request.userInfo.username.trim().lowerAscii() != oldObject.spec.requestedBy.trim().lowerAscii())",
         "message": "self-approval is forbidden: decidedBy cannot equal requestedBy"
       },
       {

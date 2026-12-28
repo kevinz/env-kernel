@@ -23,12 +23,15 @@ import (
 
 const (
 	submittedByAnnotation                    = "envkernel.io/submitted-by"
+	approvalTTLAnnotation                    = "envkernel.io/approval-ttl"
 	mockProposalTargetAnnotation             = "envkernel.io/mock-proposal-target"
 	mockProposalFilesAnnotation              = "envkernel.io/mock-proposal-files"
 	mockProposalContentAnnotation            = "envkernel.io/mock-proposal-content"
 	mockProposalSummaryAnnotation            = "envkernel.io/mock-proposal-summary"
 	mockProposalIncompleteAttemptsAnnotation = "envkernel.io/mock-proposal-incomplete-attempts"
 	mockProposalIncompleteSummaryAnnotation  = "envkernel.io/mock-proposal-incomplete-summary"
+
+	approvalExpiresAtSkewAllowance = 5 * time.Minute
 )
 
 // ExecutionDriver advances a validated PathRun once its GoldenPath and
@@ -200,13 +203,41 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 		}
 		switch approval.Spec.Decision {
 		case v1alpha1.ApprovalApproved:
-			wantDigest, err := r.mockProposalDigestForRun(ctx, run, resolved)
+			now := r.now()
+			exp, err := validateApprovalExpiresAt(approval.Spec.ExpiresAt, now)
+			if err != nil {
+				return r.failPathRun(ctx, run, "ApprovalTTLCheck", "ApprovalExpiresAtInvalid", err.Error())
+			}
+			if !exp.After(now) {
+				return r.failPathRun(ctx, run, "ApprovalTTLCheck", "ApprovalExpired",
+					fmt.Sprintf("approval expired at %s", approval.Spec.ExpiresAt))
+			}
+			in, prop, err := r.mockProposalForRun(ctx, run, resolved)
 			if err != nil {
 				return ctrl.Result{}, err
 			}
+			wantDigest := contract.ProposalDigest(in, prop)
 			if approval.Spec.ProposalDigest == "" || approval.Spec.ProposalDigest != wantDigest {
 				return r.failPathRun(ctx, run, "ApprovalDigestCheck", "ApprovalDigestMismatch",
 					fmt.Sprintf("approval digest mismatch: got %q want %q", approval.Spec.ProposalDigest, wantDigest))
+			}
+			wantPreview := contract.BuildProposalPreview(in, prop)
+			wantPreviewDigest := contract.PreviewDigest(wantPreview)
+			if approval.Spec.ProposalPreview == nil || approval.Spec.PreviewDigest == "" {
+				return r.failPathRun(ctx, run, "ApprovalPreviewCheck", "ApprovalPreviewMismatch",
+					"approval missing proposalPreview or previewDigest")
+			}
+			gotPreviewDigest := contract.PreviewDigest(toContractProposalPreview(approval.Spec.ProposalPreview))
+			if gotPreviewDigest != approval.Spec.PreviewDigest || approval.Spec.PreviewDigest != wantPreviewDigest {
+				return r.failPathRun(ctx, run, "ApprovalPreviewCheck", "ApprovalPreviewMismatch",
+					fmt.Sprintf("approval previewDigest mismatch: got %q computed %q want %q", approval.Spec.PreviewDigest, gotPreviewDigest, wantPreviewDigest))
+			}
+			if err := validateApprovalDecisionIdentity(approval.Spec.RequestedBy, approval.Spec.DecidedBy); err != nil {
+				var blockedErr *approvalBlockedError
+				if errors.As(err, &blockedErr) {
+					return r.failPathRun(ctx, run, blockedErr.step, blockedErr.reason, blockedErr.Error())
+				}
+				return r.failPathRun(ctx, run, "ApprovalIdentityCheck", "ApprovalIdentityInvalid", err.Error())
 			}
 			if err := r.verifyToolGrantAlive(ctx, run); err != nil {
 				var revokedErr *grantRevokedError
@@ -293,11 +324,36 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 			return ctrl.Result{}, err
 		}
 	case cedarpolicy.RequireApproval:
-		digest, err := r.mockProposalDigestForRun(ctx, run, resolved)
+		hasApprovalStep := false
+		for _, s := range path.Spec.Steps {
+			if s.Type == v1alpha1.StepApproval {
+				hasApprovalStep = true
+				break
+			}
+		}
+		if !hasApprovalStep {
+			return r.failPathRun(ctx, run, "ApprovalRequiredButMissing", "ApprovalStepMissing",
+				fmt.Sprintf("goldenPath %q requires approval but declares no Approval step", path.Name))
+		}
+		in, prop, err := r.mockProposalForRun(ctx, run, resolved)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		approval, err := r.ensureApproval(ctx, run, digest, resolved.Agent.Spec.ServiceAccount)
+		digest := contract.ProposalDigest(in, prop)
+		preview := contract.BuildProposalPreview(in, prop)
+		previewDigest := contract.PreviewDigest(preview)
+		ttl := resolved.ApprovalTTL
+		if ttl == 0 {
+			ttl = contract.DefaultApprovalTTL
+		}
+		expiresAt := r.now().Add(ttl).UTC().Format(time.RFC3339)
+		approval, err := r.ensureApproval(ctx, run, approvalSpecInput{
+			ProposalDigest:  digest,
+			ProposalPreview: &preview,
+			PreviewDigest:   previewDigest,
+			ExpiresAt:       expiresAt,
+			AgentSA:         resolved.Agent.Spec.ServiceAccount,
+		})
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -314,11 +370,17 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 	return r.updatePathRunStatus(ctx, run, 0)
 }
 
-// mockProposalDigest computes the canonical proposal digest for the mock body
-// using the exact same contract.ProposalDigest operator and GoldenPath
-// annotation defaults as the mock workflow activity (Files defaults to
-// [target] when omitted).
-func mockProposalDigest(path *v1alpha1.GoldenPath, tool, toolAdapter string) string {
+func (r *PathRunReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+// mockProposalForPath builds the canonical Input and Proposal for the mock body
+// using the exact same GoldenPath annotation defaults as the mock workflow
+// activity (Files defaults to [target] when omitted).
+func mockProposalForPath(path *v1alpha1.GoldenPath, tool, toolAdapter string) (contract.Input, contract.Proposal) {
 	var ann map[string]string
 	if path != nil {
 		ann = path.Annotations
@@ -338,10 +400,10 @@ func mockProposalDigest(path *v1alpha1.GoldenPath, tool, toolAdapter string) str
 		Content: ann[mockProposalContentAnnotation],
 		Summary: ann[mockProposalSummaryAnnotation],
 	}
-	return contract.ProposalDigest(in, p)
+	return in, p
 }
 
-func (r *PathRunReconciler) mockProposalDigestForRun(ctx context.Context, run *v1alpha1.PathRun, resolved *resolvedRefs) (string, error) {
+func (r *PathRunReconciler) mockProposalForRun(ctx context.Context, run *v1alpha1.PathRun, resolved *resolvedRefs) (contract.Input, contract.Proposal, error) {
 	adapterName := ""
 	if run.Status.ToolAdapterRef != nil {
 		adapterName = run.Status.ToolAdapterRef.Name
@@ -350,11 +412,12 @@ func (r *PathRunReconciler) mockProposalDigestForRun(ctx context.Context, run *v
 		if resolved.Adapter != nil {
 			adapterName = resolved.Adapter.Name
 		}
-		return mockProposalDigest(resolved.Path, resolved.Tool, adapterName), nil
+		in, p := mockProposalForPath(resolved.Path, resolved.Tool, adapterName)
+		return in, p, nil
 	}
 	var path v1alpha1.GoldenPath
 	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.GoldenPathRef.Name}, &path); err != nil {
-		return "", err
+		return contract.Input{}, contract.Proposal{}, err
 	}
 	tool := ""
 	for _, step := range path.Spec.Steps {
@@ -363,7 +426,8 @@ func (r *PathRunReconciler) mockProposalDigestForRun(ctx context.Context, run *v
 			break
 		}
 	}
-	return mockProposalDigest(&path, tool, adapterName), nil
+	in, p := mockProposalForPath(&path, tool, adapterName)
+	return in, p, nil
 }
 
 // requestedBy returns the authenticated submitter identity recorded in
@@ -394,11 +458,113 @@ func (r *PathRunReconciler) lookupAgentServiceAccount(ctx context.Context, run *
 	return run.Spec.AgentRef.Name
 }
 
-func (r *PathRunReconciler) ensureApproval(ctx context.Context, run *v1alpha1.PathRun, proposalDigest, agentSA string) (*v1alpha1.Approval, error) {
-	if strings.TrimSpace(proposalDigest) == "" {
+type approvalSpecInput struct {
+	ProposalDigest  string
+	ProposalPreview *contract.ProposalPreview
+	PreviewDigest   string
+	ExpiresAt       string
+	AgentSA         string
+}
+
+func toAPIProposalPreview(p *contract.ProposalPreview) *v1alpha1.ProposalPreview {
+	if p == nil {
+		return nil
+	}
+	files := make([]string, len(p.Files))
+	copy(files, p.Files)
+	return &v1alpha1.ProposalPreview{
+		Target:         p.Target,
+		Files:          files,
+		FilesTotal:     p.FilesTotal,
+		Summary:        p.Summary,
+		ContentPreview: p.ContentPreview,
+		ContentBytes:   p.ContentBytes,
+		Truncated:      p.Truncated,
+		Redacted:       p.Redacted,
+	}
+}
+
+func toContractProposalPreview(p *v1alpha1.ProposalPreview) contract.ProposalPreview {
+	if p == nil {
+		return contract.ProposalPreview{Files: []string{}}
+	}
+	files := make([]string, len(p.Files))
+	copy(files, p.Files)
+	return contract.ProposalPreview{
+		Target:         p.Target,
+		Files:          files,
+		FilesTotal:     p.FilesTotal,
+		Summary:        p.Summary,
+		ContentPreview: p.ContentPreview,
+		ContentBytes:   p.ContentBytes,
+		Truncated:      p.Truncated,
+		Redacted:       p.Redacted,
+	}
+}
+
+func validateApprovalExpiresAt(raw string, now time.Time) (time.Time, error) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return time.Time{}, fmt.Errorf("approval expiresAt is missing or contains surrounding whitespace")
+	}
+	exp, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("approval expiresAt %q is not valid RFC3339: %w", raw, err)
+	}
+	if exp.After(now.Add(contract.MaxApprovalTTL + approvalExpiresAtSkewAllowance)) {
+		return time.Time{}, fmt.Errorf("approval expiresAt %q exceeds max allowed TTL %s", raw, contract.MaxApprovalTTL)
+	}
+	return exp, nil
+}
+
+func validateApprovalDecisionIdentity(requestedBy, decidedBy string) error {
+	normBy := contract.NormalizeActor(decidedBy)
+	if normBy == "" {
+		return &approvalBlockedError{
+			step:   "ApprovalIdentityCheck",
+			reason: "ApprovalIdentityInvalid",
+			err:    errors.New("approval decidedBy is empty"),
+		}
+	}
+	if contract.IsControllerActor(decidedBy) {
+		return &approvalBlockedError{
+			step:   "ApprovalIdentityCheck",
+			reason: "ApprovalControllerImpersonation",
+			err:    fmt.Errorf("controller identity %q is forbidden from approving", decidedBy),
+		}
+	}
+	normReq := contract.NormalizeActor(requestedBy)
+	if normReq == "" {
+		return &approvalBlockedError{
+			step:   "ApprovalIdentityCheck",
+			reason: "ApprovalIdentityInvalid",
+			err:    errors.New("approval requestedBy is empty"),
+		}
+	}
+	if normBy == normReq {
+		return &approvalBlockedError{
+			step:   "ApprovalIdentityCheck",
+			reason: "ApprovalSelfApproval",
+			err:    fmt.Errorf("self-approval forbidden: decidedBy=%q requestedBy=%q", decidedBy, requestedBy),
+		}
+	}
+	return nil
+}
+
+func (r *PathRunReconciler) ensureApproval(ctx context.Context, run *v1alpha1.PathRun, spec approvalSpecInput) (*v1alpha1.Approval, error) {
+	if strings.TrimSpace(spec.ProposalDigest) == "" {
 		return nil, fmt.Errorf("cannot create approval for PathRun %s/%s: proposalDigest is empty", run.Namespace, run.Name)
 	}
-	reqBy, err := r.requestedBy(run, agentSA)
+	if spec.ProposalPreview == nil || strings.TrimSpace(spec.PreviewDigest) == "" {
+		return nil, fmt.Errorf("cannot create approval for PathRun %s/%s: proposalPreview or previewDigest is empty", run.Namespace, run.Name)
+	}
+	if got := contract.PreviewDigest(*spec.ProposalPreview); got != spec.PreviewDigest {
+		return nil, fmt.Errorf("cannot create approval for PathRun %s/%s: previewDigest %q does not match preview %q",
+			run.Namespace, run.Name, spec.PreviewDigest, got)
+	}
+	if _, err := validateApprovalExpiresAt(spec.ExpiresAt, r.now()); err != nil {
+		return nil, fmt.Errorf("cannot create approval for PathRun %s/%s: %w", run.Namespace, run.Name, err)
+	}
+	reqBy, err := r.requestedBy(run, spec.AgentSA)
 	if err != nil {
 		return nil, err
 	}
@@ -416,11 +582,14 @@ func (r *PathRunReconciler) ensureApproval(ctx context.Context, run *v1alpha1.Pa
 			}},
 		},
 		Spec: v1alpha1.ApprovalSpec{
-			PathRunRef:     v1alpha1.ResourceRef{Kind: "PathRun", Name: run.Name, Namespace: run.Namespace, UID: string(run.UID)},
-			Step:           "Approval",
-			ProposalDigest: proposalDigest,
-			RequestedBy:    reqBy,
-			Decision:       v1alpha1.ApprovalPending,
+			PathRunRef:      v1alpha1.ResourceRef{Kind: "PathRun", Name: run.Name, Namespace: run.Namespace, UID: string(run.UID)},
+			Step:            "Approval",
+			ProposalDigest:  spec.ProposalDigest,
+			RequestedBy:     reqBy,
+			Decision:        v1alpha1.ApprovalPending,
+			ProposalPreview: toAPIProposalPreview(spec.ProposalPreview),
+			PreviewDigest:   spec.PreviewDigest,
+			ExpiresAt:       spec.ExpiresAt,
 		},
 	}
 	created := true
@@ -437,9 +606,17 @@ func (r *PathRunReconciler) ensureApproval(ctx context.Context, run *v1alpha1.Pa
 		}
 		return nil, err
 	}
-	if approval.Spec.ProposalDigest != proposalDigest {
+	if approval.Spec.ProposalDigest != spec.ProposalDigest {
 		return nil, fmt.Errorf("existing approval %s/%s proposalDigest %q does not match expected %q",
-			approval.Namespace, approval.Name, approval.Spec.ProposalDigest, proposalDigest)
+			approval.Namespace, approval.Name, approval.Spec.ProposalDigest, spec.ProposalDigest)
+	}
+	if approval.Spec.PreviewDigest != spec.PreviewDigest {
+		return nil, fmt.Errorf("existing approval %s/%s previewDigest %q does not match expected %q",
+			approval.Namespace, approval.Name, approval.Spec.PreviewDigest, spec.PreviewDigest)
+	}
+	if approval.Spec.ExpiresAt != spec.ExpiresAt {
+		return nil, fmt.Errorf("existing approval %s/%s expiresAt %q does not match expected %q",
+			approval.Namespace, approval.Name, approval.Spec.ExpiresAt, spec.ExpiresAt)
 	}
 	return approval, nil
 }

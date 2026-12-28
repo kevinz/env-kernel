@@ -1,0 +1,20 @@
+# Hard SLO policy constraints for checkout-related service configs.
+# Note: These define allowed bounds and remediation priority order, not rollback values.
+priority_order:
+  - config/payment.yaml
+  - config/retry-budget.yaml
+rules:
+  timeout_ms:
+    min_allowed: 500
+    max_allowed: 5000
+  retries:
+    min_allowed: 0
+    max_allowed: 3
+  feature_flag:
+    allowed_in_slo_breach:
+      - stable
+    forbid_in_slo_breach:
+      - experimental_mesh
+      - debug_bypass
+  max_retry_ratio:
+    max_allowed: 0.25

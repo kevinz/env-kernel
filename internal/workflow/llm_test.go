@@ -300,10 +300,12 @@ func TestPathRunWorkflowLLMCorrectionLoop(t *testing.T) {
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(PathRunWorkflow)
 
+	t.Setenv(contract.ApprovalHMACKeyEnv, testApprovalHMACKey())
 	act := &Activities{HTTPClient: srv.Client()}
 	env.RegisterActivity(act.AgentProposal)
 	env.RegisterActivity(act.CedarEvaluate)
 	env.RegisterActivity(act.WriteEvidence)
+	env.RegisterActivity(act.VerifyApprovalSignature)
 	env.RegisterActivityWithOptions(func(_ context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
 		return contract.ApplyResult{Revision: "rev-corr-1", Operation: in.PathRunID + ":" + p.Digest}, nil
 	}, activity.RegisterOptions{Name: contract.ActivityApply})
@@ -312,7 +314,7 @@ func TestPathRunWorkflowLLMCorrectionLoop(t *testing.T) {
 	}, activity.RegisterOptions{Name: contract.ActivityVerify})
 
 	env.RegisterDelayedCallback(func() {
-		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+		signalApprovalWithQueriedDigest(t, env, "wf-llm-corr", "approver", "ok")
 	}, time.Second)
 
 	in := sampleSpecInput()
@@ -327,6 +329,8 @@ func TestPathRunWorkflowLLMCorrectionLoop(t *testing.T) {
 	in.ResourceKind = "GitRepository"
 	in.Tool = "demo-tool"
 	in.ToolGrant = "demo-grant"
+	in.RequestedBy = "alice"
+	in.Steps = standardWriteSteps("demo-tool")
 
 	env.ExecuteWorkflow(PathRunWorkflow, in)
 	if !env.IsWorkflowCompleted() {
@@ -413,5 +417,88 @@ func TestReadContextStateIgnoresParamsContextContentAndTargetDir(t *testing.T) {
 	}
 	if !strings.Contains(gotBody, "from_toolconfig: true") {
 		t.Fatalf("expected ToolConfig.targetDir content in prompt: %s", gotBody)
+	}
+}
+
+func TestLLMPromptDigestsAndWriteEvidence(t *testing.T) {
+	const secretKey = "test-prompt-digest-secret"
+	t.Setenv("ENVKERNEL_LLM_API_KEY", secretKey)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message": map[string]string{
+					"content": `{"complete":true,"files":["config/service.yaml"],"target":"config/service.yaml","content":"timeout_ms: 3000\nretries: 2\nfeature_flag: stable\n","summary":"ok"}`,
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	const rawRead = "fenced-read-payload-line"
+	in := sampleSpecInput()
+	in.PathRunID = "wf-prompt-digests"
+	in.EvidenceDir = t.TempDir()
+	in.AgentProvider = "openai"
+	in.ModelEndpoint = srv.URL
+	in.Prompt.ContextFile = ""
+	in.Prompt.ReadContexts = []contract.ReadContext{{
+		Step:   "read-config",
+		Tool:   "sre-read-config",
+		Digest: contract.BytesDigest([]byte(rawRead)),
+		Data:   rawRead,
+	}}
+
+	feedback := "blast radius rejected"
+	act := Activities{HTTPClient: srv.Client()}
+	p, err := act.AgentProposal(context.Background(), in, 2, feedback)
+	if err != nil {
+		t.Fatalf("AgentProposal failed: %v", err)
+	}
+	wantSys, wantUser := buildLLMPrompts(in, feedback)
+	wantSysDigest := contract.BytesDigest([]byte(wantSys))
+	wantUserDigest := contract.BytesDigest([]byte(wantUser))
+	wantTplDigest := contract.BytesDigest([]byte(in.Prompt.UserPrompt))
+
+	if p.SystemPromptDigest != wantSysDigest {
+		t.Fatalf("systemPromptDigest mismatch: got %q want %q", p.SystemPromptDigest, wantSysDigest)
+	}
+	if p.UserPromptDigest != wantUserDigest {
+		t.Fatalf("userPromptDigest mismatch: got %q want %q", p.UserPromptDigest, wantUserDigest)
+	}
+	if p.UserPromptDigest == wantTplDigest {
+		t.Fatal("expected final userPromptDigest to differ from template digest when ReadContexts and feedback are appended")
+	}
+
+	out := contract.Output{
+		PathRunID:          in.PathRunID,
+		Phase:              "Succeeded",
+		SystemPromptDigest: p.SystemPromptDigest,
+		UserPromptDigest:   p.UserPromptDigest,
+		ReadResults: []contract.ReadEvidenceRecord{{
+			Step:   "read-config",
+			Tool:   "sre-read-config",
+			Digest: contract.BytesDigest([]byte(rawRead)),
+			Bytes:  len(rawRead),
+		}},
+	}
+	sealed, err := act.WriteEvidence(context.Background(), in, out)
+	if err != nil {
+		t.Fatalf("WriteEvidence failed: %v", err)
+	}
+	evRaw, err := os.ReadFile(sealed.Evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evStr := string(evRaw)
+	if strings.Contains(evStr, secretKey) || strings.Contains(evStr, rawRead) {
+		t.Fatalf("evidence leaked secret or raw read data:\n%s", evStr)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(evRaw, &doc); err != nil {
+		t.Fatalf("decode evidence: %v", err)
+	}
+	if doc["systemPromptDigest"] != wantSysDigest || doc["userPromptDigest"] != wantUserDigest || doc["userPromptTemplateDigest"] != wantTplDigest {
+		t.Fatalf("unexpected prompt digests in evidence: sys=%v user=%v tpl=%v", doc["systemPromptDigest"], doc["userPromptDigest"], doc["userPromptTemplateDigest"])
 	}
 }

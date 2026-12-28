@@ -1,0 +1,3 @@
+max_retry_ratio: 0.85
+min_retries_per_sec: 500
+burst_multiplier: 6

@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"unicode/utf8"
 
 	"envkernel.io/kernel/internal/cedarpolicy"
 	"envkernel.io/kernel/pkg/contract"
@@ -112,6 +114,15 @@ func (Activities) CedarEvaluate(ctx context.Context, in contract.Input, p contra
 	}, nil
 }
 
+// VerifyApprovalSignature verifies the platform-channel HMAC-SHA256 tag on an
+// approval signal. Invalid signatures or missing keys always return (result, nil)
+// so Temporal never amplifies failures via activity retries.
+func (Activities) VerifyApprovalSignature(_ context.Context, req contract.VerifySignatureRequest) (contract.VerifySignatureResult, error) {
+	primary := os.Getenv(contract.ApprovalHMACKeyEnv)
+	prev := os.Getenv(contract.ApprovalHMACPrevKeyEnv)
+	return contract.VerifyApprovalSignal(primary, prev, req), nil
+}
+
 func (Activities) WriteEvidence(ctx context.Context, in contract.Input, out contract.Output) (contract.Output, error) {
 	if err := os.MkdirAll(in.EvidenceDir, 0o755); err != nil {
 		return out, err
@@ -146,6 +157,23 @@ func (Activities) WriteEvidence(ctx context.Context, in contract.Input, out cont
 	if len(out.PolicyDecisions) > 0 {
 		doc["policyDecisions"] = out.PolicyDecisions
 	}
+	if len(out.ReadResults) > 0 {
+		// Record metadata/reference only; raw ReadTool data is never persisted.
+		doc["readResults"] = out.ReadResults
+	}
+	if out.SystemPromptDigest != "" {
+		doc["systemPromptDigest"] = out.SystemPromptDigest
+	} else if strings.TrimSpace(in.Prompt.SystemPrompt) != "" {
+		doc["systemPromptDigest"] = contract.BytesDigest([]byte(in.Prompt.SystemPrompt))
+	}
+	if out.UserPromptDigest != "" {
+		doc["userPromptDigest"] = out.UserPromptDigest
+	} else if strings.TrimSpace(in.Prompt.UserPrompt) != "" {
+		doc["userPromptDigest"] = contract.BytesDigest([]byte(in.Prompt.UserPrompt))
+	}
+	if strings.TrimSpace(in.Prompt.UserPrompt) != "" {
+		doc["userPromptTemplateDigest"] = contract.BytesDigest([]byte(in.Prompt.UserPrompt))
+	}
 	if out.CredentialRef != nil {
 		// Record non-secret credential metadata (ref, broker, purpose, scopes,
 		// issuedAt, expiresAt) only; secret values never reach Evidence.
@@ -162,4 +190,93 @@ func (Activities) WriteEvidence(ctx context.Context, in contract.Input, out cont
 	out.Evidence = path
 	out.Digest = digest(string(payload))
 	return out, nil
+}
+
+// truncateUTF8 cuts s to at most maxBytes on a valid UTF-8 rune boundary.
+func truncateUTF8(s string, maxBytes int) (string, bool) {
+	if maxBytes <= 0 {
+		return "", len(s) > 0
+	}
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
+}
+
+// processReadResult verifies the SHA-256 digest of raw ReadTool data, applies
+// per-step and total byte limits, and separates prompt context from metadata-only
+// evidence records.
+func processReadResult(step contract.StepSpec, res contract.ReadResult, remainingBudget int) (contract.ReadContext, contract.ReadEvidenceRecord, error) {
+	if !strings.HasPrefix(res.Digest, "sha256:") || res.Digest != contract.BytesDigest([]byte(res.Data)) {
+		return contract.ReadContext{}, contract.ReadEvidenceRecord{}, fmt.Errorf(
+			"read tool %q step %q digest mismatch: got %q", step.Ref, step.Name, res.Digest)
+	}
+	limit := contract.MaxReadToolDataBytes
+	if remainingBudget < limit {
+		limit = remainingBudget
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	data, dataTrunc := truncateUTF8(res.Data, limit)
+	summary, sumTrunc := truncateUTF8(res.Summary, contract.MaxReadToolSummaryBytes)
+	finalDigest := res.Digest
+	if dataTrunc {
+		finalDigest = contract.BytesDigest([]byte(data))
+	}
+	rc := contract.ReadContext{
+		Step:   step.Name,
+		Tool:   step.Ref,
+		Digest: finalDigest,
+		Data:   data,
+	}
+	ev := contract.ReadEvidenceRecord{
+		Step:        step.Name,
+		Tool:        step.Ref,
+		ToolAdapter: step.ToolAdapter,
+		ToolGrant:   step.ToolGrant,
+		Digest:      finalDigest,
+		Summary:     summary,
+		SourceURI:   res.SourceURI,
+		Bytes:       len(data),
+		Truncated:   res.Truncated || dataTrunc || sumTrunc,
+	}
+	return rc, ev, nil
+}
+
+func newPolicyDecisionRecord(attempt int, stage string, in contract.Input, p contract.Proposal, approved bool, gate contract.GateResult) contract.PolicyDecisionRecord {
+	paths := make([]string, len(p.Files))
+	copy(paths, p.Files)
+	return contract.PolicyDecisionRecord{
+		Attempt:      attempt,
+		Stage:        stage,
+		PolicyDigest: gate.PolicyDigest,
+		Request: contract.PolicyEvalRequest{
+			Principal:        in.Principal,
+			Action:           "apply",
+			ResourceKind:     in.ResourceKind,
+			Resource:         in.Resource,
+			Environment:      in.Environment,
+			Risk:             in.Risk,
+			Approved:         approved,
+			ProposalComplete: p.Complete,
+			FilesChanged:     len(p.Files),
+			ChangedPaths:     paths,
+		},
+		Decision:           gate.Decision,
+		Reasons:            gate.Reasons,
+		MatchedPolicies:    gate.MatchedPolicies,
+		EvalDurationMicros: gate.EvalDurationMicros,
+	}
+}
+
+func formatGateRecord(label string, gate contract.GateResult) string {
+	if len(gate.Reasons) == 0 {
+		return fmt.Sprintf("%s=%s", label, gate.Decision)
+	}
+	return fmt.Sprintf("%s=%s reasons=[%s]", label, gate.Decision, strings.Join(gate.Reasons, "; "))
 }
