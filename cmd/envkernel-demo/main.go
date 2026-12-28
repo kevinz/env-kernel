@@ -39,7 +39,7 @@ func main() {
 	case "start":
 		fs := flag.NewFlagSet("start", flag.ExitOnError)
 		id := fs.String("id", "", "pathrun id")
-		targetDir := fs.String("target-dir", "", "target directory forwarded to tool adapter params")
+		targetDir := fs.String("target-dir", "", "target directory passed in toolConfig.targetDir")
 		toolQueue := fs.String("tool-queue", "", "tool adapter Temporal task queue")
 		principal := fs.String("principal", "", "Cedar principal identity (e.g. namespace/agent)")
 		resource := fs.String("resource", "", "Cedar resource name")
@@ -69,7 +69,7 @@ func main() {
 			Resource:               *resource,
 			ResourceKind:           *resourceKind,
 			ToolTaskQueue:          *toolQueue,
-			Params:                 map[string]string{"targetDir": *targetDir},
+			ToolConfig:             map[string]string{"targetDir": *targetDir},
 			ProposalTarget:         *proposalTarget,
 			ProposalContent:        *proposalContent,
 			ProposalSummary:        *proposalSummary,
@@ -89,9 +89,25 @@ func main() {
 		fs := flag.NewFlagSet("approve", flag.ExitOnError)
 		id := fs.String("id", "", "pathrun id")
 		by := fs.String("by", "ben", "approver")
+		proposalDigest := fs.String("digest", "", "proposal digest (queried from workflow if omitted)")
 		_ = fs.Parse(os.Args[2:])
+		digestVal := *proposalDigest
+		if digestVal == "" {
+			resp, err := c.QueryWorkflow(ctx, "pathrun-"+*id, "", contract.StatusQuery)
+			if err != nil {
+				fatal(err)
+			}
+			var st contract.State
+			if err := resp.Get(&st); err != nil {
+				fatal(err)
+			}
+			if st.ProposalDigest == "" {
+				fatal(fmt.Errorf("workflow pathrun-%s has empty proposalDigest", *id))
+			}
+			digestVal = st.ProposalDigest
+		}
 		if err := c.SignalWorkflow(ctx, "pathrun-"+*id, "", contract.ApprovalSignal,
-			contract.Approval{Approved: true, By: *by, Reason: "demo approval"}); err != nil {
+			contract.Approval{Approved: true, By: *by, Reason: "demo approval", ProposalDigest: digestVal}); err != nil {
 			fatal(err)
 		}
 		fmt.Println("approval signal sent")

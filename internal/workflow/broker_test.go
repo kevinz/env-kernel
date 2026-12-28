@@ -89,8 +89,8 @@ func runBrokerWorkflow(t *testing.T, in contract.Input, brokered contract.ToolAd
 	env.RegisterActivityWithOptions(brokered.Verify, activity.RegisterOptions{Name: contract.ActivityVerify})
 
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
-	}, 0)
+		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+	}, time.Second)
 
 	env.ExecuteWorkflow(PathRunWorkflow, in)
 	if !env.IsWorkflowCompleted() {

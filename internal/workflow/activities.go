@@ -44,15 +44,16 @@ func (Activities) MockAgentProposal(ctx context.Context, in contract.Input, atte
 		if summary == "" {
 			summary = "incomplete proposal missing desired content"
 		}
-		return contract.Proposal{
+		p := contract.Proposal{
 			Attempt:  attempt,
 			Complete: false,
 			Files:    files,
 			Target:   in.ProposalTarget,
 			Summary:  summary,
-			Digest:   digest(summary),
 			Source:   "mock",
-		}, nil
+		}
+		p.Digest = contract.ProposalDigest(in, p)
+		return p, nil
 	}
 	p := contract.Proposal{
 		Attempt:  attempt,
@@ -63,7 +64,7 @@ func (Activities) MockAgentProposal(ctx context.Context, in contract.Input, atte
 		Summary:  in.ProposalSummary,
 		Source:   "mock",
 	}
-	p.Digest = digest(p.Target + p.Content)
+	p.Digest = contract.ProposalDigest(in, p)
 	return p, nil
 }
 

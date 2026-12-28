@@ -4,12 +4,73 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 
 	"envkernel.io/kernel/api/v1alpha1"
 	"envkernel.io/kernel/internal/cedarpolicy"
 )
 
 var ErrImmutableSpec = errors.New("PathRun spec is immutable after creation")
+
+// platformReservedInputKeys is the single source of truth for keys managed by
+// the control plane (AgentDefinition, GoldenPath annotations, ToolAdapter,
+// ToolGrant, CredentialBroker, compiled policy, and controller config).
+// config/admission/pathrun-policy.yaml must mirror this list.
+var platformReservedInputKeys = []string{
+	"agentProvider",
+	"modelEndpoint",
+	"model",
+	"promptSystem",
+	"promptUser",
+	"promptContextFile",
+	"validatorTarget",
+	"validatorContains",
+	"evidenceDir",
+	"tool",
+	"toolTaskQueue",
+	"toolGrant",
+	"credentialBroker",
+	"credentialRef",
+	"credentialScopes",
+	"credentialMaxTTL",
+	"credentialSecret",
+	"brokerRef",
+	"compiledPolicy",
+	"lockedPolicyDigest",
+	"baselinePolicyDigest",
+	"policySources",
+	"contextContent",
+	"targetDir",
+	"proposalTarget",
+	"proposalFiles",
+	"proposalContent",
+	"proposalSummary",
+	"proposalIncompleteSummary",
+	"mockIncompleteAttempts",
+}
+
+var platformReservedInputKeySet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(platformReservedInputKeys))
+	for _, k := range platformReservedInputKeys {
+		m[k] = struct{}{}
+	}
+	return m
+}()
+
+func isPlatformReservedInputKey(k string) bool {
+	_, ok := platformReservedInputKeySet[k]
+	return ok
+}
+
+// isScrubbedParamKey covers both hard-rejected platform keys and adapter
+// configuration keys (verifyThreshold, verify.*, metrics.*) stripped from
+// contract.Input.Params as defense in depth.
+func isScrubbedParamKey(k string) bool {
+	return isPlatformReservedInputKey(k) ||
+		k == "verifyThreshold" ||
+		strings.HasPrefix(k, "verify.") ||
+		strings.HasPrefix(k, "metrics.")
+}
 
 func ValidatePathRunSpec(spec v1alpha1.PathRunSpec) error {
 	if spec.GoldenPathRef.Name == "" {
@@ -23,6 +84,14 @@ func ValidatePathRunSpec(spec v1alpha1.PathRunSpec) error {
 	}
 	if spec.DedupeKey == "" {
 		return errors.New("dedupeKey is required")
+	}
+	// Reject platform-managed keys by presence regardless of value so
+	// submitters cannot override routing, agent body, prompt, validator,
+	// evidence location, credential, or policy settings.
+	for _, k := range platformReservedInputKeys {
+		if _, exists := spec.Inputs[k]; exists {
+			return fmt.Errorf("inputs.%s is platform-managed and cannot be set in PathRun.spec.inputs", k)
+		}
 	}
 	// spec.pinned is deprecated and ignored (ADR-0005 C2): digests are
 	// computed and locked by the controller into status.pinned, so a
@@ -51,9 +120,13 @@ func ReconcileMock(spec v1alpha1.PathRunSpec, status v1alpha1.PathRunStatus, ris
 		return status, cedarpolicy.Result{}, fmt.Errorf("PathRun is terminal: %s", status.Phase)
 	}
 	if spec.Suspended {
-		status.Phase = v1alpha1.PathRunPending
-		status.CurrentStep = "Suspended"
-		return status, cedarpolicy.Result{}, nil
+		if status.WorkflowID == "" {
+			status.Phase = v1alpha1.PathRunPending
+			status.CurrentStep = "Suspended"
+			return status, cedarpolicy.Result{}, nil
+		}
+		// Option A: spec.suspended only pauses a PathRun before execution starts.
+		// Once started, ignore suspended and continue normal progression.
 	}
 	if status.Phase == "" || status.Phase == v1alpha1.PathRunPending {
 		status.Phase = v1alpha1.PathRunRunning

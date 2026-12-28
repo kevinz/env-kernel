@@ -3,6 +3,8 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	temporalclient "go.temporal.io/sdk/client"
@@ -16,6 +18,17 @@ import (
 
 	"envkernel.io/kernel/api/v1alpha1"
 	"envkernel.io/kernel/internal/cedarpolicy"
+	"envkernel.io/kernel/pkg/contract"
+)
+
+const (
+	submittedByAnnotation                    = "envkernel.io/submitted-by"
+	mockProposalTargetAnnotation             = "envkernel.io/mock-proposal-target"
+	mockProposalFilesAnnotation              = "envkernel.io/mock-proposal-files"
+	mockProposalContentAnnotation            = "envkernel.io/mock-proposal-content"
+	mockProposalSummaryAnnotation            = "envkernel.io/mock-proposal-summary"
+	mockProposalIncompleteAttemptsAnnotation = "envkernel.io/mock-proposal-incomplete-attempts"
+	mockProposalIncompleteSummaryAnnotation  = "envkernel.io/mock-proposal-incomplete-summary"
 )
 
 // ExecutionDriver advances a validated PathRun once its GoldenPath and
@@ -35,6 +48,10 @@ type PathRunReconciler struct {
 	EvidenceDir string
 	// Now, when non-nil, overrides time.Now for deterministic grant-expiry checks.
 	Now func() time.Time
+	// AllowMissingSubmittedByForTests allows requestedBy to fall back to the
+	// AgentDefinition ServiceAccount username when envkernel.io/submitted-by
+	// is missing. For unit tests only — NEVER enable in production.
+	AllowMissingSubmittedByForTests bool
 }
 
 func (r *PathRunReconciler) executionDriver() ExecutionDriver {
@@ -59,9 +76,22 @@ func (r *PathRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return r.failPathRun(ctx, &run, "Validation", "InvalidSpec", err.Error())
 	}
 	if run.Spec.Suspended {
-		run.Status.Phase = v1alpha1.PathRunPending
-		run.Status.CurrentStep = "Suspended"
-		return r.updatePathRunStatus(ctx, &run, 0)
+		if run.Status.WorkflowID == "" {
+			run.Status.Phase = v1alpha1.PathRunPending
+			run.Status.CurrentStep = "Suspended"
+			return r.updatePathRunStatus(ctx, &run, 0)
+		}
+		// Option A: spec.suspended only applies before workflow start (Pending).
+		// Do not cancel or terminate an already-started workflow; record the
+		// rejection and continue normal driver reconciliation.
+		log.FromContext(ctx).Info("ignoring spec.suspended on already-started PathRun; continuing execution",
+			"pathrun", run.Name, "workflowID", run.Status.WorkflowID, "phase", run.Status.Phase)
+		setCondition(&run, v1alpha1.Condition{
+			Type:    "SuspendRejected",
+			Status:  "True",
+			Reason:  "AlreadyStarted",
+			Message: "spec.suspended only applies while PathRun is Pending before workflow start; continuing execution",
+		})
 	}
 
 	// Preserve strict pinning for already-started Temporal workflows and
@@ -170,6 +200,14 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 		}
 		switch approval.Spec.Decision {
 		case v1alpha1.ApprovalApproved:
+			wantDigest, err := r.mockProposalDigestForRun(ctx, run, resolved)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if approval.Spec.ProposalDigest == "" || approval.Spec.ProposalDigest != wantDigest {
+				return r.failPathRun(ctx, run, "ApprovalDigestCheck", "ApprovalDigestMismatch",
+					fmt.Sprintf("approval digest mismatch: got %q want %q", approval.Spec.ProposalDigest, wantDigest))
+			}
 			if err := r.verifyToolGrantAlive(ctx, run); err != nil {
 				var revokedErr *grantRevokedError
 				if errors.As(err, &revokedErr) {
@@ -255,7 +293,11 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 			return ctrl.Result{}, err
 		}
 	case cedarpolicy.RequireApproval:
-		approval, err := r.ensureApproval(ctx, run)
+		digest, err := r.mockProposalDigestForRun(ctx, run, resolved)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		approval, err := r.ensureApproval(ctx, run, digest, resolved.Agent.Spec.ServiceAccount)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -272,7 +314,94 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 	return r.updatePathRunStatus(ctx, run, 0)
 }
 
-func (r *PathRunReconciler) ensureApproval(ctx context.Context, run *v1alpha1.PathRun) (*v1alpha1.Approval, error) {
+// mockProposalDigest computes the canonical proposal digest for the mock body
+// using the exact same contract.ProposalDigest operator and GoldenPath
+// annotation defaults as the mock workflow activity (Files defaults to
+// [target] when omitted).
+func mockProposalDigest(path *v1alpha1.GoldenPath, tool, toolAdapter string) string {
+	var ann map[string]string
+	if path != nil {
+		ann = path.Annotations
+	}
+	target := ann[mockProposalTargetAnnotation]
+	files := splitProposalFiles(ann[mockProposalFilesAnnotation])
+	if len(files) == 0 && target != "" {
+		files = []string{target}
+	}
+	in := contract.Input{
+		Tool:        tool,
+		ToolAdapter: toolAdapter,
+	}
+	p := contract.Proposal{
+		Target:  target,
+		Files:   files,
+		Content: ann[mockProposalContentAnnotation],
+		Summary: ann[mockProposalSummaryAnnotation],
+	}
+	return contract.ProposalDigest(in, p)
+}
+
+func (r *PathRunReconciler) mockProposalDigestForRun(ctx context.Context, run *v1alpha1.PathRun, resolved *resolvedRefs) (string, error) {
+	adapterName := ""
+	if run.Status.ToolAdapterRef != nil {
+		adapterName = run.Status.ToolAdapterRef.Name
+	}
+	if resolved != nil {
+		if resolved.Adapter != nil {
+			adapterName = resolved.Adapter.Name
+		}
+		return mockProposalDigest(resolved.Path, resolved.Tool, adapterName), nil
+	}
+	var path v1alpha1.GoldenPath
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.GoldenPathRef.Name}, &path); err != nil {
+		return "", err
+	}
+	tool := ""
+	for _, step := range path.Spec.Steps {
+		if step.Type == v1alpha1.StepTool {
+			tool = step.Ref
+			break
+		}
+	}
+	return mockProposalDigest(&path, tool, adapterName), nil
+}
+
+// requestedBy returns the authenticated submitter identity recorded in
+// envkernel.io/submitted-by. Missing/empty annotations fail closed unless
+// AllowMissingSubmittedByForTests is explicitly enabled for unit tests.
+func (r *PathRunReconciler) requestedBy(run *v1alpha1.PathRun, agentSA string) (string, error) {
+	if v := strings.TrimSpace(run.Annotations[submittedByAnnotation]); v != "" {
+		return v, nil
+	}
+	if !r.AllowMissingSubmittedByForTests {
+		return "", fmt.Errorf("cannot create approval for PathRun %s/%s: required annotation %q is missing or empty",
+			run.Namespace, run.Name, submittedByAnnotation)
+	}
+	sa := strings.TrimSpace(agentSA)
+	if sa == "" {
+		sa = run.Spec.AgentRef.Name
+	}
+	return fmt.Sprintf("system:serviceaccount:%s:%s", run.Namespace, sa), nil
+}
+
+func (r *PathRunReconciler) lookupAgentServiceAccount(ctx context.Context, run *v1alpha1.PathRun) string {
+	var agent v1alpha1.AgentDefinition
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.AgentRef.Name}, &agent); err == nil {
+		if sa := strings.TrimSpace(agent.Spec.ServiceAccount); sa != "" {
+			return sa
+		}
+	}
+	return run.Spec.AgentRef.Name
+}
+
+func (r *PathRunReconciler) ensureApproval(ctx context.Context, run *v1alpha1.PathRun, proposalDigest, agentSA string) (*v1alpha1.Approval, error) {
+	if strings.TrimSpace(proposalDigest) == "" {
+		return nil, fmt.Errorf("cannot create approval for PathRun %s/%s: proposalDigest is empty", run.Namespace, run.Name)
+	}
+	reqBy, err := r.requestedBy(run, agentSA)
+	if err != nil {
+		return nil, err
+	}
 	approval := &v1alpha1.Approval{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      run.Name + "-approval",
@@ -289,17 +418,28 @@ func (r *PathRunReconciler) ensureApproval(ctx context.Context, run *v1alpha1.Pa
 		Spec: v1alpha1.ApprovalSpec{
 			PathRunRef:     v1alpha1.ResourceRef{Kind: "PathRun", Name: run.Name, Namespace: run.Namespace, UID: string(run.UID)},
 			Step:           "Approval",
-			ProposalDigest: lockedGoldenPathDigest(run),
-			RequestedBy:    run.Spec.AgentRef.Name,
+			ProposalDigest: proposalDigest,
+			RequestedBy:    reqBy,
 			Decision:       v1alpha1.ApprovalPending,
 		},
 	}
-	if err := r.Create(ctx, approval); err != nil && !kerrors.IsAlreadyExists(err) {
+	created := true
+	if err := r.Create(ctx, approval); err != nil {
+		if !kerrors.IsAlreadyExists(err) {
+			return nil, err
+		}
+		created = false
+	}
+	// Cache may lag right after Create; ignore NotFound only when we just created it.
+	if err := r.Get(ctx, types.NamespacedName{Namespace: approval.Namespace, Name: approval.Name}, approval); err != nil {
+		if created && kerrors.IsNotFound(err) {
+			return approval, nil
+		}
 		return nil, err
 	}
-	// Cache may lag right after Create; ignore only NotFound.
-	if err := r.Get(ctx, types.NamespacedName{Namespace: approval.Namespace, Name: approval.Name}, approval); err != nil && !kerrors.IsNotFound(err) {
-		return nil, err
+	if approval.Spec.ProposalDigest != proposalDigest {
+		return nil, fmt.Errorf("existing approval %s/%s proposalDigest %q does not match expected %q",
+			approval.Namespace, approval.Name, approval.Spec.ProposalDigest, proposalDigest)
 	}
 	return approval, nil
 }
@@ -338,12 +478,3 @@ func (r *PathRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 func boolPtr(v bool) *bool { return &v }
-
-// lockedGoldenPathDigest returns the control-plane-locked GoldenPath digest
-// (empty until lockDigests has run).
-func lockedGoldenPathDigest(run *v1alpha1.PathRun) string {
-	if run.Status.Pinned == nil {
-		return ""
-	}
-	return run.Status.Pinned.GoldenPathDigest
-}

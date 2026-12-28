@@ -7,12 +7,35 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 
 	"envkernel.io/kernel/pkg/contract"
 )
+
+func signalApprovalWithQueriedDigest(t *testing.T, env *testsuite.TestWorkflowEnvironment, by, reason string) {
+	t.Helper()
+	val, err := env.QueryWorkflow(contract.StatusQuery)
+	if err != nil {
+		t.Fatalf("query status before approval signal: %v", err)
+	}
+	var st contract.State
+	if err := val.Get(&st); err != nil {
+		t.Fatalf("decode status query result: %v", err)
+	}
+	if st.ProposalDigest == "" {
+		t.Fatalf("expected non-empty ProposalDigest in WaitingApproval state: %+v", st)
+	}
+	env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{
+		Approved:       true,
+		By:             by,
+		Reason:         reason,
+		ProposalDigest: st.ProposalDigest,
+	})
+}
 
 // Extension Golden Paths supply the structured proposal via the context
 // bundle; the mock body relays it without kernel domain knowledge.
@@ -130,8 +153,8 @@ func TestPathRunWorkflowDispatchesGenericApplyAndVerify(t *testing.T) {
 	}, activity.RegisterOptions{Name: contract.ActivityVerify})
 
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
-	}, 0)
+		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+	}, time.Second)
 
 	in := contract.Input{
 		PathRunID:       "wf-1",
@@ -266,8 +289,8 @@ func TestPathRunWorkflowVerifyFailedDispatchesCompensateWhenDeclared(t *testing.
 	}, activity.RegisterOptions{Name: contract.ActivityCompensate})
 
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
-	}, 0)
+		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+	}, time.Second)
 
 	in := contract.Input{
 		PathRunID:          "wf-comp-ok",
@@ -344,8 +367,8 @@ func TestPathRunWorkflowVerifyFailedSkipsCompensateWhenNotDeclared(t *testing.T)
 	}, activity.RegisterOptions{Name: contract.ActivityCompensate})
 
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
-	}, 0)
+		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+	}, time.Second)
 
 	in := contract.Input{
 		PathRunID:          "wf-comp-skip",
@@ -406,8 +429,8 @@ func TestPathRunWorkflowVerifyFailedCompensateErrorStillSealsFailed(t *testing.T
 	}, activity.RegisterOptions{Name: contract.ActivityCompensate})
 
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
-	}, 0)
+		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+	}, time.Second)
 
 	in := contract.Input{
 		PathRunID:          "wf-comp-err",
@@ -468,8 +491,8 @@ func TestPathRunWorkflowRecordsToolGrantInSealedEvidence(t *testing.T) {
 	}, activity.RegisterOptions{Name: contract.ActivityVerify})
 
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
-	}, 0)
+		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+	}, time.Second)
 
 	in := contract.Input{
 		PathRunID:              "wf-grant-evidence",
@@ -521,5 +544,238 @@ func TestPathRunWorkflowRecordsToolGrantInSealedEvidence(t *testing.T) {
 	}
 	if doc["lockedGoldenPathDigest"] != "sha256:gp-locked" {
 		t.Fatalf("expected lockedGoldenPathDigest in sealed evidence, got %v", doc["lockedGoldenPathDigest"])
+	}
+}
+
+func TestPathRunWorkflowApprovalDigestMismatchDenied(t *testing.T) {
+	cases := []struct {
+		name           string
+		digestMode     string
+		wantPhase      string
+		wantApply      bool
+		wantHistorySub string
+	}{
+		{name: "wrong digest", digestMode: "wrong", wantPhase: "Denied", wantApply: false, wantHistorySub: "approval digest mismatch"},
+		{name: "empty digest", digestMode: "empty", wantPhase: "Denied", wantApply: false, wantHistorySub: "approval digest mismatch"},
+		{name: "matching digest", digestMode: "match", wantPhase: "Succeeded", wantApply: true, wantHistorySub: "approved by approver"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestWorkflowEnvironment()
+			env.RegisterWorkflow(PathRunWorkflow)
+
+			act := &Activities{}
+			env.RegisterActivity(act.AgentProposal)
+			env.RegisterActivity(act.CedarEvaluate)
+			env.RegisterActivity(act.WriteEvidence)
+
+			applyCalled := false
+			env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
+				applyCalled = true
+				return contract.ApplyResult{Revision: "rev-ok", Operation: in.PathRunID + ":" + p.Digest}, nil
+			}, activity.RegisterOptions{Name: contract.ActivityApply})
+			env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult) (contract.VerifyResult, error) {
+				return contract.VerifyResult{OK: true, Detail: "verified"}, nil
+			}, activity.RegisterOptions{Name: contract.ActivityVerify})
+
+			var queriedDigest string
+			env.RegisterDelayedCallback(func() {
+				val, err := env.QueryWorkflow(contract.StatusQuery)
+				if err != nil {
+					t.Fatalf("query status: %v", err)
+				}
+				var st contract.State
+				if err := val.Get(&st); err != nil {
+					t.Fatalf("decode state: %v", err)
+				}
+				queriedDigest = st.ProposalDigest
+				sigDigest := ""
+				switch tc.digestMode {
+				case "wrong":
+					sigDigest = "sha256:stale-wrong-digest"
+				case "empty":
+					sigDigest = ""
+				case "match":
+					sigDigest = st.ProposalDigest
+				}
+				env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{
+					Approved:       true,
+					By:             "approver",
+					Reason:         "ok",
+					ProposalDigest: sigDigest,
+				})
+			}, time.Second)
+
+			in := contract.Input{
+				PathRunID:       "wf-digest-" + tc.digestMode,
+				EvidenceDir:     t.TempDir(),
+				Environment:     "prod",
+				Risk:            "High",
+				AgentProvider:   "mock",
+				Principal:       "analytics-prod/data-agent",
+				Resource:        "orders-daily",
+				ResourceKind:    "Dataset",
+				Tool:            "dataset-correction",
+				ProposalTarget:  "data/orders_daily.csv",
+				ProposalContent: "date,orders\n2026-12-28,10\n",
+				ProposalSummary: "digest check",
+			}
+			env.ExecuteWorkflow(PathRunWorkflow, in)
+			if !env.IsWorkflowCompleted() {
+				t.Fatal("workflow did not complete")
+			}
+			if err := env.GetWorkflowError(); err != nil {
+				t.Fatalf("workflow error: %v", err)
+			}
+			if queriedDigest == "" {
+				t.Fatal("expected WaitingApproval status query to expose non-empty ProposalDigest")
+			}
+			var out contract.Output
+			if err := env.GetWorkflowResult(&out); err != nil {
+				t.Fatalf("workflow result error: %v", err)
+			}
+			if out.Phase != tc.wantPhase {
+				t.Fatalf("got phase=%s want %s (history=%v)", out.Phase, tc.wantPhase, out.History)
+			}
+			if applyCalled != tc.wantApply {
+				t.Fatalf("got applyCalled=%v want %v", applyCalled, tc.wantApply)
+			}
+			joined := strings.Join(out.History, "\n")
+			if !strings.Contains(joined, tc.wantHistorySub) {
+				t.Fatalf("expected history containing %q, got:\n%s", tc.wantHistorySub, joined)
+			}
+		})
+	}
+}
+
+func TestPathRunWorkflowCancelledWhileWaitingApproval(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(PathRunWorkflow)
+
+	act := &Activities{}
+	env.RegisterActivity(act.AgentProposal)
+	env.RegisterActivity(act.CedarEvaluate)
+	env.RegisterActivity(act.WriteEvidence)
+
+	applyCalled := false
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
+		applyCalled = true
+		return contract.ApplyResult{Revision: "should-not-run"}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityApply})
+
+	env.RegisterDelayedCallback(func() {
+		val, err := env.QueryWorkflow(contract.StatusQuery)
+		if err != nil {
+			t.Fatalf("query status before cancel: %v", err)
+		}
+		var st contract.State
+		if err := val.Get(&st); err != nil {
+			t.Fatalf("decode state before cancel: %v", err)
+		}
+		if st.Phase != "WaitingApproval" {
+			t.Fatalf("expected WaitingApproval before cancel, got %+v", st)
+		}
+		env.CancelWorkflow()
+	}, time.Second)
+
+	in := contract.Input{
+		PathRunID:       "wf-cancel-wait",
+		EvidenceDir:     t.TempDir(),
+		Environment:     "prod",
+		Risk:            "High",
+		AgentProvider:   "mock",
+		Principal:       "analytics-prod/data-agent",
+		Resource:        "orders-daily",
+		ResourceKind:    "Dataset",
+		Tool:            "dataset-correction",
+		ProposalTarget:  "data/orders_daily.csv",
+		ProposalContent: "date,orders\n2026-12-28,10\n",
+		ProposalSummary: "cancel check",
+	}
+	env.ExecuteWorkflow(PathRunWorkflow, in)
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete after cancel")
+	}
+	err := env.GetWorkflowError()
+	if err == nil || !temporal.IsCanceledError(err) {
+		t.Fatalf("expected Temporal canceled error, got %v", err)
+	}
+	if applyCalled {
+		t.Fatal("Apply must not be called when workflow is cancelled while waiting approval")
+	}
+}
+
+func TestPathRunWorkflowPreApplyProposalDigestTamperDenied(t *testing.T) {
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(PathRunWorkflow)
+
+	act := &Activities{}
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, attempt int, feedback string) (contract.Proposal, error) {
+		p, err := act.AgentProposal(ctx, in, attempt, feedback)
+		if err != nil {
+			return p, err
+		}
+		// Simulate tampered digest carried through both Proposal and Approval signal.
+		p.Digest = "sha256:tampered-does-not-match-content"
+		return p, nil
+	}, activity.RegisterOptions{Name: "AgentProposal"})
+	env.RegisterActivity(act.CedarEvaluate)
+	env.RegisterActivity(act.WriteEvidence)
+
+	applyCalls := 0
+	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
+		applyCalls++
+		return contract.ApplyResult{Revision: "should-not-apply"}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityApply})
+
+	env.RegisterDelayedCallback(func() {
+		signalApprovalWithQueriedDigest(t, env, "approver", "ok")
+	}, time.Second)
+
+	in := contract.Input{
+		PathRunID:       "wf-tampered-digest",
+		EvidenceDir:     t.TempDir(),
+		Environment:     "prod",
+		Risk:            "High",
+		AgentProvider:   "mock",
+		Principal:       "analytics-prod/data-agent",
+		Resource:        "orders-daily",
+		ResourceKind:    "Dataset",
+		Tool:            "dataset-correction",
+		ToolAdapter:     "dataset-correction",
+		ProposalTarget:  "data/orders_daily.csv",
+		ProposalContent: "date,orders\n2026-12-28,10\n",
+		ProposalSummary: "tamper check",
+	}
+	env.ExecuteWorkflow(PathRunWorkflow, in)
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var out contract.Output
+	if err := env.GetWorkflowResult(&out); err != nil {
+		t.Fatalf("workflow result error: %v", err)
+	}
+	if out.Phase != "Denied" {
+		t.Fatalf("expected Denied on pre-Apply digest mismatch, got %s (history=%v)", out.Phase, out.History)
+	}
+	if applyCalls != 0 {
+		t.Fatalf("expected Apply call count 0, got %d", applyCalls)
+	}
+	joined := strings.Join(out.History, "\n")
+	if !strings.Contains(joined, "proposal digest mismatch before apply") {
+		t.Fatalf("expected pre-Apply mismatch in history, got:\n%s", joined)
+	}
+	evBytes, err := os.ReadFile(out.Evidence)
+	if err != nil {
+		t.Fatalf("read sealed evidence: %v", err)
+	}
+	if !strings.Contains(string(evBytes), "proposal digest mismatch before apply") {
+		t.Fatalf("expected pre-Apply mismatch in evidence, got:\n%s", evBytes)
 	}
 }

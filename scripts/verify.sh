@@ -3,7 +3,7 @@
 #
 #   make verify        # or ./scripts/verify.sh
 #
-# Steps: go vet/test (root module + dataset + gate-prometheus extensions) ->
+# Steps: go vet/test (root module + dataset + gate-prometheus + broker-fake extensions) ->
 # make demo (five scenes) -> dataset run.sh -> gate-prometheus run.sh.
 # Every step is reported in a summary; any failure exits non-zero.
 # If a fast check fails, the cluster steps are skipped (they would only
@@ -39,6 +39,8 @@ run_step "go vet (dataset)"         bash -c "cd examples/env-kernel-dataset && \
 run_step "go test (dataset)"        bash -c "cd examples/env-kernel-dataset && \"$GO\" test ./..."
 run_step "go vet (gate-prometheus)" bash -c "cd examples/env-kernel-gate-prometheus && \"$GO\" vet ./..."
 run_step "go test (gate-prometheus)" bash -c "cd examples/env-kernel-gate-prometheus && \"$GO\" test ./..."
+run_step "go vet (broker-fake)"     bash -c "cd examples/env-kernel-broker-fake && \"$GO\" vet ./..."
+run_step "go test (broker-fake)"    bash -c "cd examples/env-kernel-broker-fake && \"$GO\" test ./..."
 
 if any_fail; then
   skip_step "make demo (five scenes)"

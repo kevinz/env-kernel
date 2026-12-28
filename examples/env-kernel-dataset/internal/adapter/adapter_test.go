@@ -44,7 +44,7 @@ func TestApplyIdempotentAndVerified(t *testing.T) {
 	run("add", "-A")
 	run("-c", "user.name=demo", "-c", "user.email=demo@envkernel.io", "commit", "-m", "bad duplicated row")
 
-	in := contract.Input{PathRunID: "test-dataset-1", Params: map[string]string{"targetDir": repo}, Tool: "dataset-correction"}
+	in := contract.Input{PathRunID: "test-dataset-1", ToolConfig: map[string]string{"targetDir": repo}, Tool: "dataset-correction"}
 	p := contract.Proposal{Complete: true, Files: []string{"data/orders_daily.csv"},
 		Target: "data/orders_daily.csv", Content: corrected, Summary: "dedupe 2026-12-17", Digest: "sha256:test"}
 	act := Activities{}

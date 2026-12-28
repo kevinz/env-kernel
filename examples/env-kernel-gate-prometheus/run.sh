@@ -101,6 +101,10 @@ if [ "$agent_approve" != "no" ] || [ "$agent_secrets" != "no" ] || [ "$agent_ada
   die "sre-agent RBAC check failed"
 fi
 
+SUBMITTER="$(k auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null || true)"
+[ -n "$SUBMITTER" ] || SUBMITTER="kubernetes-admin"
+info "submitter identity (envkernel.io/submitted-by): $SUBMITTER"
+
 adm_out=""
 adm_rc=0
 adm_out="$(k create --dry-run=server -f - 2>&1 <<EOF
@@ -109,6 +113,8 @@ kind: PathRun
 metadata:
   name: malformed-admission-check
   namespace: $NS
+  annotations:
+    envkernel.io/submitted-by: "$SUBMITTER"
 spec:
   goldenPathRef: {kind: GoldenPath, name: ""}
   agentRef: {kind: AgentDefinition, name: sre-agent}
@@ -132,6 +138,8 @@ kind: PathRun
 metadata:
   name: routing-override-check
   namespace: $NS
+  annotations:
+    envkernel.io/submitted-by: "$SUBMITTER"
 spec:
   goldenPathRef: {kind: GoldenPath, name: config-rollback-metrics}
   agentRef: {kind: AgentDefinition, name: sre-agent}
@@ -205,20 +213,14 @@ metadata:
   name: $name
   namespace: $NS
   labels: {app.kubernetes.io/part-of: env-kernel-gate-prometheus}
+  annotations:
+    envkernel.io/submitted-by: "$SUBMITTER"
 spec:
   goldenPathRef: {kind: GoldenPath, name: config-rollback-metrics}
   agentRef: {kind: AgentDefinition, name: sre-agent}
   targetRef: {kind: ResourceBinding, name: payment-config}
   dedupeKey: "demo:$name"
   inputs:
-    targetDir: "$REPO_PATH"
-    evidenceDir: "/data/evidence"
-    proposalTarget: "config/payment.yaml"
-    proposalSummary: "roll back payment config to stable"
-    proposalContent: |
-      timeout_ms: 3000
-      retries: 2
-      feature_flag: stable
     verifyThreshold: "999"
     verify.threshold: "999"
     verify.comparator: ">="

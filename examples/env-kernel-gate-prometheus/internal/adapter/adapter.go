@@ -56,12 +56,12 @@ func git(ctx context.Context, repo string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
-// Apply writes p.Content to p.Target inside params.targetDir and commits it.
+// Apply writes p.Content to p.Target inside ToolConfig["targetDir"] and commits it.
 // Idempotent by operation ID (PathRunID + proposal digest).
 func (Activities) Apply(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
-	targetDir := in.Params["targetDir"]
+	targetDir := in.ToolConfig["targetDir"]
 	if targetDir == "" {
-		return contract.ApplyResult{}, fmt.Errorf("params.targetDir is required")
+		return contract.ApplyResult{}, fmt.Errorf("toolConfig.targetDir is required")
 	}
 	operation := in.PathRunID + ":" + p.Digest
 	if _, err := os.Stat(filepath.Join(targetDir, ".git")); err != nil {
@@ -281,11 +281,11 @@ func (a Activities) queryPrometheus(ctx context.Context, metricsURL, query strin
 func (a Activities) Verify(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult) (contract.VerifyResult, error) {
 	const fileCheckName = "target-file-and-commit"
 	const fileThreshold = "exact content + 1 operation commit"
-	targetDir := in.Params["targetDir"]
+	targetDir := in.ToolConfig["targetDir"]
 	if targetDir == "" {
 		return contract.VerifyResult{
 			OK:     false,
-			Detail: "params.targetDir is required",
+			Detail: "toolConfig.targetDir is required",
 			Checks: []contract.VerifyCheck{{Name: fileCheckName, Expression: p.Target, Observed: "missing-targetDir", Threshold: fileThreshold, Passed: false}},
 		}, nil
 	}
@@ -431,9 +431,9 @@ func (a Activities) Verify(ctx context.Context, in contract.Input, p contract.Pr
 // Compensate reverts the Apply commit and commits the revert with an
 // idempotent envkernel-compensate marker.
 func (Activities) Compensate(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult, verify contract.VerifyResult) (contract.CompensateResult, error) {
-	targetDir := in.Params["targetDir"]
+	targetDir := in.ToolConfig["targetDir"]
 	if targetDir == "" {
-		return contract.CompensateResult{OK: false, Detail: "params.targetDir is required"}, nil
+		return contract.CompensateResult{OK: false, Detail: "toolConfig.targetDir is required"}, nil
 	}
 	if apply.Revision == "" {
 		return contract.CompensateResult{OK: false, Detail: "apply.Revision is required for revert"}, nil

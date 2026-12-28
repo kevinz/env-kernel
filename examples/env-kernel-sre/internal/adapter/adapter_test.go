@@ -28,7 +28,7 @@ func TestApplyIdempotentAndVerified(t *testing.T) {
 	run("add", "-A")
 	run("-c", "user.name=demo", "-c", "user.email=demo@envkernel.io", "commit", "-m", "bad config")
 
-	in := contract.Input{PathRunID: "test-1", Params: map[string]string{"targetDir": repo}}
+	in := contract.Input{PathRunID: "test-1", ToolConfig: map[string]string{"targetDir": repo}}
 	p := contract.Proposal{Complete: true, Files: []string{"config/payment.yaml"}, Target: "config/payment.yaml", Content: "timeout_ms: 3000\n", Digest: "sha256:test"}
 	act := Activities{}
 	first, err := act.Apply(context.Background(), in, p)

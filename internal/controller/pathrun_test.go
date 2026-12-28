@@ -216,8 +216,13 @@ func TestSealEvidenceRequeuesWithoutSleepAndSealsWhenPresent(t *testing.T) {
 func TestResolveRefsFailsExplicitlyOnMissingRefs(t *testing.T) {
 	scheme := newTestScheme(t)
 	run := &v1alpha1.PathRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "analytics-prod", UID: "uid-1"},
-		Spec:       validSpec(),
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-1",
+			Namespace:   "analytics-prod",
+			UID:         "uid-1",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: validSpec(),
 	}
 	path := &v1alpha1.GoldenPath{
 		ObjectMeta: metav1.ObjectMeta{Name: "config-rollback", Namespace: "analytics-prod"},
@@ -260,6 +265,7 @@ func TestResolveRefsFailsExplicitlyOnMissingRefs(t *testing.T) {
 	binding := &v1alpha1.ResourceBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "analytics-prod"},
 		Spec: v1alpha1.ResourceBindingSpec{
+			Form:      v1alpha1.OwnershipBound,
 			TargetRef: v1alpha1.ResourceRef{Kind: "Dataset", Name: "orders-daily"},
 		},
 	}
@@ -366,6 +372,7 @@ func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
 	binding := &v1alpha1.ResourceBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "analytics-prod"},
 		Spec: v1alpha1.ResourceBindingSpec{
+			Form:      v1alpha1.OwnershipBound,
 			TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
 		},
 	}
@@ -385,8 +392,13 @@ func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
 		},
 	}
 	run := &v1alpha1.PathRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "analytics-prod", UID: "uid-1"},
-		Spec:       validSpec(),
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-1",
+			Namespace:   "analytics-prod",
+			UID:         "uid-1",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: validSpec(),
 	}
 	c := newMemClient(scheme, path, agent, binding, adapter, grant, run)
 	r := &PathRunReconciler{Client: c, Scheme: scheme}
@@ -478,6 +490,7 @@ func TestBuildWorkflowInputCopiesToolConfigAndCompensate(t *testing.T) {
 		Binding: &v1alpha1.ResourceBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "analytics-prod"},
 			Spec: v1alpha1.ResourceBindingSpec{
+				Form:      v1alpha1.OwnershipBound,
 				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
 			},
 		},

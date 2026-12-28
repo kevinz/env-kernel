@@ -140,9 +140,25 @@ func NormalizeRisk(raw string) (v1alpha1.RiskLevel, bool) {
 	}
 }
 
+// formRiskFloor maps ResourceBinding.spec.form to its mandatory minimum risk
+// tier. Missing or unknown forms fail closed.
+func formRiskFloor(form v1alpha1.OwnershipForm) (v1alpha1.RiskLevel, error) {
+	switch form {
+	case v1alpha1.OwnershipNativeOwned:
+		return "", nil
+	case v1alpha1.OwnershipBound:
+		return v1alpha1.RiskMedium, nil
+	case v1alpha1.OwnershipSharedProvider, v1alpha1.OwnershipExternalUnowned:
+		return v1alpha1.RiskHigh, nil
+	default:
+		return "", compileErr("invalid or missing ResourceBinding.spec.form %q", form)
+	}
+}
+
 // EffectiveRisk computes max(Namespace.risk, ResourceBinding.risk,
-// GoldenPath.risk, ToolAdapter.risk). Any non-empty invalid value fails closed.
-// At least one of the four sources must declare a valid risk.
+// ResourceBinding.form floor, GoldenPath.risk, ToolAdapter.risk). Any non-empty
+// invalid risk value or missing/invalid ResourceBinding.spec.form fails closed.
+// At least one risk candidate must be present.
 func EffectiveRisk(namespaceRisk string, binding *v1alpha1.ResourceBinding, path *v1alpha1.GoldenPath, adapter *v1alpha1.ToolAdapter) (v1alpha1.RiskLevel, error) {
 	type candidate struct {
 		source string
@@ -152,8 +168,20 @@ func EffectiveRisk(namespaceRisk string, binding *v1alpha1.ResourceBinding, path
 	if strings.TrimSpace(namespaceRisk) != "" {
 		cands = append(cands, candidate{"namespace label envkernel.io/risk", namespaceRisk})
 	}
-	if binding != nil && strings.TrimSpace(string(binding.Spec.Risk)) != "" {
-		cands = append(cands, candidate{"ResourceBinding.spec.risk", string(binding.Spec.Risk)})
+	if binding != nil {
+		floor, err := formRiskFloor(binding.Spec.Form)
+		if err != nil {
+			return "", err
+		}
+		if floor != "" {
+			cands = append(cands, candidate{
+				source: fmt.Sprintf("ResourceBinding.spec.form=%s risk floor", binding.Spec.Form),
+				raw:    string(floor),
+			})
+		}
+		if strings.TrimSpace(string(binding.Spec.Risk)) != "" {
+			cands = append(cands, candidate{"ResourceBinding.spec.risk", string(binding.Spec.Risk)})
+		}
 	}
 	if path != nil && strings.TrimSpace(string(path.Spec.Risk)) != "" {
 		cands = append(cands, candidate{"GoldenPath.spec.risk", string(path.Spec.Risk)})
@@ -180,6 +208,29 @@ func EffectiveRisk(namespaceRisk string, binding *v1alpha1.ResourceBinding, path
 	return best, nil
 }
 
+// validateResourceBindingForm enforces structural invariants for each
+// ResourceBinding ownership form. Missing/unknown forms fail closed.
+func validateResourceBindingForm(binding *v1alpha1.ResourceBinding) error {
+	switch binding.Spec.Form {
+	case v1alpha1.OwnershipNativeOwned, v1alpha1.OwnershipBound:
+		return nil
+	case v1alpha1.OwnershipSharedProvider:
+		if binding.Spec.ProviderRef == nil || strings.TrimSpace(binding.Spec.ProviderRef.Name) == "" {
+			return compileErr("ResourceBinding %q with form=%s requires non-empty spec.providerRef.name",
+				binding.Name, binding.Spec.Form)
+		}
+		return nil
+	case v1alpha1.OwnershipExternalUnowned:
+		if strings.TrimSpace(binding.Spec.ExternalID) == "" {
+			return compileErr("ResourceBinding %q with form=%s requires non-empty spec.externalID",
+				binding.Name, binding.Spec.Form)
+		}
+		return nil
+	default:
+		return compileErr("invalid or missing ResourceBinding.spec.form %q", binding.Spec.Form)
+	}
+}
+
 // Compile flattens control-plane declarations into a verified Cedar PolicySet
 // containing the immutable platform baseline plus forbid-only tightening rules.
 func Compile(in CompileInput) (CompiledPolicy, error) {
@@ -194,6 +245,9 @@ func Compile(in CompileInput) (CompiledPolicy, error) {
 	}
 	if in.ResourceBinding == nil {
 		return CompiledPolicy{}, compileErr("resourceBinding is required")
+	}
+	if err := validateResourceBindingForm(in.ResourceBinding); err != nil {
+		return CompiledPolicy{}, err
 	}
 
 	effectiveEnv := strings.TrimSpace(in.Environment)
@@ -280,6 +334,23 @@ func Compile(in CompileInput) (CompiledPolicy, error) {
 		fmt.Sprintf("unless {\n    context.risk == %s &&\n    context.environment == %s\n}",
 			strconv.Quote(string(effectiveRisk)), strconv.Quote(effectiveEnv)),
 	)
+
+	// Ownership form tightening: SharedProvider and ExternalUnowned always
+	// require human approval even when declared risk is Low or environment is non-prod.
+	switch in.ResourceBinding.Spec.Form {
+	case v1alpha1.OwnershipSharedProvider:
+		writeForbid(
+			"compiled:form-shared-provider-require-approval",
+			fmt.Sprintf("ResourceBinding %s has form=%s which requires human approval", in.ResourceBinding.Name, in.ResourceBinding.Spec.Form),
+			"when {\n    context.approved == false\n}",
+		)
+	case v1alpha1.OwnershipExternalUnowned:
+		writeForbid(
+			"compiled:form-external-unowned-require-approval",
+			fmt.Sprintf("ResourceBinding %s has form=%s which requires human approval", in.ResourceBinding.Name, in.ResourceBinding.Spec.Form),
+			"when {\n    context.approved == false\n}",
+		)
+	}
 
 	var grantSource *contract.PolicyGrantSource
 	if in.ToolGrant != nil {

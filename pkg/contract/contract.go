@@ -185,16 +185,18 @@ type Output struct {
 
 // Approval is the human approval signal forwarded from an Approval resource.
 type Approval struct {
-	Approved bool
-	By       string
-	Reason   string
+	Approved       bool
+	By             string
+	Reason         string
+	ProposalDigest string
 }
 
 // State is the live workflow state exposed via StatusQuery.
 type State struct {
-	Phase   string
-	Step    string
-	History []string
+	Phase          string
+	Step           string
+	ProposalDigest string
+	History        []string
 }
 
 // ToolAdapter is the contract implemented by every out-of-kernel tool

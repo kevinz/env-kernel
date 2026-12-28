@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
@@ -74,8 +75,19 @@ func TestFakeModelCorrectionLoopEndToEnd(t *testing.T) {
 	}, activity.RegisterOptions{Name: contract.ActivityVerify})
 
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
-	}, 0)
+		val, err := env.QueryWorkflow(contract.StatusQuery)
+		if err != nil {
+			t.Fatalf("query status: %v", err)
+		}
+		var st contract.State
+		if err := val.Get(&st); err != nil {
+			t.Fatalf("decode state: %v", err)
+		}
+		if st.ProposalDigest == "" {
+			t.Fatalf("expected non-empty ProposalDigest in WaitingApproval state: %+v", st)
+		}
+		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok", ProposalDigest: st.ProposalDigest})
+	}, time.Second)
 
 	in := contract.Input{
 		PathRunID:     "wf-llm-correction-fake-model",

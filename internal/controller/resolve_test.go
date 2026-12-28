@@ -49,7 +49,10 @@ func resolvedFixture() (*v1alpha1.PathRun, *resolvedRefs) {
 		},
 		Binding: &v1alpha1.ResourceBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "payment-prod"},
-			Spec:       v1alpha1.ResourceBindingSpec{TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"}},
+			Spec: v1alpha1.ResourceBindingSpec{
+				Form:      v1alpha1.OwnershipBound,
+				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
+			},
 		},
 		Adapter: &v1alpha1.ToolAdapter{
 			ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "payment-prod"},
@@ -180,7 +183,10 @@ func baseToolGrantTestObjects() []client.Object {
 		},
 		&v1alpha1.ResourceBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "payment-prod"},
-			Spec:       v1alpha1.ResourceBindingSpec{TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"}},
+			Spec: v1alpha1.ResourceBindingSpec{
+				Form:      v1alpha1.OwnershipBound,
+				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
+			},
 		},
 		&v1alpha1.ToolAdapter{
 			ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "payment-prod"},

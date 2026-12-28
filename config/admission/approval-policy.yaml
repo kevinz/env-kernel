@@ -16,6 +16,7 @@
             "v1alpha1"
           ],
           "operations": [
+            "CREATE",
             "UPDATE"
           ],
           "resources": [
@@ -26,23 +27,27 @@
     },
     "validations": [
       {
-        "expression": "has(oldObject.spec) && has(object.spec) && has(oldObject.spec.requestedBy) && has(object.spec.requestedBy) && object.spec.requestedBy == oldObject.spec.requestedBy && has(oldObject.spec.pathRunRef) && has(object.spec.pathRunRef) && object.spec.pathRunRef == oldObject.spec.pathRunRef && has(oldObject.spec.step) && has(object.spec.step) && object.spec.step == oldObject.spec.step && has(oldObject.spec.proposalDigest) && has(object.spec.proposalDigest) && object.spec.proposalDigest == oldObject.spec.proposalDigest",
+        "expression": "request.operation != 'CREATE' || (has(object.spec) && has(object.spec.decision) && object.spec.decision == 'Pending' && (!has(object.spec.decidedBy) || object.spec.decidedBy == ''))",
+        "message": "Approval must be created with decision=Pending and empty decidedBy"
+      },
+      {
+        "expression": "request.operation != 'UPDATE' || oldObject == null || (has(oldObject.spec) && has(object.spec) && has(oldObject.spec.requestedBy) && has(object.spec.requestedBy) && object.spec.requestedBy == oldObject.spec.requestedBy && has(oldObject.spec.pathRunRef) && has(object.spec.pathRunRef) && object.spec.pathRunRef == oldObject.spec.pathRunRef && has(oldObject.spec.step) && has(object.spec.step) && object.spec.step == oldObject.spec.step && has(oldObject.spec.proposalDigest) && has(object.spec.proposalDigest) && object.spec.proposalDigest == oldObject.spec.proposalDigest)",
         "message": "Approval identity fields (requestedBy, pathRunRef, step, proposalDigest) are immutable"
       },
       {
-        "expression": "!has(oldObject.spec) || !has(oldObject.spec.decision) || oldObject.spec.decision == 'Pending' || (has(object.spec) && object.spec == oldObject.spec)",
+        "expression": "request.operation != 'UPDATE' || oldObject == null || !has(oldObject.spec) || !has(oldObject.spec.decision) || oldObject.spec.decision == 'Pending' || (has(object.spec) && object.spec == oldObject.spec)",
         "message": "Approval decision can only transition from Pending; decided Approval spec is immutable"
       },
       {
-        "expression": "!(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision in ['Approved', 'Rejected']) || (has(object.spec.decidedBy) && object.spec.decidedBy != '')",
+        "expression": "request.operation != 'UPDATE' || oldObject == null || !(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision in ['Approved', 'Rejected']) || (has(object.spec.decidedBy) && object.spec.decidedBy != '')",
         "message": "decidedBy is required when approving or rejecting"
       },
       {
-        "expression": "!(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision in ['Approved', 'Rejected']) || (has(object.spec.decidedBy) && object.spec.decidedBy == request.userInfo.username)",
+        "expression": "request.operation != 'UPDATE' || oldObject == null || !(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision in ['Approved', 'Rejected']) || (has(object.spec.decidedBy) && object.spec.decidedBy == request.userInfo.username)",
         "message": "decidedBy must equal the requesting user"
       },
       {
-        "expression": "!(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision in ['Approved', 'Rejected']) || (has(object.spec.decidedBy) && has(oldObject.spec.requestedBy) && object.spec.decidedBy != oldObject.spec.requestedBy && request.userInfo.username != 'system:serviceaccount:' + object.metadata.namespace + ':' + oldObject.spec.requestedBy)",
+        "expression": "request.operation != 'UPDATE' || oldObject == null || !(has(oldObject.spec) && oldObject.spec.decision == 'Pending' && has(object.spec) && object.spec.decision in ['Approved', 'Rejected']) || (has(object.spec.decidedBy) && has(oldObject.spec.requestedBy) && object.spec.decidedBy != oldObject.spec.requestedBy && request.userInfo.username != oldObject.spec.requestedBy)",
         "message": "self-approval is forbidden: decidedBy cannot equal requestedBy"
       },
       {

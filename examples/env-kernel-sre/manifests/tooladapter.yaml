@@ -11,6 +11,8 @@ metadata:
 spec:
   tool: git-config-rollback
   taskQueue: env-kernel-tools-sre
+  config:
+    targetDir: "/data/payment-config"
   inputSchemaRef:
     repository: "git:envkernel-paths"
     revision: main

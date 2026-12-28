@@ -1,0 +1,671 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	enumspb "go.temporal.io/api/enums/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	temporalclient "go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"envkernel.io/kernel/api/v1alpha1"
+	"envkernel.io/kernel/pkg/contract"
+)
+
+type fakeEncodedValue struct {
+	converter.EncodedValue
+	data []byte
+	err  error
+}
+
+func (v fakeEncodedValue) Get(valuePtr any) error {
+	if v.err != nil {
+		return v.err
+	}
+	return json.Unmarshal(v.data, valuePtr)
+}
+
+type fakeWorkflowTemporalClient struct {
+	temporalclient.Client
+	signals   []recordedSignal
+	cancels   []string
+	starts    []string
+	getCalled bool
+	cancelErr error
+	status    enumspb.WorkflowExecutionStatus
+	statuses  []enumspb.WorkflowExecutionStatus
+	state     contract.State
+	queryErr  error
+}
+
+func (f *fakeWorkflowTemporalClient) ExecuteWorkflow(_ context.Context, opts temporalclient.StartWorkflowOptions, _ any, _ ...any) (temporalclient.WorkflowRun, error) {
+	f.starts = append(f.starts, opts.ID)
+	return nil, nil
+}
+
+func (f *fakeWorkflowTemporalClient) SignalWorkflow(_ context.Context, workflowID, _ string, signalName string, arg any) error {
+	f.signals = append(f.signals, recordedSignal{workflowID: workflowID, signalName: signalName, arg: arg})
+	return nil
+}
+
+func (f *fakeWorkflowTemporalClient) CancelWorkflow(_ context.Context, workflowID, _ string) error {
+	f.cancels = append(f.cancels, workflowID)
+	return f.cancelErr
+}
+
+func (f *fakeWorkflowTemporalClient) DescribeWorkflowExecution(_ context.Context, _ string, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+	status := f.status
+	if len(f.statuses) > 0 {
+		status = f.statuses[0]
+		f.statuses = f.statuses[1:]
+	}
+	return &workflowservice.DescribeWorkflowExecutionResponse{
+		WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{Status: status},
+	}, nil
+}
+
+func (f *fakeWorkflowTemporalClient) QueryWorkflow(_ context.Context, _ string, _ string, _ string, _ ...any) (converter.EncodedValue, error) {
+	if f.queryErr != nil {
+		return nil, f.queryErr
+	}
+	data, err := json.Marshal(f.state)
+	return fakeEncodedValue{data: data, err: err}, nil
+}
+
+func (f *fakeWorkflowTemporalClient) GetWorkflow(_ context.Context, _ string, _ string) temporalclient.WorkflowRun {
+	f.getCalled = true
+	return nil
+}
+
+func TestEnsureApprovalWritesProposalDigestAndRejectsConflict(t *testing.T) {
+	scheme := newTestScheme(t)
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-digest",
+			Namespace:   "payment-prod",
+			UID:         "uid-digest",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: validSpec(),
+		Status: v1alpha1.PathRunStatus{
+			Pinned: &v1alpha1.PinnedDefinitions{GoldenPathDigest: "sha256:gp-not-proposal"},
+		},
+	}
+	c := newMemClient(scheme, run)
+	r := &PathRunReconciler{Client: c, Scheme: scheme}
+
+	const realDigest = "sha256:real-proposal-digest-123"
+	approval, err := r.ensureApproval(context.Background(), run, realDigest, "sre-agent")
+	if err != nil {
+		t.Fatalf("ensureApproval failed: %v", err)
+	}
+	if approval.Spec.ProposalDigest != realDigest {
+		t.Fatalf("got ProposalDigest=%q want %q", approval.Spec.ProposalDigest, realDigest)
+	}
+	if approval.Spec.ProposalDigest == run.Status.Pinned.GoldenPathDigest {
+		t.Fatal("Approval.spec.proposalDigest must not equal GoldenPathDigest")
+	}
+	if approval.Spec.RequestedBy != "alice" {
+		t.Fatalf("got RequestedBy=%q want alice", approval.Spec.RequestedBy)
+	}
+
+	// Same digest is safely reused.
+	reused, err := r.ensureApproval(context.Background(), run, realDigest, "sre-agent")
+	if err != nil {
+		t.Fatalf("reusing matching Approval failed: %v", err)
+	}
+	if reused.Spec.ProposalDigest != realDigest {
+		t.Fatalf("reused Approval digest mismatch: %q", reused.Spec.ProposalDigest)
+	}
+
+	// Conflicting digest must return an explicit error (never silently reuse).
+	if _, err := r.ensureApproval(context.Background(), run, "sha256:other-proposal", "sre-agent"); err == nil {
+		t.Fatal("expected error when existing Approval has a different proposalDigest")
+	}
+
+	// Empty digest must fail closed.
+	if _, err := r.ensureApproval(context.Background(), run, "", "sre-agent"); err == nil {
+		t.Fatal("expected error when proposalDigest is empty")
+	}
+}
+
+func TestProjectRunningStateEmptyProposalDigestFailClosed(t *testing.T) {
+	scheme := newTestScheme(t)
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-empty-dig", Namespace: "payment-prod", UID: "uid-empty-dig"},
+		Spec:       validSpec(),
+		Status:     v1alpha1.PathRunStatus{WorkflowID: "pathrun-uid-empty-dig"},
+	}
+	fakeTC := &fakeWorkflowTemporalClient{
+		status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+		state:  contract.State{Phase: "WaitingApproval", Step: "Approval", ProposalDigest: ""},
+	}
+	c := newMemClient(scheme, run)
+	r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC}
+
+	if _, err := r.projectRunningState(context.Background(), run, run.Status.WorkflowID); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var got v1alpha1.PathRun
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "run-empty-dig"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.PathRunWaitingApproval {
+		t.Fatalf("expected WaitingApproval projection, got %s", got.Status.Phase)
+	}
+	if got.Status.ApprovalRef != nil {
+		t.Fatalf("must not set ApprovalRef when ProposalDigest is empty, got %+v", got.Status.ApprovalRef)
+	}
+	var approvals v1alpha1.ApprovalList
+	if err := c.List(context.Background(), &approvals); err != nil {
+		t.Fatal(err)
+	}
+	if len(approvals.Items) != 0 {
+		t.Fatalf("must not create fake Approval when ProposalDigest is empty, got %+v", approvals.Items)
+	}
+}
+
+func TestSyncApprovalSignalCarriesProposalDigest(t *testing.T) {
+	scheme := newTestScheme(t)
+	fakeTC := &fakeSignalTemporalClient{}
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-sig", Namespace: "payment-prod", UID: "uid-sig"},
+		Spec:       validSpec(),
+		Status: v1alpha1.PathRunStatus{
+			Phase:       v1alpha1.PathRunWaitingApproval,
+			WorkflowID:  "pathrun-uid-sig",
+			ApprovalRef: &v1alpha1.ResourceRef{Kind: "Approval", Name: "run-sig-approval", Namespace: "payment-prod"},
+		},
+	}
+	approval := &v1alpha1.Approval{
+		ObjectMeta: metav1.ObjectMeta{Name: "run-sig-approval", Namespace: "payment-prod"},
+		Spec: v1alpha1.ApprovalSpec{
+			PathRunRef:     v1alpha1.ResourceRef{Kind: "PathRun", Name: "run-sig", Namespace: "payment-prod"},
+			Decision:       v1alpha1.ApprovalApproved,
+			DecidedBy:      "demo-human",
+			RequestedBy:    "alice",
+			ProposalDigest: "sha256:bound-digest",
+		},
+	}
+	c := newMemClient(scheme, run, approval)
+	r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC}
+
+	if err := r.syncApprovalSignal(context.Background(), run, run.Status.WorkflowID); err != nil {
+		t.Fatalf("syncApprovalSignal failed: %v", err)
+	}
+	if len(fakeTC.signals) != 1 {
+		t.Fatalf("expected 1 signal, got %+v", fakeTC.signals)
+	}
+	sig, ok := fakeTC.signals[0].arg.(contract.Approval)
+	if !ok || !sig.Approved || sig.ProposalDigest != "sha256:bound-digest" {
+		t.Fatalf("unexpected signal payload: %+v", fakeTC.signals[0].arg)
+	}
+}
+
+func TestMockDriverApprovalDigestMismatchFailClosed(t *testing.T) {
+	scheme := newTestScheme(t)
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-mock-dig",
+			Namespace:   "payment-prod",
+			UID:         "uid-mock-dig",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: validSpec(),
+	}
+	baseObjs := baseToolGrantTestObjects()
+	gp := baseObjs[0].(*v1alpha1.GoldenPath)
+	gp.Annotations = map[string]string{
+		mockProposalTargetAnnotation:  "config/app.yaml",
+		mockProposalContentAnnotation: "timeout_ms: 3000\n",
+		mockProposalSummaryAnnotation: "original proposal",
+	}
+	grant := validTestToolGrant()
+	c := newMemClient(scheme, append(baseObjs, grant, run)...)
+	r := &PathRunReconciler{Client: c, Scheme: scheme}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "run-mock-dig"}}
+
+	// Lock -> Running -> WaitingApproval
+	for i := 0; i < 3; i++ {
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("reconcile %d: %v", i, err)
+		}
+	}
+	var waiting v1alpha1.PathRun
+	if err := c.Get(context.Background(), req.NamespacedName, &waiting); err != nil {
+		t.Fatal(err)
+	}
+	if waiting.Status.Phase != v1alpha1.PathRunWaitingApproval || waiting.Status.ApprovalRef == nil {
+		t.Fatalf("expected WaitingApproval, got %+v", waiting.Status)
+	}
+	var app v1alpha1.Approval
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: waiting.Status.ApprovalRef.Name}, &app); err != nil {
+		t.Fatal(err)
+	}
+	wantMockDigest := contract.ProposalDigest(
+		contract.Input{Tool: "git-config-rollback", ToolAdapter: "git-config-rollback"},
+		contract.Proposal{
+			Target:  "config/app.yaml",
+			Files:   []string{"config/app.yaml"},
+			Content: "timeout_ms: 3000\n",
+			Summary: "original proposal",
+		},
+	)
+	if app.Spec.ProposalDigest != wantMockDigest {
+		t.Fatalf("mock Approval ProposalDigest=%q want %q", app.Spec.ProposalDigest, wantMockDigest)
+	}
+
+	// Mutate GoldenPath mock-proposal annotation so the old Approval digest no longer matches.
+	var storedGP v1alpha1.GoldenPath
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "config-rollback"}, &storedGP); err != nil {
+		t.Fatal(err)
+	}
+	storedGP.Annotations[mockProposalContentAnnotation] = "timeout_ms: 99999\n"
+	if err := c.Update(context.Background(), &storedGP); err != nil {
+		t.Fatal(err)
+	}
+	app.Spec.Decision = v1alpha1.ApprovalApproved
+	if err := c.Update(context.Background(), &app); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile after mismatch: %v", err)
+	}
+	var got v1alpha1.PathRun
+	if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.PathRunFailed {
+		t.Fatalf("expected Failed on mock digest mismatch, got %s", got.Status.Phase)
+	}
+	foundMismatch := false
+	for _, cond := range got.Status.Conditions {
+		if cond.Type == "Ready" && strings.Contains(cond.Message, "digest mismatch") {
+			foundMismatch = true
+		}
+	}
+	if !foundMismatch {
+		t.Fatalf("expected Ready condition containing 'digest mismatch', got %+v", got.Status.Conditions)
+	}
+}
+
+func TestValidatePathRunSpecRejectsAllPlatformReservedInputs(t *testing.T) {
+	for _, key := range platformReservedInputKeys {
+		for _, val := range []string{"attacker-value", ""} {
+			t.Run(key+"="+val, func(t *testing.T) {
+				spec := validSpec()
+				spec.Inputs = map[string]string{key: val}
+				err := ValidatePathRunSpec(spec)
+				if err == nil {
+					t.Fatalf("expected ValidatePathRunSpec to reject inputs.%s=%q", key, val)
+				}
+				if !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "platform-managed") {
+					t.Fatalf("unexpected error for inputs.%s: %v", key, err)
+				}
+			})
+		}
+	}
+
+	// Non-reserved domain inputs remain allowed.
+	okSpec := validSpec()
+	okSpec.Inputs = map[string]string{
+		"incidentID": "inc-42",
+	}
+	if err := ValidatePathRunSpec(okSpec); err != nil {
+		t.Fatalf("valid domain inputs should pass: %v", err)
+	}
+}
+
+func TestBuildWorkflowInputIgnoresAndScrubsPlatformReservedInputs(t *testing.T) {
+	run, resolved := resolvedFixture()
+	resolved.Agent.Spec.Provider = "openai"
+	resolved.Agent.Spec.ModelEndpoint = "http://platform-model:8080/v1"
+	resolved.Agent.Spec.Model = "platform-model-1"
+	resolved.Path.Annotations = map[string]string{
+		"envkernel.io/prompt-system":             "platform system",
+		"envkernel.io/prompt-user":               "platform user",
+		"envkernel.io/prompt-context-file":       "config/platform.yaml",
+		"envkernel.io/validator-target":          "config/platform.yaml",
+		"envkernel.io/validator-contains":        "timeout_ms: 3000\nretries: 2",
+		mockProposalTargetAnnotation:             "config/platform.yaml",
+		mockProposalFilesAnnotation:              "config/a.yaml, config/b.yaml",
+		mockProposalContentAnnotation:            "timeout_ms: 3000\n",
+		mockProposalSummaryAnnotation:            "platform mock summary",
+		mockProposalIncompleteAttemptsAnnotation: "1",
+		mockProposalIncompleteSummaryAnnotation:  "platform incomplete",
+	}
+	run.Spec.Inputs = map[string]string{
+		"incidentID":       "inc-42",
+		"verifyThreshold":  "999",
+		"verify.threshold": "999",
+		"verify.query":     "1",
+		"metrics.url":      "http://attacker",
+	}
+	for _, key := range platformReservedInputKeys {
+		run.Spec.Inputs[key] = "attacker-" + key
+	}
+
+	r := &PathRunReconciler{EvidenceDir: "/platform/evidence"}
+	in, err := r.buildWorkflowInput(run, resolved, "prod")
+	if err != nil {
+		t.Fatalf("buildWorkflowInput failed: %v", err)
+	}
+	if in.AgentProvider != "openai" || in.ModelEndpoint != "http://platform-model:8080/v1" || in.Model != "platform-model-1" {
+		t.Fatalf("agent body overridden by inputs: provider=%q endpoint=%q model=%q", in.AgentProvider, in.ModelEndpoint, in.Model)
+	}
+	if in.EvidenceDir != "/platform/evidence" {
+		t.Fatalf("EvidenceDir overridden by inputs: %q", in.EvidenceDir)
+	}
+	if in.Prompt.SystemPrompt != "platform system" || in.Prompt.UserPrompt != "platform user" || in.Prompt.ContextFile != "config/platform.yaml" {
+		t.Fatalf("prompt overridden by inputs: %+v", in.Prompt)
+	}
+	if in.Validation.RequiredTarget != "config/platform.yaml" || len(in.Validation.RequiredSubstrings) != 2 {
+		t.Fatalf("validation overridden by inputs: %+v", in.Validation)
+	}
+	if in.ProposalTarget != "config/platform.yaml" ||
+		len(in.ProposalFiles) != 2 ||
+		in.ProposalContent != "timeout_ms: 3000\n" ||
+		in.ProposalSummary != "platform mock summary" ||
+		in.MockIncompleteAttempts != 1 ||
+		in.ProposalIncompleteSummary != "platform incomplete" {
+		t.Fatalf("mock proposal did not come from GoldenPath annotations: %+v", in)
+	}
+	for _, key := range platformReservedInputKeys {
+		if _, exists := in.Params[key]; exists {
+			t.Fatalf("reserved key %q leaked into Params", key)
+		}
+	}
+	for _, key := range []string{"verifyThreshold", "verify.threshold", "verify.query", "metrics.url"} {
+		if _, exists := in.Params[key]; exists {
+			t.Fatalf("adapter config key %q leaked into Params", key)
+		}
+	}
+	if in.Params["incidentID"] != "inc-42" {
+		t.Fatalf("expected domain param incidentID preserved, got %+v", in.Params)
+	}
+}
+
+func TestRequestedByFailClosedAndTestOnlyFallback(t *testing.T) {
+	t.Run("annotation wins", func(t *testing.T) {
+		r := &PathRunReconciler{}
+		run := &v1alpha1.PathRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "run-alice",
+				Namespace:   "payment-prod",
+				Annotations: map[string]string{submittedByAnnotation: "alice"},
+			},
+			Spec: validSpec(),
+		}
+		got, err := r.requestedBy(run, "custom-sa")
+		if err != nil || got != "alice" {
+			t.Fatalf("got (%q, %v) want (alice, nil)", got, err)
+		}
+	})
+
+	t.Run("missing or empty annotation fails closed by default", func(t *testing.T) {
+		scheme := newTestScheme(t)
+		for _, ann := range []map[string]string{nil, {submittedByAnnotation: "   "}} {
+			run := &v1alpha1.PathRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "run-no-ann", Namespace: "payment-prod", UID: "uid-no-ann", Annotations: ann},
+				Spec:       validSpec(),
+			}
+			c := newMemClient(scheme, run)
+			r := &PathRunReconciler{Client: c, Scheme: scheme}
+			if _, err := r.ensureApproval(context.Background(), run, "sha256:prop", "custom-sa"); err == nil || !strings.Contains(err.Error(), submittedByAnnotation) {
+				t.Fatalf("expected fail-closed error mentioning %s for ann=%v, got %v", submittedByAnnotation, ann, err)
+			}
+		}
+	})
+
+	t.Run("test-only flag allows fallback to full Agent SA username", func(t *testing.T) {
+		scheme := newTestScheme(t)
+		agent := &v1alpha1.AgentDefinition{
+			ObjectMeta: metav1.ObjectMeta{Name: "sre-agent", Namespace: "payment-prod"},
+			Spec:       v1alpha1.AgentDefinitionSpec{ServiceAccount: "sre-agent-sa"},
+		}
+		run := &v1alpha1.PathRun{
+			ObjectMeta: metav1.ObjectMeta{Name: "run-sa-lookup", Namespace: "payment-prod", UID: "uid-sa"},
+			Spec:       validSpec(),
+			Status:     v1alpha1.PathRunStatus{WorkflowID: "pathrun-uid-sa"},
+		}
+		fakeTC := &fakeWorkflowTemporalClient{
+			status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+			state:  contract.State{Phase: "WaitingApproval", Step: "Approval", ProposalDigest: "sha256:prop-sa"},
+		}
+		c := newMemClient(scheme, agent, run)
+		r := &PathRunReconciler{
+			Client:                          c,
+			Scheme:                          scheme,
+			Temporal:                        fakeTC,
+			AllowMissingSubmittedByForTests: true,
+		}
+
+		if _, err := r.projectRunningState(context.Background(), run, run.Status.WorkflowID); err != nil {
+			t.Fatalf("projectRunningState failed: %v", err)
+		}
+		var app v1alpha1.Approval
+		if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "run-sa-lookup-approval"}, &app); err != nil {
+			t.Fatal(err)
+		}
+		want := "system:serviceaccount:payment-prod:sre-agent-sa"
+		if app.Spec.RequestedBy != want {
+			t.Fatalf("got RequestedBy=%q want %q", app.Spec.RequestedBy, want)
+		}
+	})
+}
+
+func TestSuspendedPathRunOptionA(t *testing.T) {
+	t.Run("created suspended stays Pending then starts after unsuspending", func(t *testing.T) {
+		scheme := newTestScheme(t)
+		spec := validSpec()
+		spec.Suspended = true
+		run := &v1alpha1.PathRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "run-susp-start",
+				Namespace:   "payment-prod",
+				UID:         "uid-susp-start",
+				Annotations: map[string]string{submittedByAnnotation: "alice"},
+			},
+			Spec: spec,
+		}
+		fakeTC := &fakeWorkflowTemporalClient{
+			status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+			state:  contract.State{Phase: "Running", Step: "AgentProposal"},
+		}
+		grant := validTestToolGrant()
+		c := newMemClient(scheme, append(baseToolGrantTestObjects(), grant, run)...)
+		r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "run-susp-start"}}
+
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("Reconcile suspended failed: %v", err)
+		}
+		if len(fakeTC.starts) != 0 || len(fakeTC.cancels) != 0 {
+			t.Fatalf("expected no start/cancel while suspended, got starts=%v cancels=%v", fakeTC.starts, fakeTC.cancels)
+		}
+		var got v1alpha1.PathRun
+		if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase != v1alpha1.PathRunPending || got.Status.CurrentStep != "Suspended" {
+			t.Fatalf("expected Pending/Suspended, got %s/%s", got.Status.Phase, got.Status.CurrentStep)
+		}
+
+		// Flip suspended to false -> locks digests then starts workflow.
+		got.Spec.Suspended = false
+		if err := c.Update(context.Background(), &got); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("Reconcile lock after unsuspend: %v", err)
+		}
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("Reconcile start after unsuspend: %v", err)
+		}
+		if len(fakeTC.starts) != 1 || len(fakeTC.cancels) != 0 {
+			t.Fatalf("expected 1 start and 0 cancels after unsuspend, got starts=%v cancels=%v", fakeTC.starts, fakeTC.cancels)
+		}
+	})
+
+	t.Run("started and suspended does not cancel and still forwards approval signal", func(t *testing.T) {
+		scheme := newTestScheme(t)
+		spec := validSpec()
+		spec.Suspended = true
+		run := &v1alpha1.PathRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "run-susp-1",
+				Namespace:   "payment-prod",
+				UID:         "uid-susp-1",
+				Annotations: map[string]string{submittedByAnnotation: "alice"},
+			},
+			Spec: spec,
+			Status: v1alpha1.PathRunStatus{
+				Phase:       v1alpha1.PathRunWaitingApproval,
+				CurrentStep: "Approval",
+				WorkflowID:  "pathrun-uid-susp-1",
+				ApprovalRef: &v1alpha1.ResourceRef{Kind: "Approval", Name: "run-susp-1-approval", Namespace: "payment-prod"},
+			},
+		}
+		approval := &v1alpha1.Approval{
+			ObjectMeta: metav1.ObjectMeta{Name: "run-susp-1-approval", Namespace: "payment-prod"},
+			Spec: v1alpha1.ApprovalSpec{
+				Decision:       v1alpha1.ApprovalApproved,
+				DecidedBy:      "demo-human",
+				RequestedBy:    "alice",
+				ProposalDigest: "sha256:prop-susp",
+			},
+		}
+		fakeTC := &fakeWorkflowTemporalClient{
+			status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+			state:  contract.State{Phase: "WaitingApproval", Step: "Approval", ProposalDigest: "sha256:prop-susp"},
+		}
+		c := newMemClient(scheme, run, approval)
+		r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC}
+
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "run-susp-1"}}
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("Reconcile failed: %v", err)
+		}
+		if len(fakeTC.cancels) != 0 {
+			t.Fatalf("Option A must never call CancelWorkflow, got %v", fakeTC.cancels)
+		}
+		if len(fakeTC.signals) != 1 {
+			t.Fatalf("approval signal must still be forwarded, got %+v", fakeTC.signals)
+		}
+		var got v1alpha1.PathRun
+		if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Phase == v1alpha1.PathRunCancelled {
+			t.Fatalf("PathRun must not transition to Cancelled, got %+v", got.Status)
+		}
+		foundCond := false
+		for _, cond := range got.Status.Conditions {
+			if cond.Type == "SuspendRejected" && cond.Reason == "AlreadyStarted" {
+				foundCond = true
+			}
+		}
+		if !foundCond {
+			t.Fatalf("expected SuspendRejected/AlreadyStarted condition, got %+v", got.Status.Conditions)
+		}
+	})
+}
+
+func TestProjectWorkflowStateHandlesCanceledAndTerminated(t *testing.T) {
+	for _, st := range []enumspb.WorkflowExecutionStatus{
+		enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED,
+		enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED,
+	} {
+		t.Run(st.String(), func(t *testing.T) {
+			scheme := newTestScheme(t)
+			run := &v1alpha1.PathRun{
+				ObjectMeta: metav1.ObjectMeta{Name: "run-term", Namespace: "payment-prod", UID: "uid-term"},
+				Spec:       validSpec(),
+				Status:     v1alpha1.PathRunStatus{Phase: v1alpha1.PathRunRunning, WorkflowID: "pathrun-uid-term"},
+			}
+			fakeTC := &fakeWorkflowTemporalClient{status: st}
+			c := newMemClient(scheme, run)
+			r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC}
+
+			if _, err := r.projectWorkflowState(context.Background(), run, run.Status.WorkflowID); err != nil {
+				t.Fatalf("projectWorkflowState failed: %v", err)
+			}
+			if fakeTC.getCalled {
+				t.Fatal("must not call GetWorkflow for CANCELED/TERMINATED status")
+			}
+			var got v1alpha1.PathRun
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "run-term"}, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Status.Phase != v1alpha1.PathRunCancelled || got.Status.CurrentStep != "Cancelled" || got.Status.EvidenceRef == nil {
+				t.Fatalf("expected Cancelled/Cancelled with EvidenceRef, got %+v", got.Status)
+			}
+		})
+	}
+}
+
+func TestSuspendedMockDriverAndReconcileMockOptionA(t *testing.T) {
+	spec := validSpec()
+	spec.Suspended = true
+
+	// ReconcileMock: unstarted -> Pending/Suspended; started -> continues normal progression (never Cancelled).
+	st1, _, err := ReconcileMock(spec, v1alpha1.PathRunStatus{}, v1alpha1.RiskHigh, "prod")
+	if err != nil || st1.Phase != v1alpha1.PathRunPending || st1.CurrentStep != "Suspended" {
+		t.Fatalf("ReconcileMock unstarted suspended got status=%+v err=%v", st1, err)
+	}
+	st2, _, err := ReconcileMock(spec, v1alpha1.PathRunStatus{Phase: v1alpha1.PathRunRunning, WorkflowID: "pathrun-mock"}, v1alpha1.RiskHigh, "prod")
+	if err != nil || st2.Phase != v1alpha1.PathRunWaitingApproval {
+		t.Fatalf("ReconcileMock started suspended should continue to WaitingApproval, got status=%+v err=%v", st2, err)
+	}
+
+	// Reconciler mockDriver: started -> continues normal progression; unstarted -> Pending/Suspended.
+	scheme := newTestScheme(t)
+	started := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "mock-started",
+			Namespace:   "payment-prod",
+			UID:         "uid-ms",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec:   spec,
+		Status: v1alpha1.PathRunStatus{Phase: v1alpha1.PathRunWaitingApproval, WorkflowID: "pathrun-uid-ms", ApprovalRef: &v1alpha1.ResourceRef{Kind: "Approval", Name: "mock-started-approval", Namespace: "payment-prod"}},
+	}
+	unstarted := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "mock-unstarted",
+			Namespace:   "payment-prod",
+			UID:         "uid-mu",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: spec,
+	}
+	c := newMemClient(scheme, started, unstarted)
+	r := &PathRunReconciler{Client: c, Scheme: scheme}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "mock-started"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "mock-unstarted"}}); err != nil {
+		t.Fatal(err)
+	}
+	var gotStarted, gotUnstarted v1alpha1.PathRun
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "mock-started"}, &gotStarted); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "mock-unstarted"}, &gotUnstarted); err != nil {
+		t.Fatal(err)
+	}
+	if gotStarted.Status.Phase == v1alpha1.PathRunCancelled || gotStarted.Status.Phase != v1alpha1.PathRunWaitingApproval {
+		t.Fatalf("expected mock started suspended to stay WaitingApproval (not Cancelled), got %+v", gotStarted.Status)
+	}
+	if gotUnstarted.Status.Phase != v1alpha1.PathRunPending || gotUnstarted.Status.CurrentStep != "Suspended" {
+		t.Fatalf("expected mock unstarted suspended -> Pending/Suspended, got %+v", gotUnstarted.Status)
+	}
+}

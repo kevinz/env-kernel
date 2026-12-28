@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
@@ -62,8 +63,8 @@ when { context.filesChanged > 3 };
 	}, activity.RegisterOptions{Name: contract.ActivityVerify})
 
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "demo-human", Reason: "ok"})
-	}, 0)
+		signalApprovalWithQueriedDigest(t, env, "demo-human", "ok")
+	}, time.Second)
 
 	in := contract.Input{
 		PathRunID:              "wf-replay",

@@ -78,22 +78,13 @@ func (d *temporalDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun
 func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *resolvedRefs, environment string) (contract.Input, error) {
 	path, agent, binding := resolved.Path, resolved.Agent, resolved.Binding
 
-	// Agent body selection: AgentDefinition defaults, PathRun inputs override.
+	// Agent body selection comes exclusively from platform-managed AgentDefinition.
 	provider := "mock"
 	if agent.Spec.Provider != "" {
 		provider = agent.Spec.Provider
 	}
 	endpoint := agent.Spec.ModelEndpoint
 	model := agent.Spec.Model
-	if v := run.Spec.Inputs["agentProvider"]; v != "" {
-		provider = v
-	}
-	if v := run.Spec.Inputs["modelEndpoint"]; v != "" {
-		endpoint = v
-	}
-	if v := run.Spec.Inputs["model"]; v != "" {
-		model = v
-	}
 
 	// Extension-point identity: principal from AgentDefinition, resource from
 	// ResourceBinding target. Domain-free by design.
@@ -117,22 +108,14 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		}
 	}
 
-	evidenceDir := run.Spec.Inputs["evidenceDir"]
-	if evidenceDir == "" {
-		evidenceDir = r.EvidenceDir
-	}
+	evidenceDir := r.EvidenceDir
 
-	// Scrub routing/grant/credential/policy keys from params: inputs.tool /
-	// inputs.toolTaskQueue are rejected at admission and ignored here as
-	// defence in depth; credential and policy settings come only from the
-	// control plane.
+	// Scrub all platform-managed and adapter config keys from params as
+	// defense in depth; admission CEL and ValidatePathRunSpec reject
+	// reserved keys upstream.
 	params := make(map[string]string, len(run.Spec.Inputs))
 	for k, v := range run.Spec.Inputs {
-		switch k {
-		case "tool", "toolTaskQueue", "toolGrant",
-			"credentialBroker", "credentialRef", "credentialScopes",
-			"credentialMaxTTL", "credentialSecret", "brokerRef",
-			"compiledPolicy", "lockedPolicyDigest", "baselinePolicyDigest", "policySources":
+		if isScrubbedParamKey(k) {
 			continue
 		}
 		params[k] = v
@@ -171,32 +154,17 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		UserPrompt:   path.Annotations["envkernel.io/prompt-user"],
 		ContextFile:  path.Annotations["envkernel.io/prompt-context-file"],
 	}
-	if v := run.Spec.Inputs["promptSystem"]; v != "" {
-		prompt.SystemPrompt = v
-	}
-	if v := run.Spec.Inputs["promptUser"]; v != "" {
-		prompt.UserPrompt = v
-	}
-	if v := run.Spec.Inputs["promptContextFile"]; v != "" {
-		prompt.ContextFile = v
-	}
 
 	validation := contract.ValidationSpec{
 		RequiredTarget:     path.Annotations["envkernel.io/validator-target"],
 		RequiredSubstrings: splitNonEmptyLines(path.Annotations["envkernel.io/validator-contains"]),
 	}
-	if v := run.Spec.Inputs["validatorTarget"]; v != "" {
-		validation.RequiredTarget = v
-	}
-	if raw := run.Spec.Inputs["validatorContains"]; raw != "" {
-		validation.RequiredSubstrings = splitNonEmptyLines(raw)
-	}
 
 	mockIncompleteAttempts := 0
-	if raw := run.Spec.Inputs["mockIncompleteAttempts"]; raw != "" {
+	if raw := strings.TrimSpace(path.Annotations[mockProposalIncompleteAttemptsAnnotation]); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil {
-			return contract.Input{}, fmt.Errorf("invalid inputs.mockIncompleteAttempts %q: %w", raw, err)
+			return contract.Input{}, fmt.Errorf("invalid goldenPath annotation %s %q: %w", mockProposalIncompleteAttemptsAnnotation, raw, err)
 		}
 		mockIncompleteAttempts = n
 	}
@@ -250,12 +218,12 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 		Params:                    params,
 		Prompt:                    prompt,
 		Validation:                validation,
-		ProposalTarget:            run.Spec.Inputs["proposalTarget"],
-		ProposalFiles:             splitProposalFiles(run.Spec.Inputs["proposalFiles"]),
-		ProposalContent:           run.Spec.Inputs["proposalContent"],
-		ProposalSummary:           run.Spec.Inputs["proposalSummary"],
+		ProposalTarget:            path.Annotations[mockProposalTargetAnnotation],
+		ProposalFiles:             splitProposalFiles(path.Annotations[mockProposalFilesAnnotation]),
+		ProposalContent:           path.Annotations[mockProposalContentAnnotation],
+		ProposalSummary:           path.Annotations[mockProposalSummaryAnnotation],
 		MockIncompleteAttempts:    mockIncompleteAttempts,
-		ProposalIncompleteSummary: run.Spec.Inputs["proposalIncompleteSummary"],
+		ProposalIncompleteSummary: path.Annotations[mockProposalIncompleteSummaryAnnotation],
 	}
 	if run.Status.Pinned != nil {
 		in.LockedGoldenPathDigest = run.Status.Pinned.GoldenPathDigest
@@ -309,9 +277,10 @@ func (r *PathRunReconciler) syncApprovalSignal(ctx context.Context, run *v1alpha
 			var revokedErr *grantRevokedError
 			if errors.As(err, &revokedErr) {
 				abortSig := contract.Approval{
-					Approved: false,
-					By:       "envkernel-controller",
-					Reason:   "ToolGrantRevoked: " + revokedErr.Error(),
+					Approved:       false,
+					By:             "envkernel-controller",
+					Reason:         "ToolGrantRevoked: " + revokedErr.Error(),
+					ProposalDigest: approval.Spec.ProposalDigest,
 				}
 				if sigErr := r.Temporal.SignalWorkflow(ctx, workflowID, "", contract.ApprovalSignal, abortSig); sigErr != nil {
 					logger.Error(sigErr, "best-effort abort signal failed after ToolGrant revocation", "workflowID", workflowID)
@@ -330,9 +299,10 @@ func (r *PathRunReconciler) syncApprovalSignal(ctx context.Context, run *v1alpha
 		}
 	}
 	sig := contract.Approval{
-		Approved: approval.Spec.Decision == v1alpha1.ApprovalApproved,
-		By:       approval.Spec.DecidedBy,
-		Reason:   approval.Spec.Reason,
+		Approved:       approval.Spec.Decision == v1alpha1.ApprovalApproved,
+		By:             approval.Spec.DecidedBy,
+		Reason:         approval.Spec.Reason,
+		ProposalDigest: approval.Spec.ProposalDigest,
 	}
 	if err := r.Temporal.SignalWorkflow(ctx, workflowID, "", contract.ApprovalSignal, sig); err != nil {
 		return fmt.Errorf("signal approval for %s: %w", workflowID, err)
@@ -355,10 +325,35 @@ func (r *PathRunReconciler) projectWorkflowState(ctx context.Context, run *v1alp
 		logger.Error(err, "describe workflow failed", "workflowID", workflowID)
 		return ctrl.Result{}, fmt.Errorf("describe workflow %s: %w", workflowID, err)
 	}
-	if desc.GetWorkflowExecutionInfo().GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+	status := desc.GetWorkflowExecutionInfo().GetStatus()
+	switch status {
+	case enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING:
+		return r.projectRunningState(ctx, run, workflowID)
+	case enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED:
+		return r.projectCancelledState(ctx, run, status)
+	default:
 		return r.projectTerminalState(ctx, run, workflowID)
 	}
-	return r.projectRunningState(ctx, run, workflowID)
+}
+
+func (r *PathRunReconciler) projectCancelledState(ctx context.Context, run *v1alpha1.PathRun, status enumspb.WorkflowExecutionStatus) (ctrl.Result, error) {
+	reason := "WorkflowCancelled"
+	message := fmt.Sprintf("workflow reached %s", status.String())
+	run.Status.Phase = v1alpha1.PathRunCancelled
+	run.Status.CurrentStep = "Cancelled"
+	setCondition(run, v1alpha1.Condition{
+		Type:    "Ready",
+		Status:  "False",
+		Reason:  reason,
+		Message: message,
+	})
+	if err := r.ensureEvidence(ctx, run); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.recordEvidenceCondition(ctx, run, reason, message); err != nil {
+		return ctrl.Result{}, err
+	}
+	return r.updatePathRunStatus(ctx, run, 0)
 }
 
 func (r *PathRunReconciler) projectTerminalState(ctx context.Context, run *v1alpha1.PathRun, workflowID string) (ctrl.Result, error) {
@@ -406,7 +401,17 @@ func (r *PathRunReconciler) projectRunningState(ctx context.Context, run *v1alph
 		} else if st.Phase != "" {
 			switch st.Phase {
 			case "WaitingApproval":
-				approval, err := r.ensureApproval(ctx, run)
+				if strings.TrimSpace(st.ProposalDigest) == "" {
+					logger.Info("workflow waiting approval with empty proposalDigest; refusing to create Approval (fail-closed)", "workflowID", workflowID, "pathrun", run.Name)
+					run.Status.Phase = v1alpha1.PathRunWaitingApproval
+					run.Status.CurrentStep = "Approval"
+					break
+				}
+				agentSA := ""
+				if strings.TrimSpace(run.Annotations[submittedByAnnotation]) == "" && r.AllowMissingSubmittedByForTests {
+					agentSA = r.lookupAgentServiceAccount(ctx, run)
+				}
+				approval, err := r.ensureApproval(ctx, run, st.ProposalDigest, agentSA)
 				if err != nil {
 					return ctrl.Result{}, err
 				}

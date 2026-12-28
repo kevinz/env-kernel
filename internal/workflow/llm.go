@@ -44,20 +44,21 @@ type llmProposalJSON struct {
 	Summary  string   `json:"summary"`
 }
 
-func incompleteProposal(attempt int, defaultTarget, source, reason string) contract.Proposal {
+func incompleteProposal(in contract.Input, attempt int, defaultTarget, source, reason string) contract.Proposal {
 	var files []string
 	if defaultTarget != "" {
 		files = []string{defaultTarget}
 	}
-	return contract.Proposal{
+	p := contract.Proposal{
 		Attempt:  attempt,
 		Complete: false,
 		Files:    files,
 		Target:   defaultTarget,
 		Summary:  reason,
-		Digest:   digest(reason),
 		Source:   source,
 	}
+	p.Digest = contract.ProposalDigest(in, p)
+	return p
 }
 
 // parseAndValidateLLMProposal extracts and validates the structured proposal
@@ -72,11 +73,11 @@ func parseAndValidateLLMProposal(in contract.Input, attempt int, source, raw str
 	start := strings.Index(raw, "{")
 	end := strings.LastIndex(raw, "}")
 	if start < 0 || end <= start {
-		return incompleteProposal(attempt, defaultTarget, source, "model output was not a JSON proposal object; return JSON only")
+		return incompleteProposal(in, attempt, defaultTarget, source, "model output was not a JSON proposal object; return JSON only")
 	}
 	var parsed llmProposalJSON
 	if err := json.Unmarshal([]byte(raw[start:end+1]), &parsed); err != nil {
-		return incompleteProposal(attempt, defaultTarget, source, "model JSON proposal did not parse: "+err.Error())
+		return incompleteProposal(in, attempt, defaultTarget, source, "model JSON proposal did not parse: "+err.Error())
 	}
 	content := parsed.Content
 	if content != "" && !strings.HasSuffix(content, "\n") {
@@ -96,28 +97,28 @@ func parseAndValidateLLMProposal(in contract.Input, attempt int, source, raw str
 	}
 	if p.Complete {
 		if p.Target == "" || len(p.Files) == 0 {
-			return incompleteProposal(attempt, defaultTarget, source, "proposal missing target/files")
+			return incompleteProposal(in, attempt, defaultTarget, source, "proposal missing target/files")
 		}
 		if p.Content == "" {
-			return incompleteProposal(attempt, defaultTarget, source, "proposal missing content")
+			return incompleteProposal(in, attempt, defaultTarget, source, "proposal missing content")
 		}
 		if in.Validation.RequiredTarget != "" && p.Target != in.Validation.RequiredTarget {
-			return incompleteProposal(attempt, defaultTarget, source,
+			return incompleteProposal(in, attempt, defaultTarget, source,
 				fmt.Sprintf("proposal target %q does not match required target %q", p.Target, in.Validation.RequiredTarget))
 		}
 		for _, want := range in.Validation.RequiredSubstrings {
 			if !strings.Contains(p.Content, want) {
-				return incompleteProposal(attempt, defaultTarget, source,
+				return incompleteProposal(in, attempt, defaultTarget, source,
 					"proposal content missing required substring: "+want)
 			}
 		}
 		if validator != nil {
 			if err := validator(in, p); err != nil {
-				return incompleteProposal(attempt, defaultTarget, source, err.Error())
+				return incompleteProposal(in, attempt, defaultTarget, source, err.Error())
 			}
 		}
 	}
-	p.Digest = digest(p.Target + p.Content)
+	p.Digest = contract.ProposalDigest(in, p)
 	return p
 }
 
@@ -134,19 +135,17 @@ func (a Activities) resolveAPIKey() string {
 }
 
 // readContextState loads optional current-state text for prompt substitution.
-// Relative paths are confined to params["targetDir"]. Read failures are
-// ignored gracefully because extension volumes may only be mounted on the
-// extension worker pod.
-func readContextState(params map[string]string, contextFile string) string {
-	if params["contextContent"] != "" {
-		return params["contextContent"]
-	}
+// Relative paths are confined to toolConfig["targetDir"] (platform-managed
+// ToolAdapter.spec.config). Submitter inputs never supply contextContent or
+// targetDir. Read failures are ignored gracefully because extension volumes may
+// only be mounted on the extension worker pod.
+func readContextState(toolConfig map[string]string, contextFile string) string {
 	if contextFile == "" {
 		return ""
 	}
 	path := contextFile
 	if !filepath.IsAbs(contextFile) {
-		targetDir := params["targetDir"]
+		targetDir := toolConfig["targetDir"]
 		if targetDir == "" {
 			return ""
 		}
@@ -190,7 +189,7 @@ func (a Activities) llmProposal(ctx context.Context, in contract.Input, attempt 
 		systemPrompt = defaultSystemPrompt
 	}
 	userPrompt := in.Prompt.UserPrompt
-	if current := readContextState(in.Params, in.Prompt.ContextFile); current != "" {
+	if current := readContextState(in.ToolConfig, in.Prompt.ContextFile); current != "" {
 		if strings.Contains(userPrompt, "{{context}}") {
 			userPrompt = strings.ReplaceAll(userPrompt, "{{context}}", current)
 		} else {
@@ -258,7 +257,7 @@ func (a Activities) llmProposal(ctx context.Context, in contract.Input, attempt 
 		defaultTarget = in.ProposalTarget
 	}
 	if len(chat.Choices) == 0 {
-		return incompleteProposal(attempt, defaultTarget, source, "model response had no choices"), nil
+		return incompleteProposal(in, attempt, defaultTarget, source, "model response had no choices"), nil
 	}
 	return parseAndValidateLLMProposal(in, attempt, source, chat.Choices[0].Message.Content, a.ProposalValidator), nil
 }

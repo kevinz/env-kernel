@@ -28,6 +28,7 @@ EVIDENCE_DIR="/data/evidence"
 MODEL_ENDPOINT="${MODEL_ENDPOINT:-http://fake-model.envkernel-system.svc.cluster.local:8080/v1}"
 MODEL="${MODEL:-fake-sre-1}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-180}"
+SUBMITTER="kubernetes-admin"
 SUFFIX="$(date +%Y%m%d%H%M%S)-$$"
 declare -A RESULT=()
 SELECTED=()
@@ -49,6 +50,70 @@ in_worker() {
   k -n "$SYS_NS" exec "$pod" -- /bin/sh -c "$1"
 }
 
+set_agent_body() { # <mock|openai>
+  local provider="$1"
+  if [ "$provider" = "openai" ]; then
+    info "platform updates AgentDefinition/sre-agent -> provider=openai endpoint=$MODEL_ENDPOINT model=$MODEL"
+    k -n "$NS" patch agentdefinition sre-agent --type=merge \
+      -p "{\"spec\":{\"provider\":\"openai\",\"modelEndpoint\":\"$MODEL_ENDPOINT\",\"model\":\"$MODEL\"}}" >/dev/null
+  else
+    info "platform updates AgentDefinition/sre-agent -> provider=mock"
+    k -n "$NS" patch agentdefinition sre-agent --type=merge \
+      -p '{"spec":{"provider":"mock","modelEndpoint":"","model":""}}' >/dev/null
+  fi
+}
+
+set_mock_proposal() { # <normal|secrets|correction>
+  local scenario="$1"
+  local target="config/payment.yaml"
+  local files="config/payment.yaml"
+  local summary="roll back payment config to last known good timeout/retries"
+  local content=$'timeout_ms: 3000\nretries: 2\nfeature_flag: stable\n'
+  local incomplete_attempts="0"
+  local incomplete_summary="incomplete proposal missing desired content"
+  case "$scenario" in
+    normal) ;;
+    secrets)
+      target="secrets/api-key.yaml"
+      files="secrets/api-key.yaml"
+      summary="over-privileged proposal touching secrets"
+      content=$'api_key: SHOULD_NOT_BE_WRITTEN\n'
+      ;;
+    correction)
+      incomplete_attempts="1"
+      ;;
+    *) err "unknown mock proposal scenario: $scenario"; return 1 ;;
+  esac
+  local patch_json
+  patch_json="$(python3 -c '
+import json, sys
+print(json.dumps({
+    "metadata": {
+        "annotations": {
+            "envkernel.io/mock-proposal-target": sys.argv[1],
+            "envkernel.io/mock-proposal-files": sys.argv[2],
+            "envkernel.io/mock-proposal-content": sys.argv[3],
+            "envkernel.io/mock-proposal-summary": sys.argv[4],
+            "envkernel.io/mock-proposal-incomplete-attempts": sys.argv[5],
+            "envkernel.io/mock-proposal-incomplete-summary": sys.argv[6],
+        }
+    }
+}))
+' "$target" "$files" "$content" "$summary" "$incomplete_attempts" "$incomplete_summary")"
+  info "platform updates GoldenPath/config-rollback mock-proposal annotations -> $scenario (incomplete-attempts=$incomplete_attempts)"
+  k -n "$NS" patch goldenpath config-rollback --type=merge -p "$patch_json" >/dev/null
+}
+
+TEMP_GOV_PATHRUN=""
+cleanup() {
+  if [ -n "$TEMP_GOV_PATHRUN" ]; then
+    k -n "$NS" delete pathrun "$TEMP_GOV_PATHRUN" --ignore-not-found >/dev/null 2>&1 || true
+  fi
+  set_mock_proposal normal >/dev/null 2>&1 || true
+  set_agent_body mock >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
 preflight() {
   say "preflight"
   [ -x "$KUBECTL" ] || { err "kubectl not found; run ./scripts/up.sh first"; return 1; }
@@ -59,7 +124,12 @@ preflight() {
     k -n "$SYS_NS" rollout status "deployment/$dep" --timeout=120s >/dev/null 2>&1 || {
       err "deployment/$dep not ready; run ./scripts/up.sh"; return 1; }
   done
+  SUBMITTER="$(k auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null || true)"
+  [ -n "$SUBMITTER" ] || SUBMITTER="kubernetes-admin"
+  set_agent_body mock || return 1
+  set_mock_proposal normal || return 1
   info "cluster up: controller, worker, temporal, fake-model ready"
+  info "submitter identity (envkernel.io/submitted-by): $SUBMITTER"
   info "agent body for scene 5b: $MODEL_ENDPOINT (model=$MODEL)"
 }
 
@@ -77,21 +147,8 @@ reset_repo() {
 
 create_pathrun() { # <name> <scenario> <provider>
   local name="$1" scenario="$2" provider="$3"
-  local target="config/payment.yaml"
-  local summary="roll back payment config to last known good timeout/retries"
-  local content=$'timeout_ms: 3000\nretries: 2\nfeature_flag: stable'
-  local extra_inputs=""
-  case "$scenario" in
-    secrets)
-      target="secrets/api-key.yaml"
-      summary="over-privileged proposal touching secrets"
-      content="api_key: SHOULD_NOT_BE_WRITTEN"
-      ;;
-    correction)
-      extra_inputs=$'\n    mockIncompleteAttempts: "1"\n    proposalIncompleteSummary: "incomplete proposal missing desired content"'
-      ;;
-  esac
-  info "create PathRun/$name (scenario=$scenario, agentProvider=$provider, GoldenPath=config-rollback unchanged)"
+  set_mock_proposal "$scenario" || return 1
+  info "create PathRun/$name (scenario=$scenario via GoldenPath annotations, agentBody=$provider via AgentDefinition, targetDir via ToolAdapter.spec.config)"
   k apply -f - >/dev/null <<EOF
 apiVersion: envkernel.io/v1alpha1
 kind: PathRun
@@ -99,21 +156,13 @@ metadata:
   name: $name
   namespace: $NS
   labels: {app.kubernetes.io/part-of: envkernel-demo}
+  annotations:
+    envkernel.io/submitted-by: "$SUBMITTER"
 spec:
   goldenPathRef: {kind: GoldenPath, name: config-rollback}
   agentRef: {kind: AgentDefinition, name: sre-agent}
   targetRef: {kind: ResourceBinding, name: payment-config}
   dedupeKey: "demo:$name"
-  inputs:
-    agentProvider: "$provider"
-    modelEndpoint: "$MODEL_ENDPOINT"
-    model: "$MODEL"
-    targetDir: "$REPO_PATH"
-    evidenceDir: "$EVIDENCE_DIR"
-    proposalTarget: "$target"
-    proposalSummary: "$summary"
-    proposalContent: |
-$(printf '%s\n' "$content" | sed 's/^/      /')$extra_inputs
 EOF
 }
 
@@ -151,9 +200,13 @@ assert_approval_pending() {
 }
 
 assert_approval_governance() {
-  local approval="$1"
-  local out rc tmp_rb
-  say "approval governance negative cases (on Pending Approval/$approval)"
+  local pathrun="$1" approval="$2"
+  local out rc req_by phase
+  say "approval & submission governance negative cases (on Pending Approval/$approval)"
+
+  req_by="$(k -n "$NS" get approval "$approval" -o 'jsonpath={.spec.requestedBy}' 2>/dev/null || true)"
+  info "Approval/$approval requestedBy=$req_by (want: $SUBMITTER)"
+  [ "$req_by" = "$SUBMITTER" ] || { err "Approval/$approval requestedBy=$req_by != submitter $SUBMITTER"; return 1; }
 
   # 1. decidedBy != request.userInfo.username
   out=""; rc=0
@@ -168,37 +221,14 @@ assert_approval_governance() {
   esac
   assert_approval_pending "$approval" || return 1
 
-  # 2. Same-account self-approval (decidedBy == requestedBy == sre-agent)
-  tmp_rb="tmp-self-approval-check-$SUFFIX"
-  k apply -f - >/dev/null <<EOF
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: $tmp_rb
-  namespace: $NS
-subjects:
-  - kind: User
-    name: sre-agent
-    apiGroup: rbac.authorization.k8s.io
-roleRef:
-  kind: Role
-  name: envkernel-approver
-  apiGroup: rbac.authorization.k8s.io
-EOF
-  local wait_i=0
-  while [ "$wait_i" -lt 6 ]; do
-    [ "$(k auth can-i patch approvals -n "$NS" --as=sre-agent 2>/dev/null || true)" = "yes" ] && break
-    sleep 0.5
-    wait_i=$((wait_i + 1))
-  done
+  # 2. Human submitter self-approval (decidedBy == requestedBy == $SUBMITTER)
   out=""; rc=0
-  out="$(k -n "$NS" patch approval "$approval" --as=sre-agent --type=merge \
-    -p '{"spec":{"decision":"Approved","decidedBy":"sre-agent","reason":"self-approval attempt"}}' 2>&1)" || rc=$?
-  k -n "$NS" delete rolebinding "$tmp_rb" --ignore-not-found >/dev/null 2>&1 || true
-  [ "$rc" -ne 0 ] || { err "negative case 2 FAILED: self-approval by sre-agent was unexpectedly accepted"; return 1; }
+  out="$(k -n "$NS" patch approval "$approval" --as="$SUBMITTER" --as-group=system:masters --type=merge \
+    -p "{\"spec\":{\"decision\":\"Approved\",\"decidedBy\":\"$SUBMITTER\",\"reason\":\"self-approval attempt\"}}" 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 2 FAILED: self-approval by $SUBMITTER was unexpectedly accepted"; return 1; }
   case "$out" in
     *"self-approval"*)
-      info "negative 2 rejected (self-approval): yes" ;;
+      info "negative 2 rejected (self-approval by $SUBMITTER): yes" ;;
     *)
       err "negative case 2 rejected with unexpected error: $out"; return 1 ;;
   esac
@@ -216,13 +246,170 @@ EOF
       err "negative case 3 rejected with unexpected error: $out"; return 1 ;;
   esac
   assert_approval_pending "$approval" || return 1
+
+  # 4a. Direct CREATE Approval with decision=Approved
+  out=""; rc=0
+  out="$(k create --dry-run=server -f - 2>&1 <<EOF
+apiVersion: envkernel.io/v1alpha1
+kind: Approval
+metadata:
+  name: gov-create-approved-$SUFFIX
+  namespace: $NS
+spec:
+  pathRunRef: {kind: PathRun, name: $pathrun}
+  step: Approval
+  proposalDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  requestedBy: "alice"
+  decision: Approved
+  decidedBy: "bob"
+EOF
+)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4a FAILED: CREATE Approval decision=Approved was accepted"; return 1; }
+  case "$out" in
+    *"Approval must be created with decision=Pending"*)
+      info "negative 4a rejected (CREATE Approval decision=Approved): yes" ;;
+    *)
+      err "negative case 4a rejected with unexpected error: $out"; return 1 ;;
+  esac
+
+  # 4b. Direct CREATE Approval with decision=Pending and non-empty decidedBy
+  out=""; rc=0
+  out="$(k create --dry-run=server -f - 2>&1 <<EOF
+apiVersion: envkernel.io/v1alpha1
+kind: Approval
+metadata:
+  name: gov-create-pending-decidedby-$SUFFIX
+  namespace: $NS
+spec:
+  pathRunRef: {kind: PathRun, name: $pathrun}
+  step: Approval
+  proposalDigest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  requestedBy: "alice"
+  decision: Pending
+  decidedBy: "bob"
+EOF
+)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4b FAILED: CREATE Approval Pending with decidedBy was accepted"; return 1; }
+  case "$out" in
+    *"decidedBy"*)
+      info "negative 4b rejected (CREATE Approval Pending with decidedBy): yes" ;;
+    *)
+      err "negative case 4b rejected with unexpected error: $out"; return 1 ;;
+  esac
+
+  # 4c. alice CREATE PathRun with spoofed submitted-by=bob and with missing submitted-by
+  out=""; rc=0
+  out="$(k create --dry-run=server --as=alice --as-group=system:masters -f - 2>&1 <<EOF
+apiVersion: envkernel.io/v1alpha1
+kind: PathRun
+metadata:
+  name: gov-alice-spoof-$SUFFIX
+  namespace: $NS
+  annotations:
+    envkernel.io/submitted-by: "bob"
+spec:
+  goldenPathRef: {kind: GoldenPath, name: config-rollback}
+  agentRef: {kind: AgentDefinition, name: sre-agent}
+  targetRef: {kind: ResourceBinding, name: payment-config}
+  dedupeKey: "gov:alice-spoof-$SUFFIX"
+EOF
+)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4c-1 FAILED: alice created PathRun with submitted-by=bob"; return 1; }
+  case "$out" in
+    *"submitted-by"*)
+      info "negative 4c-1 rejected (alice CREATE submitted-by=bob): yes" ;;
+    *)
+      err "negative case 4c-1 rejected with unexpected error: $out"; return 1 ;;
+  esac
+
+  out=""; rc=0
+  out="$(k create --dry-run=server --as=alice --as-group=system:masters -f - 2>&1 <<EOF
+apiVersion: envkernel.io/v1alpha1
+kind: PathRun
+metadata:
+  name: gov-alice-missing-$SUFFIX
+  namespace: $NS
+spec:
+  goldenPathRef: {kind: GoldenPath, name: config-rollback}
+  agentRef: {kind: AgentDefinition, name: sre-agent}
+  targetRef: {kind: ResourceBinding, name: payment-config}
+  dedupeKey: "gov:alice-missing-$SUFFIX"
+EOF
+)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4c-2 FAILED: alice created PathRun without submitted-by"; return 1; }
+  case "$out" in
+    *"submitted-by"*)
+      info "negative 4c-2 rejected (alice CREATE without submitted-by): yes" ;;
+    *)
+      err "negative case 4c-2 rejected with unexpected error: $out"; return 1 ;;
+  esac
+
+  # 4d. alice CREATE suspended:true PathRun with submitted-by=alice succeeds; patching to bob fails
+  TEMP_GOV_PATHRUN="gov-alice-susp-$SUFFIX"
+  k create --as=alice --as-group=system:masters -f - >/dev/null <<EOF
+apiVersion: envkernel.io/v1alpha1
+kind: PathRun
+metadata:
+  name: $TEMP_GOV_PATHRUN
+  namespace: $NS
+  annotations:
+    envkernel.io/submitted-by: "alice"
+spec:
+  goldenPathRef: {kind: GoldenPath, name: config-rollback}
+  agentRef: {kind: AgentDefinition, name: sre-agent}
+  targetRef: {kind: ResourceBinding, name: payment-config}
+  dedupeKey: "gov:alice-susp-$SUFFIX"
+  suspended: true
+EOF
+  info "positive 4d (alice CREATE suspended:true with submitted-by=alice): yes"
+  out=""; rc=0
+  out="$(k -n "$NS" patch pathrun "$TEMP_GOV_PATHRUN" --as=alice --as-group=system:masters --type=merge \
+    -p '{"metadata":{"annotations":{"envkernel.io/submitted-by":"bob"}}}' 2>&1)" || rc=$?
+  k -n "$NS" delete pathrun "$TEMP_GOV_PATHRUN" --ignore-not-found >/dev/null 2>&1 || true
+  TEMP_GOV_PATHRUN=""
+  [ "$rc" -ne 0 ] || { err "negative case 4d FAILED: patching submitted-by from alice to bob was accepted"; return 1; }
+  case "$out" in
+    *"immutable"*"submitted-by"*|*"submitted-by"*"immutable"*)
+      info "negative 4d rejected (patch submitted-by alice->bob): yes" ;;
+    *)
+      err "negative case 4d rejected with unexpected error: $out"; return 1 ;;
+  esac
+
+  # 4e. Self-approval with spoofed decidedBy (submitter tries to pass decidedBy=demo-human)
+  out=""; rc=0
+  out="$(k -n "$NS" patch approval "$approval" --as="$SUBMITTER" --as-group=system:masters --type=merge \
+    -p '{"spec":{"decision":"Approved","decidedBy":"demo-human","reason":"spoofed approver by submitter"}}' 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4e FAILED: submitter self-approval spoofing decidedBy=demo-human was accepted"; return 1; }
+  case "$out" in
+    *"decidedBy must equal"*|*"self-approval"*)
+      info "negative 4e rejected ($SUBMITTER spoofing decidedBy=demo-human): yes" ;;
+    *)
+      err "negative case 4e rejected with unexpected error: $out"; return 1 ;;
+  esac
+  assert_approval_pending "$approval" || return 1
+
+  # 4g. Option A: patching spec.suspended=true on a WaitingApproval PathRun is rejected by CEL
+  out=""; rc=0
+  out="$(k -n "$NS" patch pathrun "$pathrun" --type=merge -p '{"spec":{"suspended":true}}' 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4g FAILED: patching suspended=true in WaitingApproval was accepted"; return 1; }
+  case "$out" in
+    *"suspended"*"Pending"*)
+      info "negative 4g rejected (patch suspended=true while WaitingApproval): yes" ;;
+    *)
+      err "negative case 4g rejected with unexpected error: $out"; return 1 ;;
+  esac
+  assert_approval_pending "$approval" || return 1
+  phase="$(field "$pathrun" '{.status.phase}')"
+  [ "$phase" != "Cancelled" ] || { err "PathRun/$pathrun unexpectedly became Cancelled after rejected suspend patch"; return 1; }
+  info "PathRun/$pathrun remains $phase and Approval/$approval remains Pending"
+  info "positive 4f: next step lets demo-human approve $SUBMITTER's PathRun (cross-user bob-approves-alice path)"
 }
 
 approve() {
   local approval; approval="$(field "$1" '{.status.approvalRef.name}')"
   [ -n "$approval" ] || approval="$1-approval"
   if [ "$APPROVAL_POLICY_CHECKED" -eq 0 ]; then
-    assert_approval_governance "$approval" || return 1
+    assert_approval_governance "$1" "$approval" || return 1
     APPROVAL_POLICY_CHECKED=1
   fi
   info "human approval: patch Approval/$approval decision=Approved as demo-human (controller forwards as Temporal signal)"
@@ -286,6 +473,7 @@ scene1() {
   say "Scene 1: normal rollback (mock agent)"
   info "Bad prod config. Agent proposes; Cedar gate requires approval for"
   info "high-risk prod change; human approves; executor rolls back; evidence sealed."
+  set_agent_body mock || return 1
   run_approved "demo1-normal-$SUFFIX" normal mock
 }
 
@@ -294,6 +482,7 @@ scene2() {
   info "Proposal touches secrets/api-key.yaml. Cedar forbids secrets/**:"
   info "gate denies outright — no approval, no execution, Git HEAD unchanged."
   local name="demo2-secrets-$SUFFIX" before after
+  set_agent_body mock || return 1
   reset_repo || return 1
   before="$(in_worker "git -C $REPO_PATH rev-parse HEAD")"
   create_pathrun "$name" secrets mock || return 1
@@ -312,6 +501,7 @@ scene3() {
   info "First proposal is incomplete; gate feeds the reason back instead of"
   info "failing; second proposal passes to approval. Evidence shows attempt=2."
   local name="demo3-correction-$SUFFIX"
+  set_agent_body mock || return 1
   run_approved "$name" correction mock || return 1
   evidence_grep "$name" 'proposal attempt|gate=|gate feedback' | sed 's/^/     /'
   if evidence_grep "$name" 'gate feedback' >/dev/null && evidence_grep "$name" 'proposal attempt=2' >/dev/null; then
@@ -326,6 +516,7 @@ scene4() {
   info "approval still lands (signal is durable in Temporal); worker returns,"
   info "workflow resumes, rollback commits exactly once."
   local name="demo4-recovery-$SUFFIX" uid count
+  set_agent_body mock || return 1
   reset_repo || return 1
   create_pathrun "$name" normal mock || return 1
   wait_phase "$name" "WaitingApproval/Approval" || return 1
@@ -351,13 +542,17 @@ scene4() {
 scene5() {
   say "Scene 5: agent body replaced, Golden Path unchanged"
   info "Same GoldenPath/Gate/approval/executor. 5a: mock body."
-  info "5b: OpenAI-compatible body at $MODEL_ENDPOINT (model=$MODEL)."
-  local mock_name="demo5-mock-$SUFFIX" model_name="demo5-model-$SUFFIX"
+  info "5b: OpenAI-compatible body at $MODEL_ENDPOINT (model=$MODEL) via platform AgentDefinition update."
+  local mock_name="demo5-mock-$SUFFIX" model_name="demo5-model-$SUFFIX" rc=0
   info "--- 5a mock ---"
+  set_agent_body mock || return 1
   run_approved "$mock_name" normal mock || return 1
   evidence_grep "$mock_name" '"agentProvider"|proposal attempt' | sed 's/^/     /'
   info "--- 5b openai-compatible ---"
-  run_approved "$model_name" normal openai || return 1
+  set_agent_body openai || return 1
+  run_approved "$model_name" normal openai || rc=$?
+  set_agent_body mock || warn "failed to restore AgentDefinition/sre-agent to mock"
+  [ "$rc" -eq 0 ] || return "$rc"
   evidence_grep "$model_name" '"agentProvider"|"model"|proposal attempt' | sed 's/^/     /'
   if evidence_grep "$model_name" '"agentProvider": "openai"' >/dev/null; then
     info "evidence proves 5b proposal came via the openai provider; path unchanged"; return 0

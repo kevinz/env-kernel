@@ -120,6 +120,13 @@ metadata:
     envkernel.io/prompt-context-file: "config/payment.yaml"
     envkernel.io/validator-target: "config/payment.yaml"
     envkernel.io/validator-contains: "timeout_ms: 3000\nretries: 2\nfeature_flag: stable"
+    envkernel.io/mock-proposal-target: "config/payment.yaml"
+    envkernel.io/mock-proposal-files: "config/payment.yaml"
+    envkernel.io/mock-proposal-summary: "roll back payment config to stable"
+    envkernel.io/mock-proposal-content: |
+      timeout_ms: 3000
+      retries: 2
+      feature_flag: stable
 spec:
   displayName: Production config rollback with metric Gate
   owner: payment-sre
@@ -150,6 +157,7 @@ spec:
   tool: git-config-rollback-metrics
   taskQueue: env-kernel-tools-gate-prometheus
   config:
+    targetDir: "/data/payment-config"
     metrics.url: "http://prometheus.payment-metrics-prod.svc.cluster.local:9090"
     verify.query: 'avg_over_time(payment_error_rate{job="payment-demo"}[10s])'
     verify.threshold: "0.05"

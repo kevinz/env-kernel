@@ -121,6 +121,13 @@ metadata:
     envkernel.io/prompt-context-file: "data/orders_daily.csv"
     envkernel.io/validator-target: "data/orders_daily.csv"
     envkernel.io/validator-contains: "date,orders,revenue"
+    envkernel.io/mock-proposal-target: "data/orders_daily.csv"
+    envkernel.io/mock-proposal-files: "data/orders_daily.csv"
+    envkernel.io/mock-proposal-summary: "dedupe double-counted 2026-12-17 orders row (2408 -> 1204)"
+    envkernel.io/mock-proposal-content: |
+      date,orders,revenue
+      2026-12-16,1180,96410.25
+      2026-12-17,1204,98231.50
 spec:
   displayName: Production dataset correction
   owner: analytics-data
@@ -149,6 +156,8 @@ metadata: {name: dataset-correction, namespace: analytics-prod}
 spec:
   tool: dataset-correction
   taskQueue: env-kernel-tools-dataset
+  config:
+    targetDir: "/data/orders-dataset"
   inputSchemaRef:
     repository: "git:env-kernel-dataset-paths"
     revision: main

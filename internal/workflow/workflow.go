@@ -69,6 +69,17 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 		return seal(ctx, &act, in, out)
 	}
 
+	// Recompute canonical ProposalDigest immediately before Apply as defense
+	// in depth across activity/signal boundaries.
+	expectedDigest := contract.ProposalDigest(in, proposal)
+	if proposal.Digest == "" || proposal.Digest != expectedDigest {
+		record(fmt.Sprintf("proposal digest mismatch before apply: got %q want %q", proposal.Digest, expectedDigest))
+		out.Phase = "Denied"
+		state.Phase = "Denied"
+		state.Step = "ProposalDigestCheck"
+		return seal(ctx, &act, in, out)
+	}
+
 	state.Step = "ToolApply"
 	// Enforce CredentialBroker preconditions before dispatching Apply (ADR-0006):
 	// ToolGrant must precede any brokered credential request, and the spec must
@@ -228,6 +239,7 @@ func resolveApprovedProposal(
 		if err := workflow.ExecuteActivity(proposalCtx, act.AgentProposal, in, attempt, feedback).Get(ctx, &proposal); err != nil {
 			return contract.Proposal{}, false, err
 		}
+		state.ProposalDigest = proposal.Digest
 		record("proposal attempt=" + strconv.Itoa(attempt) + " source=" + proposal.Source + " digest=" + proposal.Digest)
 
 		state.Step = "Gate"
@@ -252,12 +264,32 @@ func resolveApprovedProposal(
 		case "RequireApproval":
 			state.Phase = "WaitingApproval"
 			state.Step = "Approval"
+			state.ProposalDigest = proposal.Digest
 			record("waiting approval signal")
 			var approval contract.Approval
-			workflow.GetSignalChannel(ctx, contract.ApprovalSignal).Receive(ctx, &approval)
+			cancelled := false
+			sel := workflow.NewSelector(ctx)
+			sel.AddReceive(workflow.GetSignalChannel(ctx, contract.ApprovalSignal), func(c workflow.ReceiveChannel, _ bool) {
+				c.Receive(ctx, &approval)
+			})
+			sel.AddReceive(ctx.Done(), func(workflow.ReceiveChannel, bool) {
+				cancelled = true
+			})
+			sel.Select(ctx)
+			if cancelled {
+				state.Phase = "Cancelled"
+				state.Step = "Cancelled"
+				record("workflow cancelled while waiting approval")
+				return contract.Proposal{}, false, ctx.Err()
+			}
 			if !approval.Approved {
 				state.Phase = "Denied"
 				record("approval rejected by " + approval.By)
+				return contract.Proposal{}, false, nil
+			}
+			if proposal.Digest == "" || approval.ProposalDigest == "" || approval.ProposalDigest != proposal.Digest {
+				state.Phase = "Denied"
+				record(fmt.Sprintf("approval digest mismatch: got %q want %q", approval.ProposalDigest, proposal.Digest))
 				return contract.Proposal{}, false, nil
 			}
 			approved = true
