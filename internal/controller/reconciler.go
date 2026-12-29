@@ -23,6 +23,9 @@ import (
 
 const (
 	submittedByAnnotation                    = "envkernel.io/submitted-by"
+	suspendRequestedByAnnotation             = "envkernel.io/suspend-requested-by"
+	suspendReasonAnnotation                  = "envkernel.io/suspend-reason"
+	emergencyStopSentCondition               = "EmergencyStopSignalSent"
 	approvalTTLAnnotation                    = "envkernel.io/approval-ttl"
 	mockProposalTargetAnnotation             = "envkernel.io/mock-proposal-target"
 	mockProposalFilesAnnotation              = "envkernel.io/mock-proposal-files"
@@ -79,22 +82,24 @@ func (r *PathRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return r.failPathRun(ctx, &run, "Validation", "InvalidSpec", err.Error())
 	}
 	if run.Spec.Suspended {
-		if run.Status.WorkflowID == "" {
+		if run.Status.WorkflowID == "" && run.Status.Pinned != nil && r.Temporal != nil && r.Driver == nil {
+			// Guard against a prior ExecuteWorkflow whose Status().Update lost a 409
+			// Conflict race against the user's spec.suspended=true patch.
+			candidateID := fmt.Sprintf("pathrun-%s", run.UID)
+			if _, err := r.Temporal.DescribeWorkflowExecution(ctx, candidateID, ""); err == nil {
+				run.Status.WorkflowID = candidateID
+			} else if !isTemporalNotFound(err) {
+				return ctrl.Result{}, fmt.Errorf("probe workflow %s on suspended PathRun: %w", candidateID, err)
+			}
+		}
+		if run.Status.WorkflowID == "" &&
+			run.Status.Phase != v1alpha1.PathRunRunning &&
+			run.Status.Phase != v1alpha1.PathRunWaitingApproval {
 			run.Status.Phase = v1alpha1.PathRunPending
 			run.Status.CurrentStep = "Suspended"
 			return r.updatePathRunStatus(ctx, &run, 0)
 		}
-		// Option A: spec.suspended only applies before workflow start (Pending).
-		// Do not cancel or terminate an already-started workflow; record the
-		// rejection and continue normal driver reconciliation.
-		log.FromContext(ctx).Info("ignoring spec.suspended on already-started PathRun; continuing execution",
-			"pathrun", run.Name, "workflowID", run.Status.WorkflowID, "phase", run.Status.Phase)
-		setCondition(&run, v1alpha1.Condition{
-			Type:    "SuspendRejected",
-			Status:  "True",
-			Reason:  "AlreadyStarted",
-			Message: "spec.suspended only applies while PathRun is Pending before workflow start; continuing execution",
-		})
+		return r.executionDriver().ReconcileRun(ctx, &run, nil, "")
 	}
 
 	// Preserve strict pinning for already-started Temporal workflows and
@@ -184,6 +189,27 @@ func (r *PathRunReconciler) updatePathRunStatus(ctx context.Context, run *v1alph
 	return ctrl.Result{}, nil
 }
 
+func parseEmergencyStopAnnotations(run *v1alpha1.PathRun) (string, string, error) {
+	by := strings.TrimSpace(run.Annotations[suspendRequestedByAnnotation])
+	if by == "" {
+		return "", "", fmt.Errorf("missing or empty annotation %q on emergency-stopped PathRun", suspendRequestedByAnnotation)
+	}
+	if contract.IsControllerActor(by) {
+		return "", "", fmt.Errorf("controller identity %q is forbidden in %q", by, suspendRequestedByAnnotation)
+	}
+	rawReason, ok := run.Annotations[suspendReasonAnnotation]
+	if !ok || strings.TrimSpace(rawReason) == "" {
+		return "", "", fmt.Errorf("missing or empty annotation %q on emergency-stopped PathRun", suspendReasonAnnotation)
+	}
+	if len(rawReason) > contract.MaxStopReasonBytes {
+		return "", "", fmt.Errorf("annotation %q length %d exceeds max %d bytes", suspendReasonAnnotation, len(rawReason), contract.MaxStopReasonBytes)
+	}
+	if hasControlChar(rawReason) {
+		return "", "", fmt.Errorf("annotation %q must not contain control characters", suspendReasonAnnotation)
+	}
+	return by, rawReason, nil
+}
+
 type mockDriver struct {
 	r *PathRunReconciler
 }
@@ -191,6 +217,32 @@ type mockDriver struct {
 func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, resolved *resolvedRefs, environment string) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 	r := d.r
+
+	// In-flight emergency stop takes precedence over WaitingApproval (even if Approved).
+	if run.Spec.Suspended && (run.Status.WorkflowID != "" ||
+		run.Status.Phase == v1alpha1.PathRunRunning ||
+		run.Status.Phase == v1alpha1.PathRunWaitingApproval) {
+		by, reason, err := parseEmergencyStopAnnotations(run)
+		if err != nil {
+			return r.failPathRun(ctx, run, "EmergencyStopCheck", "InvalidEmergencyStopMetadata", err.Error())
+		}
+		msg := fmt.Sprintf("emergency stop requested by %s: %s", by, reason)
+		run.Status.Phase = v1alpha1.PathRunCancelled
+		run.Status.CurrentStep = "EmergencyStopped"
+		setCondition(run, v1alpha1.Condition{
+			Type:    "Ready",
+			Status:  "False",
+			Reason:  "EmergencyStopped",
+			Message: msg,
+		})
+		if err := r.ensureEvidence(ctx, run); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.recordEvidenceCondition(ctx, run, "EmergencyStopped", msg); err != nil {
+			return ctrl.Result{}, err
+		}
+		return r.updatePathRunStatus(ctx, run, 0)
+	}
 
 	// WaitingApproval is a stable state until the Approval decision changes.
 	if run.Status.Phase == v1alpha1.PathRunWaitingApproval && run.Status.ApprovalRef != nil {
@@ -239,6 +291,13 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 				}
 				return r.failPathRun(ctx, run, "ApprovalIdentityCheck", "ApprovalIdentityInvalid", err.Error())
 			}
+			if err := r.verifyResourceBindingAlive(ctx, run); err != nil {
+				var unboundErr *bindingUnboundError
+				if errors.As(err, &unboundErr) {
+					return r.failPathRun(ctx, run, "ResourceBindingCheck", unboundErr.reason, unboundErr.Error())
+				}
+				return ctrl.Result{}, err
+			}
 			if err := r.verifyToolGrantAlive(ctx, run); err != nil {
 				var revokedErr *grantRevokedError
 				if errors.As(err, &revokedErr) {
@@ -260,6 +319,13 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 			}
 			return r.updatePathRunStatus(ctx, run, 0)
 		default:
+			if err := r.verifyResourceBindingAlive(ctx, run); err != nil {
+				var unboundErr *bindingUnboundError
+				if errors.As(err, &unboundErr) {
+					return r.failPathRun(ctx, run, "ResourceBindingCheck", unboundErr.reason, unboundErr.Error())
+				}
+				return ctrl.Result{}, err
+			}
 			return ctrl.Result{}, nil
 		}
 	}

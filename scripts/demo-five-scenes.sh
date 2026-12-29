@@ -105,9 +105,25 @@ print(json.dumps({
 }
 
 TEMP_GOV_PATHRUN=""
+TEMP_STOP_PATHRUN=""
+TEMP_UNBOUND_PR=""
+TEMP_UNBOUND_GRANT=""
+TEMP_UNBOUND_RB=""
 cleanup() {
   if [ -n "$TEMP_GOV_PATHRUN" ]; then
     k -n "$NS" delete pathrun "$TEMP_GOV_PATHRUN" --ignore-not-found >/dev/null 2>&1 || true
+  fi
+  if [ -n "$TEMP_STOP_PATHRUN" ]; then
+    k -n "$NS" delete pathrun "$TEMP_STOP_PATHRUN" --ignore-not-found >/dev/null 2>&1 || true
+  fi
+  if [ -n "$TEMP_UNBOUND_PR" ]; then
+    k -n "$NS" delete pathrun "$TEMP_UNBOUND_PR" --ignore-not-found >/dev/null 2>&1 || true
+  fi
+  if [ -n "$TEMP_UNBOUND_GRANT" ]; then
+    k -n "$NS" delete toolgrant "$TEMP_UNBOUND_GRANT" --ignore-not-found >/dev/null 2>&1 || true
+  fi
+  if [ -n "$TEMP_UNBOUND_RB" ]; then
+    k -n "$NS" delete resourcebinding "$TEMP_UNBOUND_RB" --ignore-not-found >/dev/null 2>&1 || true
   fi
   set_mock_proposal normal >/dev/null 2>&1 || true
   set_agent_body mock >/dev/null 2>&1 || true
@@ -437,19 +453,151 @@ EOF
   esac
   assert_approval_pending "$approval" || return 1
 
-  # 4g. Option A: patching spec.suspended=true on a WaitingApproval PathRun is rejected by CEL
+  # 4g. Bare spec.suspended=true on a WaitingApproval PathRun without emergency-stop annotations is rejected by CEL
   out=""; rc=0
-  out="$(k -n "$NS" patch pathrun "$pathrun" --type=merge -p '{"spec":{"suspended":true}}' 2>&1)" || rc=$?
-  [ "$rc" -ne 0 ] || { err "negative case 4g FAILED: patching suspended=true in WaitingApproval was accepted"; return 1; }
+  out="$(k -n "$NS" patch pathrun "$pathrun" --as=demo-human --type=merge -p '{"spec":{"suspended":true}}' 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4g FAILED: bare suspended=true without annotations in WaitingApproval was accepted"; return 1; }
   case "$out" in
-    *"suspended"*"Pending"*)
-      info "negative 4g rejected (patch suspended=true while WaitingApproval): yes" ;;
+    *"suspend-requested-by"*"suspend-reason"*|*"in-flight emergency stop"*)
+      info "negative 4g rejected (bare suspended=true without emergency-stop annotations): yes" ;;
     *)
       err "negative case 4g rejected with unexpected error: $out"; return 1 ;;
   esac
   assert_approval_pending "$approval" || return 1
   phase="$(field "$pathrun" '{.status.phase}')"
   [ "$phase" != "Cancelled" ] || { err "PathRun/$pathrun unexpectedly became Cancelled after rejected suspend patch"; return 1; }
+
+  # 4k. CREATE PathRun pre-planting suspend-requested-by is rejected by CEL (anti-lockout)
+  out=""; rc=0
+  out="$(k create --dry-run=server --as=alice --as-group=system:masters -f - 2>&1 <<EOF
+apiVersion: envkernel.io/v1alpha1
+kind: PathRun
+metadata:
+  name: gov-preplant-stop-$SUFFIX
+  namespace: $NS
+  annotations:
+    envkernel.io/submitted-by: "alice"
+    envkernel.io/suspend-requested-by: "alice"
+spec:
+  goldenPathRef: {kind: GoldenPath, name: config-rollback}
+  agentRef: {kind: AgentDefinition, name: sre-agent}
+  targetRef: {kind: ResourceBinding, name: payment-config}
+  dedupeKey: "gov:preplant-stop-$SUFFIX"
+EOF
+)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4k FAILED: CREATE PathRun with pre-planted suspend-requested-by was accepted"; return 1; }
+  case "$out" in
+    *"cannot be set on CREATE"*)
+      info "negative 4k rejected (CREATE pre-planting suspend-requested-by): yes" ;;
+    *)
+      err "negative case 4k rejected with unexpected error: $out"; return 1 ;;
+  esac
+
+  # 4l. sre-agent SA attempting to patch PathRun for emergency stop is Forbidden by RBAC
+  out=""; rc=0
+  out="$(k -n "$NS" patch pathrun "$pathrun" --as="system:serviceaccount:$NS:sre-agent" --type=merge \
+    -p "{\"metadata\":{\"annotations\":{\"envkernel.io/suspend-requested-by\":\"system:serviceaccount:$NS:sre-agent\",\"envkernel.io/suspend-reason\":\"agent cross-run DoS attempt\"}},\"spec\":{\"suspended\":true}}" 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4l FAILED: sre-agent was allowed to patch PathRun"; return 1; }
+  case "$out" in
+    *"Forbidden"*|*"cannot patch resource"*)
+      info "negative 4l rejected (sre-agent patch pathruns Forbidden): yes" ;;
+    *)
+      err "negative case 4l rejected with unexpected error: $out"; return 1 ;;
+  esac
+  assert_approval_pending "$approval" || return 1
+
+  # 4m. Unbound ResourceBinding (status.bound=false) is rejected fail-closed before workflow start
+  TEMP_UNBOUND_RB="gov-unbound-target-$SUFFIX"
+  TEMP_UNBOUND_GRANT="gov-unbound-grant-$SUFFIX"
+  TEMP_UNBOUND_PR="gov-unbound-run-$SUFFIX"
+  k apply -f - >/dev/null <<EOF
+apiVersion: envkernel.io/v1alpha1
+kind: ResourceBinding
+metadata:
+  name: $TEMP_UNBOUND_RB
+  namespace: $NS
+spec:
+  form: Bound
+  targetRef: {kind: GitRepository, name: payment-api-config-unbound}
+  externalID: "git:unbound-check-$SUFFIX"
+  risk: High
+---
+apiVersion: envkernel.io/v1alpha1
+kind: ToolGrant
+metadata:
+  name: $TEMP_UNBOUND_GRANT
+  namespace: $NS
+spec:
+  subjectRef: {kind: AgentDefinition, name: sre-agent}
+  tool: git-config-rollback
+  toolAdapterRef: {kind: ToolAdapter, name: git-config-rollback}
+  targetRef: {kind: ResourceBinding, name: $TEMP_UNBOUND_RB}
+  actions: ["apply", "verify"]
+  maxRisk: High
+---
+apiVersion: envkernel.io/v1alpha1
+kind: PathRun
+metadata:
+  name: $TEMP_UNBOUND_PR
+  namespace: $NS
+  annotations:
+    envkernel.io/submitted-by: "$SUBMITTER"
+spec:
+  goldenPathRef: {kind: GoldenPath, name: config-rollback}
+  agentRef: {kind: AgentDefinition, name: sre-agent}
+  targetRef: {kind: ResourceBinding, name: $TEMP_UNBOUND_RB}
+  dedupeKey: "gov:unbound-$SUFFIX"
+EOF
+  wait_phase "$TEMP_UNBOUND_PR" "Failed/ResourceBindingCheck" || return 1
+  local ub_reason ub_wf ub_ev
+  ub_reason="$(field "$TEMP_UNBOUND_PR" '{.status.conditions[?(@.type=="Ready")].reason}')"
+  ub_wf="$(field "$TEMP_UNBOUND_PR" '{.status.workflowID}')"
+  ub_ev="$(field "$TEMP_UNBOUND_PR" '{.status.evidenceRef.name}')"
+  [ "$ub_reason" = "ResourceBindingNotBound" ] || { err "negative case 4m expected ResourceBindingNotBound, got $ub_reason"; return 1; }
+  [ -z "$ub_wf" ] || { err "negative case 4m expected empty workflowID, got $ub_wf"; return 1; }
+  [ -n "$ub_ev" ] || { err "negative case 4m expected EvidenceBundle ref"; return 1; }
+  info "negative 4m rejected (unbound ResourceBinding -> Failed/ResourceBindingCheck, reason=$ub_reason, workflowID=<empty>, evidence=$ub_ev): yes"
+  k -n "$NS" delete pathrun "$TEMP_UNBOUND_PR" --ignore-not-found >/dev/null 2>&1 || true
+  k -n "$NS" delete toolgrant "$TEMP_UNBOUND_GRANT" --ignore-not-found >/dev/null 2>&1 || true
+  k -n "$NS" delete resourcebinding "$TEMP_UNBOUND_RB" --ignore-not-found >/dev/null 2>&1 || true
+  TEMP_UNBOUND_PR=""; TEMP_UNBOUND_GRANT=""; TEMP_UNBOUND_RB=""
+
+  # 4n. Live in-flight emergency stop on independent temporary PathRun (Cancelled + Apply=0 + Evidence sealed + unset rejected)
+  TEMP_STOP_PATHRUN="gov-estop-$SUFFIX"
+  local head_before_stop head_after_stop
+  head_before_stop="$(in_worker "git -C $REPO_PATH rev-parse HEAD")"
+  create_pathrun "$TEMP_STOP_PATHRUN" normal mock || return 1
+  wait_phase "$TEMP_STOP_PATHRUN" "WaitingApproval/Approval" || return 1
+  info "emergency stop: patch PathRun/$TEMP_STOP_PATHRUN spec.suspended=true as demo-human"
+  k -n "$NS" patch pathrun "$TEMP_STOP_PATHRUN" --as=demo-human --type=merge \
+    -p '{"metadata":{"annotations":{"envkernel.io/suspend-requested-by":"demo-human","envkernel.io/suspend-reason":"live emergency stop verification"}},"spec":{"suspended":true}}' >/dev/null
+  wait_phase "$TEMP_STOP_PATHRUN" "Cancelled/EmergencyStopped" || return 1
+  head_after_stop="$(in_worker "git -C $REPO_PATH rev-parse HEAD")"
+  [ "$head_before_stop" = "$head_after_stop" ] || { err "positive 4n FAILED: Git HEAD moved after emergency stop ($head_before_stop -> $head_after_stop)"; return 1; }
+  assert_config bad || return 1
+  assert_evidence "$TEMP_STOP_PATHRUN" || return 1
+  if ! evidence_grep "$TEMP_STOP_PATHRUN" '"emergencyStop"' >/dev/null || \
+     ! evidence_grep "$TEMP_STOP_PATHRUN" '"requestedBy": "demo-human"' >/dev/null || \
+     ! evidence_grep "$TEMP_STOP_PATHRUN" '"applyDispatched": false' >/dev/null; then
+    err "positive 4n FAILED: sealed evidence missing emergencyStop record"; return 1
+  fi
+  info "positive 4n emergency stop verified (Cancelled/EmergencyStopped, Apply=0, EvidenceBundle sealed with emergencyStop record)"
+
+  out=""; rc=0
+  out="$(k -n "$NS" patch pathrun "$TEMP_STOP_PATHRUN" --as=demo-human --type=merge -p '{"spec":{"suspended":false}}' 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || { err "negative case 4n-unset FAILED: flipping suspended back to false was accepted"; return 1; }
+  case "$out" in
+    *"cannot be unset"*|*"terminal PathRun spec cannot be modified"*)
+      info "negative 4n-unset rejected (flipping spec.suspended back to false): yes" ;;
+    *)
+      err "negative case 4n-unset rejected with unexpected error: $out"; return 1 ;;
+  esac
+  k -n "$NS" delete pathrun "$TEMP_STOP_PATHRUN" --ignore-not-found >/dev/null 2>&1 || true
+  TEMP_STOP_PATHRUN=""
+
+  assert_approval_pending "$approval" || return 1
+  phase="$(field "$pathrun" '{.status.phase}')"
+  [ "$phase" = "WaitingApproval" ] || { err "PathRun/$pathrun left WaitingApproval during governance checks: $phase"; return 1; }
   info "PathRun/$pathrun remains $phase and Approval/$approval remains Pending"
   info "positive 4f: next step lets demo-human approve $SUBMITTER's PathRun (cross-user bob-approves-alice path)"
 }

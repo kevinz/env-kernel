@@ -33,17 +33,43 @@ func (v fakeEncodedValue) Get(valuePtr any) error {
 	return json.Unmarshal(v.data, valuePtr)
 }
 
+type fakeWorkflowRun struct {
+	temporalclient.WorkflowRun
+	out contract.Output
+	err error
+}
+
+func (r fakeWorkflowRun) Get(_ context.Context, valuePtr any) error {
+	if r.err != nil {
+		return r.err
+	}
+	if p, ok := valuePtr.(*contract.Output); ok {
+		*p = r.out
+		return nil
+	}
+	data, err := json.Marshal(r.out)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, valuePtr)
+}
+
 type fakeWorkflowTemporalClient struct {
 	temporalclient.Client
-	signals   []recordedSignal
-	cancels   []string
-	starts    []string
-	getCalled bool
-	cancelErr error
-	status    enumspb.WorkflowExecutionStatus
-	statuses  []enumspb.WorkflowExecutionStatus
-	state     contract.State
-	queryErr  error
+	signals        []recordedSignal
+	cancels        []string
+	starts         []string
+	described      []string
+	getCalled      bool
+	cancelErr      error
+	signalErr      error
+	describeErr    error
+	workflowOutput contract.Output
+	workflowGetErr error
+	status         enumspb.WorkflowExecutionStatus
+	statuses       []enumspb.WorkflowExecutionStatus
+	state          contract.State
+	queryErr       error
 }
 
 func (f *fakeWorkflowTemporalClient) ExecuteWorkflow(_ context.Context, opts temporalclient.StartWorkflowOptions, _ any, _ ...any) (temporalclient.WorkflowRun, error) {
@@ -53,7 +79,7 @@ func (f *fakeWorkflowTemporalClient) ExecuteWorkflow(_ context.Context, opts tem
 
 func (f *fakeWorkflowTemporalClient) SignalWorkflow(_ context.Context, workflowID, _ string, signalName string, arg any) error {
 	f.signals = append(f.signals, recordedSignal{workflowID: workflowID, signalName: signalName, arg: arg})
-	return nil
+	return f.signalErr
 }
 
 func (f *fakeWorkflowTemporalClient) CancelWorkflow(_ context.Context, workflowID, _ string) error {
@@ -61,7 +87,11 @@ func (f *fakeWorkflowTemporalClient) CancelWorkflow(_ context.Context, workflowI
 	return f.cancelErr
 }
 
-func (f *fakeWorkflowTemporalClient) DescribeWorkflowExecution(_ context.Context, _ string, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+func (f *fakeWorkflowTemporalClient) DescribeWorkflowExecution(_ context.Context, wfID string, _ string) (*workflowservice.DescribeWorkflowExecutionResponse, error) {
+	f.described = append(f.described, wfID)
+	if f.describeErr != nil {
+		return nil, f.describeErr
+	}
 	status := f.status
 	if len(f.statuses) > 0 {
 		status = f.statuses[0]
@@ -82,7 +112,7 @@ func (f *fakeWorkflowTemporalClient) QueryWorkflow(_ context.Context, _ string, 
 
 func (f *fakeWorkflowTemporalClient) GetWorkflow(_ context.Context, _ string, _ string) temporalclient.WorkflowRun {
 	f.getCalled = true
-	return nil
+	return fakeWorkflowRun{out: f.workflowOutput, err: f.workflowGetErr}
 }
 
 func testApprovalHMACKey() string {
@@ -252,7 +282,7 @@ func TestSyncApprovalSignalCarriesProposalDigest(t *testing.T) {
 			ExpiresAt:       expAt,
 		},
 	}
-	c := newMemClient(scheme, run, approval)
+	c := newMemClient(scheme, append(baseToolGrantTestObjects(), run, approval)...)
 	r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC, Now: func() time.Time { return fixedNow }}
 
 	if err := r.syncApprovalSignal(context.Background(), run, run.Status.WorkflowID); err != nil {
@@ -549,7 +579,7 @@ func TestRequestedByFailClosedAndTestOnlyFallback(t *testing.T) {
 	})
 }
 
-func TestSuspendedPathRunOptionA(t *testing.T) {
+func TestSuspendedPathRunTwoPhase(t *testing.T) {
 	t.Run("created suspended stays Pending then starts after unsuspending", func(t *testing.T) {
 		scheme := newTestScheme(t)
 		spec := validSpec()
@@ -602,18 +632,23 @@ func TestSuspendedPathRunOptionA(t *testing.T) {
 		}
 	})
 
-	t.Run("started and suspended does not cancel and still forwards approval signal", func(t *testing.T) {
-		t.Setenv(contract.ApprovalHMACKeyEnv, testApprovalHMACKey())
+	t.Run("started and suspended skips approval forwarding and sends signed emergency_stop signal", func(t *testing.T) {
+		key := testApprovalHMACKey()
+		t.Setenv(contract.ApprovalHMACKeyEnv, key)
 		prev, prevDigest, expAt := testApprovalPreviewFixture()
 		scheme := newTestScheme(t)
 		spec := validSpec()
 		spec.Suspended = true
 		run := &v1alpha1.PathRun{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:        "run-susp-1",
-				Namespace:   "payment-prod",
-				UID:         "uid-susp-1",
-				Annotations: map[string]string{submittedByAnnotation: "alice"},
+				Name:      "run-susp-1",
+				Namespace: "payment-prod",
+				UID:       "uid-susp-1",
+				Annotations: map[string]string{
+					submittedByAnnotation:        "alice",
+					suspendRequestedByAnnotation: "demo-human",
+					suspendReasonAnnotation:      "emergency stop during approval",
+				},
 			},
 			Spec: spec,
 			Status: v1alpha1.PathRunStatus{
@@ -646,7 +681,7 @@ func TestSuspendedPathRunOptionA(t *testing.T) {
 				ApprovalExpiresAt: expAt,
 			},
 		}
-		c := newMemClient(scheme, run, approval)
+		c := newMemClient(scheme, append(baseToolGrantTestObjects(), run, approval)...)
 		r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC}
 
 		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "run-susp-1"}}
@@ -654,26 +689,39 @@ func TestSuspendedPathRunOptionA(t *testing.T) {
 			t.Fatalf("Reconcile failed: %v", err)
 		}
 		if len(fakeTC.cancels) != 0 {
-			t.Fatalf("Option A must never call CancelWorkflow, got %v", fakeTC.cancels)
+			t.Fatalf("emergency stop must never call CancelWorkflow, got %v", fakeTC.cancels)
 		}
-		if len(fakeTC.signals) != 1 {
-			t.Fatalf("approval signal must still be forwarded, got %+v", fakeTC.signals)
+		if len(fakeTC.signals) != 1 || fakeTC.signals[0].signalName != contract.EmergencyStopSignal {
+			t.Fatalf("expected 1 emergency_stop signal and 0 approval signals, got %+v", fakeTC.signals)
+		}
+		stopSig, ok := fakeTC.signals[0].arg.(contract.EmergencyStop)
+		if !ok || stopSig.RequestedBy != "demo-human" || stopSig.Reason != "emergency stop during approval" {
+			t.Fatalf("unexpected stop signal payload: %+v", fakeTC.signals[0].arg)
+		}
+		vr := contract.VerifyEmergencyStopSignal(key, "", contract.VerifyStopSignatureRequest{
+			WorkflowID:  "pathrun-uid-susp-1",
+			PathRunID:   "uid-susp-1",
+			RequestedBy: stopSig.RequestedBy,
+			Reason:      stopSig.Reason,
+			Signature:   stopSig.Signature,
+		})
+		if !vr.Valid {
+			t.Fatalf("emergency stop signal failed HMAC verification: %+v", vr)
 		}
 		var got v1alpha1.PathRun
 		if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
 			t.Fatal(err)
 		}
-		if got.Status.Phase == v1alpha1.PathRunCancelled {
-			t.Fatalf("PathRun must not transition to Cancelled, got %+v", got.Status)
+		if !hasConditionTrue(&got, emergencyStopSentCondition) {
+			t.Fatalf("expected %s=True condition in PathRun.status.conditions, got %+v", emergencyStopSentCondition, got.Status.Conditions)
 		}
-		foundCond := false
-		for _, cond := range got.Status.Conditions {
-			if cond.Type == "SuspendRejected" && cond.Reason == "AlreadyStarted" {
-				foundCond = true
-			}
+
+		// Second reconcile must be idempotent (0 duplicate signals).
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("second Reconcile failed: %v", err)
 		}
-		if !foundCond {
-			t.Fatalf("expected SuspendRejected/AlreadyStarted condition, got %+v", got.Status.Conditions)
+		if len(fakeTC.signals) != 1 {
+			t.Fatalf("expected idempotent 1 emergency_stop signal across reconciles, got %+v", fakeTC.signals)
 		}
 	})
 }
@@ -711,31 +759,43 @@ func TestProjectWorkflowStateHandlesCanceledAndTerminated(t *testing.T) {
 	}
 }
 
-func TestSuspendedMockDriverAndReconcileMockOptionA(t *testing.T) {
+func TestSuspendedMockDriverAndReconcileMockTwoPhase(t *testing.T) {
 	spec := validSpec()
 	spec.Suspended = true
 
-	// ReconcileMock: unstarted -> Pending/Suspended; started -> continues normal progression (never Cancelled).
+	// ReconcileMock: unstarted -> Pending/Suspended; started -> Cancelled/EmergencyStopped.
 	st1, _, err := ReconcileMock(spec, v1alpha1.PathRunStatus{}, v1alpha1.RiskHigh, "prod")
 	if err != nil || st1.Phase != v1alpha1.PathRunPending || st1.CurrentStep != "Suspended" {
 		t.Fatalf("ReconcileMock unstarted suspended got status=%+v err=%v", st1, err)
 	}
 	st2, _, err := ReconcileMock(spec, v1alpha1.PathRunStatus{Phase: v1alpha1.PathRunRunning, WorkflowID: "pathrun-mock"}, v1alpha1.RiskHigh, "prod")
-	if err != nil || st2.Phase != v1alpha1.PathRunWaitingApproval {
-		t.Fatalf("ReconcileMock started suspended should continue to WaitingApproval, got status=%+v err=%v", st2, err)
+	if err != nil || st2.Phase != v1alpha1.PathRunCancelled || st2.CurrentStep != "EmergencyStopped" {
+		t.Fatalf("ReconcileMock started suspended should reach Cancelled/EmergencyStopped, got status=%+v err=%v", st2, err)
 	}
 
-	// Reconciler mockDriver: started -> continues normal progression; unstarted -> Pending/Suspended.
+	// Reconciler mockDriver: started -> Cancelled/EmergencyStopped (winning over Approved); unstarted -> Pending/Suspended.
 	scheme := newTestScheme(t)
 	started := &v1alpha1.PathRun{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        "mock-started",
-			Namespace:   "payment-prod",
-			UID:         "uid-ms",
-			Annotations: map[string]string{submittedByAnnotation: "alice"},
+			Name:      "mock-started",
+			Namespace: "payment-prod",
+			UID:       "uid-ms",
+			Annotations: map[string]string{
+				submittedByAnnotation:        "alice",
+				suspendRequestedByAnnotation: "demo-human",
+				suspendReasonAnnotation:      "emergency stop in mock",
+			},
 		},
 		Spec:   spec,
 		Status: v1alpha1.PathRunStatus{Phase: v1alpha1.PathRunWaitingApproval, WorkflowID: "pathrun-uid-ms", ApprovalRef: &v1alpha1.ResourceRef{Kind: "Approval", Name: "mock-started-approval", Namespace: "payment-prod"}},
+	}
+	approved := &v1alpha1.Approval{
+		ObjectMeta: metav1.ObjectMeta{Name: "mock-started-approval", Namespace: "payment-prod"},
+		Spec: v1alpha1.ApprovalSpec{
+			Decision:    v1alpha1.ApprovalApproved,
+			DecidedBy:   "demo-human",
+			RequestedBy: "alice",
+		},
 	}
 	unstarted := &v1alpha1.PathRun{
 		ObjectMeta: metav1.ObjectMeta{
@@ -746,7 +806,7 @@ func TestSuspendedMockDriverAndReconcileMockOptionA(t *testing.T) {
 		},
 		Spec: spec,
 	}
-	c := newMemClient(scheme, started, unstarted)
+	c := newMemClient(scheme, started, approved, unstarted)
 	r := &PathRunReconciler{Client: c, Scheme: scheme}
 
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "mock-started"}}); err != nil {
@@ -762,8 +822,8 @@ func TestSuspendedMockDriverAndReconcileMockOptionA(t *testing.T) {
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "mock-unstarted"}, &gotUnstarted); err != nil {
 		t.Fatal(err)
 	}
-	if gotStarted.Status.Phase == v1alpha1.PathRunCancelled || gotStarted.Status.Phase != v1alpha1.PathRunWaitingApproval {
-		t.Fatalf("expected mock started suspended to stay WaitingApproval (not Cancelled), got %+v", gotStarted.Status)
+	if gotStarted.Status.Phase != v1alpha1.PathRunCancelled || gotStarted.Status.CurrentStep != "EmergencyStopped" || gotStarted.Status.EvidenceRef == nil {
+		t.Fatalf("expected mock started suspended -> Cancelled/EmergencyStopped with EvidenceRef, got %+v", gotStarted.Status)
 	}
 	if gotUnstarted.Status.Phase != v1alpha1.PathRunPending || gotUnstarted.Status.CurrentStep != "Suspended" {
 		t.Fatalf("expected mock unstarted suspended -> Pending/Suspended, got %+v", gotUnstarted.Status)

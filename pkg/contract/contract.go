@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	TaskQueue      = "envkernel-pathruns"
-	ApprovalSignal = "approval"
-	StatusQuery    = "status"
+	TaskQueue           = "envkernel-pathruns"
+	ApprovalSignal      = "approval"
+	EmergencyStopSignal = "emergency_stop"
+	StatusQuery         = "status"
 
 	// Generic activity names dispatched by the kernel workflow to whichever
 	// executor queue handles the tool step.
@@ -188,15 +189,17 @@ type CompensateResult struct {
 // Output is the terminal workflow output sealed into evidence.
 type Output struct {
 	PathRunID          string
-	Phase              string // Succeeded | Failed | Denied
+	Phase              string // Succeeded | Failed | Denied | Cancelled
 	History            []string
 	PolicyDecisions    []PolicyDecisionRecord `json:"policyDecisions,omitempty"`
 	ReadResults        []ReadEvidenceRecord   `json:"readResults,omitempty"`
 	Revision           string
 	Duplicate          bool
-	CredentialRef      *CredentialRef `json:"credentialRef,omitempty"`
-	SystemPromptDigest string         `json:"systemPromptDigest,omitempty"`
-	UserPromptDigest   string         `json:"userPromptDigest,omitempty"`
+	CredentialRef      *CredentialRef       `json:"credentialRef,omitempty"`
+	SystemPromptDigest string               `json:"systemPromptDigest,omitempty"`
+	UserPromptDigest   string               `json:"userPromptDigest,omitempty"`
+	CancelStep         string               `json:"cancelStep,omitempty"`
+	EmergencyStop      *EmergencyStopRecord `json:"emergencyStop,omitempty"`
 	Evidence           string
 	Digest             string
 }

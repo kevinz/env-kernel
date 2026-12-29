@@ -282,6 +282,12 @@ spec:
   actions: ["apply", "verify"]
   maxRisk: Medium
 EOF
+  local rb_gen
+  rb_gen="$(k -n "$STAGING_NS" get resourcebinding payment-config -o jsonpath='{.metadata.generation}' 2>/dev/null || true)"
+  [ -n "$rb_gen" ] || rb_gen=1
+  k -n "$STAGING_NS" patch resourcebinding payment-config --subresource=status --type=merge \
+    -p "{\"status\":{\"bound\":true,\"observedGeneration\":$rb_gen}}" >/dev/null
+  info "platform binder simulation (no external Git/CMDB binder in demo): patched $STAGING_NS/ResourceBinding/payment-config status.bound=true observedGeneration=$rb_gen"
 
   local r_allow="pc-act3-allow-$SUFFIX"
   local r_req="pc-act3-req-$SUFFIX"

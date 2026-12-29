@@ -63,6 +63,7 @@ func resolvedFixture() (*v1alpha1.PathRun, *resolvedRefs) {
 				Form:      v1alpha1.OwnershipBound,
 				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
 			},
+			Status: v1alpha1.ResourceBindingStatus{Bound: true},
 		},
 		Adapter: &v1alpha1.ToolAdapter{
 			ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "payment-prod"},
@@ -208,6 +209,7 @@ func baseToolGrantTestObjects() []client.Object {
 				Form:      v1alpha1.OwnershipBound,
 				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
 			},
+			Status: v1alpha1.ResourceBindingStatus{Bound: true},
 		},
 		&v1alpha1.ToolAdapter{
 			ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "payment-prod"},
@@ -608,6 +610,10 @@ func TestShippedProjectManifestsPassToolGrantResolution(t *testing.T) {
 				}
 				if err := yaml.Unmarshal(docBytes, kobj); err != nil {
 					t.Fatalf("unmarshal %s: %v", meta.Kind, err)
+				}
+				if rb, ok := kobj.(*v1alpha1.ResourceBinding); ok && rb.Spec.Form != v1alpha1.OwnershipNativeOwned {
+					// Simulate the platform binder /status patch performed by up.sh and extension run.sh.
+					rb.Status.Bound = true
 				}
 				if err := c.Create(context.Background(), kobj); err != nil {
 					t.Fatalf("store %s/%s: %v", meta.Kind, kobj.GetName(), err)

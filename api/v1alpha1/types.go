@@ -335,8 +335,9 @@ type ResourceBindingSpec struct {
 }
 
 type ResourceBindingStatus struct {
-	Bound      bool        `json:"bound,omitempty"`
-	Conditions []Condition `json:"conditions,omitempty"`
+	Bound              bool        `json:"bound,omitempty"`
+	ObservedGeneration int64       `json:"observedGeneration,omitempty"`
+	Conditions         []Condition `json:"conditions,omitempty"`
 }
 
 // Kubernetes object wrappers. The spec/status structs above remain the domain

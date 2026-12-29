@@ -260,8 +260,9 @@ func ReconcileMock(spec v1alpha1.PathRunSpec, status v1alpha1.PathRunStatus, ris
 			status.CurrentStep = "Suspended"
 			return status, cedarpolicy.Result{}, nil
 		}
-		// Option A: spec.suspended only pauses a PathRun before execution starts.
-		// Once started, ignore suspended and continue normal progression.
+		status.Phase = v1alpha1.PathRunCancelled
+		status.CurrentStep = "EmergencyStopped"
+		return status, cedarpolicy.Result{}, nil
 	}
 	if status.Phase == "" || status.Phase == v1alpha1.PathRunPending {
 		status.Phase = v1alpha1.PathRunRunning

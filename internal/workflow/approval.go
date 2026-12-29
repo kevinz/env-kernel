@@ -12,6 +12,7 @@ import (
 
 type approvalOutcome struct {
 	Approved bool
+	Stopped  bool
 	Phase    string
 	Step     string
 	Message  string
@@ -29,6 +30,7 @@ func fixedInvalidSignalReason(raw string) string {
 func waitForVerifiedApproval(
 	ctx workflow.Context,
 	act *Activities,
+	stopCtrl *stopController,
 	in contract.Input,
 	proposal contract.Proposal,
 	state *contract.State,
@@ -84,12 +86,25 @@ func waitForVerifiedApproval(
 	invalidCount := 0
 
 	for {
+		if stopCtrl != nil && stopCtrl.checkPending(ctx) {
+			cancelTimer()
+			return approvalOutcome{Stopped: true}, nil
+		}
+
 		var approval contract.Approval
+		var stopCandidate contract.EmergencyStop
 		gotSig := false
+		gotStop := false
 		timerFired := false
 		cancelled := false
 
 		sel := workflow.NewSelector(ctx)
+		if stopCtrl != nil {
+			sel.AddReceive(stopCtrl.ch, func(c workflow.ReceiveChannel, _ bool) {
+				c.Receive(ctx, &stopCandidate)
+				gotStop = true
+			})
+		}
 		sel.AddReceive(sigCh, func(c workflow.ReceiveChannel, _ bool) {
 			c.Receive(ctx, &approval)
 			gotSig = true
@@ -106,6 +121,17 @@ func waitForVerifiedApproval(
 			state.Phase, state.Step = "Cancelled", "Cancelled"
 			record("workflow cancelled while waiting approval")
 			return approvalOutcome{}, ctx.Err()
+		}
+		if gotStop {
+			if stopCtrl.verifyCandidate(ctx, stopCandidate) {
+				cancelTimer()
+				return approvalOutcome{Stopped: true}, nil
+			}
+			continue
+		}
+		if stopCtrl != nil && stopCtrl.checkPending(ctx) {
+			cancelTimer()
+			return approvalOutcome{Stopped: true}, nil
 		}
 		if timerFired && !gotSig {
 			return approvalOutcome{
@@ -128,6 +154,10 @@ func waitForVerifiedApproval(
 		var sigRes contract.VerifySignatureResult
 		if err := workflow.ExecuteActivity(ctx, act.VerifyApprovalSignature, req).Get(ctx, &sigRes); err != nil {
 			return approvalOutcome{}, err
+		}
+		if stopCtrl != nil && stopCtrl.checkPending(ctx) {
+			cancelTimer()
+			return approvalOutcome{Stopped: true}, nil
 		}
 		if !sigRes.Valid {
 			invalidCount++

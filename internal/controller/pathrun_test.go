@@ -274,6 +274,7 @@ func TestResolveRefsFailsExplicitlyOnMissingRefs(t *testing.T) {
 			Form:      v1alpha1.OwnershipBound,
 			TargetRef: v1alpha1.ResourceRef{Kind: "Dataset", Name: "orders-daily"},
 		},
+		Status: v1alpha1.ResourceBindingStatus{Bound: true},
 	}
 	if err := c.Create(context.Background(), binding); err != nil {
 		t.Fatal(err)
@@ -392,6 +393,7 @@ func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
 			Form:      v1alpha1.OwnershipBound,
 			TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
 		},
+		Status: v1alpha1.ResourceBindingStatus{Bound: true},
 	}
 	adapter := &v1alpha1.ToolAdapter{
 		ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "analytics-prod"},
@@ -517,6 +519,7 @@ func TestBuildWorkflowInputCopiesToolConfigAndCompensate(t *testing.T) {
 				Form:      v1alpha1.OwnershipBound,
 				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
 			},
+			Status: v1alpha1.ResourceBindingStatus{Bound: true},
 		},
 		Adapter: adapter,
 		Tool:    "metric-tool",

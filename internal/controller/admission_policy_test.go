@@ -70,9 +70,18 @@ func TestPathRunAdmissionPolicyStructure(t *testing.T) {
 	hasSubmittedByImmutable := false
 	hasDigestRequirement := false
 	hasImmutableExceptSuspended := false
-	hasSuspendedPendingOnly := false
 	hasTerminalLock := false
+	hasNoStopOnCreate := false
+	hasStopOnlyWhenStarted := false
+	hasStopIrreversible := false
+	hasStopIdentityAndReason := false
+	hasStopAnnotationsImmutable := false
+	hasFinalizersAndOwnerRefsImmutable := false
 	for _, v := range policy.Spec.Validations {
+		assertBalancedCELExpression(t, v.Expression)
+		if strings.Contains(v.Expression, "oldObject") && !strings.HasPrefix(v.Expression, "request.operation != 'UPDATE' ||") {
+			t.Fatalf("UPDATE rule referencing oldObject must guard request.operation != 'UPDATE': %s", v.Expression)
+		}
 		if strings.Contains(v.Expression, "lowerAscii()") && strings.Contains(v.Expression, "tooltaskqueue") && strings.Contains(v.Expression, "inputs") {
 			hasRoutingRejection = true
 			for _, key := range platformReservedInputKeys {
@@ -118,20 +127,58 @@ func TestPathRunAdmissionPolicyStructure(t *testing.T) {
 			hasImmutableExceptSuspended = true
 		}
 		if strings.Contains(v.Expression, "request.operation != 'UPDATE'") &&
-			strings.Contains(v.Expression, "oldObject.spec.suspended") &&
-			strings.Contains(v.Expression, "has(oldObject.status)") &&
-			strings.Contains(v.Expression, "'Pending'") &&
-			strings.Contains(v.Message, "suspended") &&
-			strings.Contains(v.Message, "Pending") {
-			hasSuspendedPendingOnly = true
-		}
-		if strings.Contains(v.Expression, "request.operation != 'UPDATE'") &&
 			strings.Contains(v.Expression, "Succeeded") &&
 			strings.Contains(v.Expression, "Failed") &&
 			strings.Contains(v.Expression, "Cancelled") &&
 			strings.Contains(v.Expression, "Superseded") &&
 			strings.Contains(v.Expression, "object.spec == oldObject.spec") {
 			hasTerminalLock = true
+		}
+		if strings.Contains(v.Expression, "request.operation != 'CREATE'") &&
+			strings.Contains(v.Expression, "!('envkernel.io/suspend-requested-by' in object.metadata.annotations)") &&
+			strings.Contains(v.Expression, "!('envkernel.io/suspend-reason' in object.metadata.annotations)") &&
+			strings.Contains(v.Message, "cannot be set on CREATE") {
+			hasNoStopOnCreate = true
+		}
+		if strings.Contains(v.Expression, "request.operation != 'UPDATE'") &&
+			strings.Contains(v.Expression, "object.spec.suspended == true") &&
+			strings.Contains(v.Expression, "oldObject.status.workflowID != ''") &&
+			strings.Contains(v.Message, "only allowed when emergency-stopping a started PathRun") {
+			hasStopOnlyWhenStarted = true
+		}
+		if strings.Contains(v.Expression, "request.operation != 'UPDATE'") &&
+			strings.Contains(v.Expression, "oldObject.spec.suspended == true") &&
+			strings.Contains(v.Expression, "oldObject.status.phase != 'Pending'") &&
+			strings.Contains(v.Message, "spec.suspended cannot be unset once PathRun execution has started") {
+			hasStopIrreversible = true
+		}
+		if strings.Contains(v.Expression, "request.operation != 'UPDATE'") &&
+			strings.Contains(v.Expression, "object.metadata.annotations['envkernel.io/suspend-requested-by'] == request.userInfo.username") &&
+			strings.Contains(v.Expression, "'envkernel-controller'") &&
+			strings.Contains(v.Expression, "system:serviceaccount:envkernel-system:") &&
+			strings.Contains(v.Expression, "size(bytes(object.metadata.annotations['envkernel.io/suspend-reason'])) <= 256") &&
+			strings.Contains(v.Expression, `r'[\x00-\x1f\x7f]'`) &&
+			strings.Contains(v.Message, "in-flight emergency stop (spec.suspended=true) requires") {
+			m := regexp.MustCompile(`\.matches\(r'([^']+)'\)`).FindStringSubmatch(v.Expression)
+			if len(m) != 2 {
+				t.Fatalf("cannot extract control-char regex from stop CEL rule: %s", v.Expression)
+			}
+			if _, err := regexp.Compile(m[1]); err != nil {
+				t.Fatalf("invalid stop reason control-char regex %q: %v", m[1], err)
+			}
+			hasStopIdentityAndReason = true
+		}
+		if strings.Contains(v.Expression, "request.operation != 'UPDATE'") &&
+			strings.Contains(v.Expression, "oldObject.metadata.annotations['envkernel.io/suspend-requested-by']") &&
+			strings.Contains(v.Expression, "oldObject.metadata.annotations['envkernel.io/suspend-reason']") &&
+			strings.Contains(v.Message, "emergency stop annotations (suspend-requested-by, suspend-reason) are immutable") {
+			hasStopAnnotationsImmutable = true
+		}
+		if strings.Contains(v.Expression, "request.operation != 'UPDATE'") &&
+			strings.Contains(v.Expression, "object.metadata.finalizers == oldObject.metadata.finalizers") &&
+			strings.Contains(v.Expression, "object.metadata.ownerReferences == oldObject.metadata.ownerReferences") &&
+			strings.Contains(v.Message, "PathRun metadata.finalizers and metadata.ownerReferences are immutable on UPDATE") {
+			hasFinalizersAndOwnerRefsImmutable = true
 		}
 	}
 	if !hasRoutingRejection {
@@ -152,11 +199,299 @@ func TestPathRunAdmissionPolicyStructure(t *testing.T) {
 	if !hasImmutableExceptSuspended {
 		t.Fatal("missing UPDATE validation enforcing spec immutability except suspended")
 	}
-	if !hasSuspendedPendingOnly {
-		t.Fatal("missing UPDATE validation restricting spec.suspended changes to empty/Pending status.phase")
-	}
 	if !hasTerminalLock {
 		t.Fatal("missing UPDATE validation locking terminal PathRun spec")
+	}
+	if !hasNoStopOnCreate || !hasStopOnlyWhenStarted || !hasStopIrreversible ||
+		!hasStopIdentityAndReason || !hasStopAnnotationsImmutable || !hasFinalizersAndOwnerRefsImmutable {
+		t.Fatalf("missing emergency-stop CEL rules: noCreate=%v onlyStarted=%v irreversible=%v identityReason=%v immutable=%v finalizers=%v",
+			hasNoStopOnCreate, hasStopOnlyWhenStarted, hasStopIrreversible,
+			hasStopIdentityAndReason, hasStopAnnotationsImmutable, hasFinalizersAndOwnerRefsImmutable)
+	}
+}
+
+func assertBalancedCELExpression(t *testing.T, expr string) {
+	t.Helper()
+	parens, brackets := 0, 0
+	inSingle := false
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		if inSingle {
+			if c == '\\' && (i == 0 || expr[i-1] != 'r') {
+				i++
+				continue
+			}
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '(':
+			parens++
+		case ')':
+			parens--
+			if parens < 0 {
+				t.Fatalf("unbalanced ')' at pos %d in CEL: %s", i, expr)
+			}
+		case '[':
+			brackets++
+		case ']':
+			brackets--
+			if brackets < 0 {
+				t.Fatalf("unbalanced ']' at pos %d in CEL: %s", i, expr)
+			}
+		}
+	}
+	if inSingle || parens != 0 || brackets != 0 {
+		t.Fatalf("unbalanced CEL expression (inSingle=%v parens=%d brackets=%d): %s", inSingle, parens, brackets, expr)
+	}
+}
+
+func TestPathRunAdmissionPolicyEmergencyStopMatrix(t *testing.T) {
+	ctrlRE := regexp.MustCompile(`[\x00-\x1f\x7f]`)
+	type prObj struct {
+		suspended   bool
+		phase       string
+		workflowID  string
+		annotations map[string]string
+		finalizers  []string
+		ownerRefs   []string
+	}
+	isTerminal := func(p string) bool {
+		return p == "Succeeded" || p == "Failed" || p == "Cancelled" || p == "Superseded"
+	}
+	isCtrl := func(u string) bool {
+		n := strings.ToLower(strings.TrimSpace(u))
+		return n == "envkernel-controller" || strings.HasPrefix(n, "system:serviceaccount:envkernel-system:")
+	}
+	slicesEqual := func(a, b []string) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+	simCreate := func(user string, o prObj) bool {
+		if o.annotations == nil || o.annotations["envkernel.io/submitted-by"] == "" || o.annotations["envkernel.io/submitted-by"] != user {
+			return false
+		}
+		if _, ok := o.annotations["envkernel.io/suspend-requested-by"]; ok {
+			return false
+		}
+		if _, ok := o.annotations["envkernel.io/suspend-reason"]; ok {
+			return false
+		}
+		return true
+	}
+	simUpdate := func(user string, oldO, newO prObj) bool {
+		// Terminal spec lock.
+		if isTerminal(oldO.phase) && oldO.suspended != newO.suspended {
+			return false
+		}
+		// Rule 2: stop annotations only when suspended==true and started.
+		_, hasBy := newO.annotations["envkernel.io/suspend-requested-by"]
+		_, hasReason := newO.annotations["envkernel.io/suspend-reason"]
+		started := oldO.workflowID != "" ||
+			oldO.phase == "Running" || oldO.phase == "WaitingApproval" || isTerminal(oldO.phase)
+		if (hasBy || hasReason) && (!newO.suspended || !started) {
+			return false
+		}
+		// Rule 3: started suspended cannot be unset.
+		startedNonPending := oldO.workflowID != "" || (oldO.phase != "" && oldO.phase != "Pending")
+		if oldO.suspended && !newO.suspended && startedNonPending {
+			return false
+		}
+		// Rule 4: started false -> true requires matching non-controller user and valid 1..256B reason.
+		startedActive := oldO.workflowID != "" || oldO.phase == "Running" || oldO.phase == "WaitingApproval"
+		if newO.suspended && !oldO.suspended && startedActive {
+			by := newO.annotations["envkernel.io/suspend-requested-by"]
+			reason := newO.annotations["envkernel.io/suspend-reason"]
+			if !hasBy || strings.TrimSpace(by) == "" || by != user || isCtrl(by) {
+				return false
+			}
+			if !hasReason || strings.TrimSpace(reason) == "" || len(reason) < 1 || len(reason) > 256 || ctrlRE.MatchString(reason) {
+				return false
+			}
+		}
+		// Rule 5: stop annotations immutable once set and cannot be added on terminal runs.
+		oldBy, oldHasBy := oldO.annotations["envkernel.io/suspend-requested-by"]
+		if oldHasBy && (!hasBy || newO.annotations["envkernel.io/suspend-requested-by"] != oldBy) {
+			return false
+		}
+		oldReason, oldHasReason := oldO.annotations["envkernel.io/suspend-reason"]
+		if oldHasReason && (!hasReason || newO.annotations["envkernel.io/suspend-reason"] != oldReason) {
+			return false
+		}
+		if isTerminal(oldO.phase) && (oldHasBy != hasBy || oldHasReason != hasReason) {
+			return false
+		}
+		// Rule 6: finalizers and ownerReferences immutable on UPDATE.
+		if !slicesEqual(oldO.finalizers, newO.finalizers) || !slicesEqual(oldO.ownerRefs, newO.ownerRefs) {
+			return false
+		}
+		return true
+	}
+
+	// CREATE cases (anti-preplant lockout).
+	if !simCreate("alice", prObj{suspended: true, annotations: map[string]string{"envkernel.io/submitted-by": "alice"}}) {
+		t.Fatal("CREATE suspended:true without stop annotations must be allowed (4d)")
+	}
+	if simCreate("alice", prObj{annotations: map[string]string{"envkernel.io/submitted-by": "alice", "envkernel.io/suspend-requested-by": "alice"}}) {
+		t.Fatal("CREATE pre-planting suspend-requested-by must be denied")
+	}
+	if simCreate("alice", prObj{annotations: map[string]string{"envkernel.io/submitted-by": "alice", "envkernel.io/suspend-reason": "preplant"}}) {
+		t.Fatal("CREATE pre-planting suspend-reason must be denied")
+	}
+
+	// UPDATE cases.
+	baseAnn := map[string]string{"envkernel.io/submitted-by": "alice"}
+	cases := []struct {
+		name      string
+		user      string
+		oldO      prObj
+		newO      prObj
+		wantAllow bool
+	}{
+		{
+			name:      "unstarted Pending pause false->true without stop annotations allowed",
+			user:      "alice",
+			oldO:      prObj{phase: "Pending", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "Pending", annotations: baseAnn},
+			wantAllow: true,
+		},
+		{
+			name:      "unstarted Pending resume true->false allowed",
+			user:      "alice",
+			oldO:      prObj{suspended: true, phase: "Pending", annotations: baseAnn},
+			newO:      prObj{suspended: false, phase: "Pending", annotations: baseAnn},
+			wantAllow: true,
+		},
+		{
+			name:      "unstarted Pending adding suspend-requested-by denied",
+			user:      "alice",
+			oldO:      prObj{phase: "Pending", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "Pending", annotations: map[string]string{"envkernel.io/submitted-by": "alice", "envkernel.io/suspend-requested-by": "alice", "envkernel.io/suspend-reason": "early"}},
+			wantAllow: false,
+		},
+		{
+			name:      "started WaitingApproval bare suspended:true without annotations denied (4g)",
+			user:      "demo-human",
+			oldO:      prObj{phase: "WaitingApproval", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "WaitingApproval", workflowID: "pathrun-1", annotations: baseAnn},
+			wantAllow: false,
+		},
+		{
+			name:      "started WaitingApproval spoofed suspend-requested-by denied",
+			user:      "demo-human",
+			oldO:      prObj{phase: "WaitingApproval", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "WaitingApproval", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "bob", "envkernel.io/suspend-reason": "stop"}},
+			wantAllow: false,
+		},
+		{
+			name:      "started controller identity denied",
+			user:      "envkernel-controller",
+			oldO:      prObj{phase: "Running", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "Running", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "envkernel-controller", "envkernel.io/suspend-reason": "stop"}},
+			wantAllow: false,
+		},
+		{
+			name:      "started envkernel-system SA denied",
+			user:      "system:serviceaccount:envkernel-system:envkernel-controller",
+			oldO:      prObj{phase: "Running", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "Running", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "system:serviceaccount:envkernel-system:envkernel-controller", "envkernel.io/suspend-reason": "stop"}},
+			wantAllow: false,
+		},
+		{
+			name:      "started empty/whitespace reason denied",
+			user:      "demo-human",
+			oldO:      prObj{phase: "Running", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "Running", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "demo-human", "envkernel.io/suspend-reason": "   "}},
+			wantAllow: false,
+		},
+		{
+			name:      "started >256B reason denied",
+			user:      "demo-human",
+			oldO:      prObj{phase: "Running", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "Running", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "demo-human", "envkernel.io/suspend-reason": strings.Repeat("a", 257)}},
+			wantAllow: false,
+		},
+		{
+			name:      "started newline control char in reason denied",
+			user:      "demo-human",
+			oldO:      prObj{phase: "Running", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "Running", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "demo-human", "envkernel.io/suspend-reason": "bad\nreason"}},
+			wantAllow: false,
+		},
+		{
+			name:      "started approver emergency stop allowed",
+			user:      "demo-human",
+			oldO:      prObj{phase: "WaitingApproval", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "WaitingApproval", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "demo-human", "envkernel.io/suspend-reason": "incident abort"}},
+			wantAllow: true,
+		},
+		{
+			name:      "started human submitter self-stop allowed",
+			user:      "alice",
+			oldO:      prObj{phase: "Running", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "Running", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "alice", "envkernel.io/suspend-reason": "submitter abort"}},
+			wantAllow: true,
+		},
+		{
+			name:      "started workflowID-only (phase still Pending) emergency stop allowed",
+			user:      "demo-human",
+			oldO:      prObj{phase: "Pending", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "Pending", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "demo-human", "envkernel.io/suspend-reason": "stop"}},
+			wantAllow: true,
+		},
+		{
+			name:      "started unsetting suspended true->false denied",
+			user:      "demo-human",
+			oldO:      prObj{suspended: true, phase: "Running", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "demo-human", "envkernel.io/suspend-reason": "stop"}},
+			newO:      prObj{suspended: false, phase: "Running", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "demo-human", "envkernel.io/suspend-reason": "stop"}},
+			wantAllow: false,
+		},
+		{
+			name:      "mutating suspend-requested-by after stop denied",
+			user:      "bob",
+			oldO:      prObj{suspended: true, phase: "Running", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "demo-human", "envkernel.io/suspend-reason": "stop"}},
+			newO:      prObj{suspended: true, phase: "Running", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "bob", "envkernel.io/suspend-reason": "stop"}},
+			wantAllow: false,
+		},
+		{
+			name:      "adding stop annotations on terminal PathRun denied",
+			user:      "demo-human",
+			oldO:      prObj{suspended: true, phase: "Cancelled", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "Cancelled", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "demo-human", "envkernel.io/suspend-reason": "retro"}},
+			wantAllow: false,
+		},
+		{
+			name:      "injecting metadata.finalizers on UPDATE denied",
+			user:      "demo-human",
+			oldO:      prObj{phase: "WaitingApproval", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "WaitingApproval", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "demo-human", "envkernel.io/suspend-reason": "stop"}, finalizers: []string{"evil.io/block-gc"}},
+			wantAllow: false,
+		},
+		{
+			name:      "injecting metadata.ownerReferences on UPDATE denied",
+			user:      "demo-human",
+			oldO:      prObj{phase: "WaitingApproval", workflowID: "pathrun-1", annotations: baseAnn},
+			newO:      prObj{suspended: true, phase: "WaitingApproval", workflowID: "pathrun-1", annotations: map[string]string{"envkernel.io/suspend-requested-by": "demo-human", "envkernel.io/suspend-reason": "stop"}, ownerRefs: []string{"uid-other"}},
+			wantAllow: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := simUpdate(tc.user, tc.oldO, tc.newO); got != tc.wantAllow {
+				t.Fatalf("got allow=%v want %v", got, tc.wantAllow)
+			}
+		})
 	}
 }
 

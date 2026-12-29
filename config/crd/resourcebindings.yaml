@@ -36,6 +36,11 @@
             "jsonPath": ".spec.risk"
           },
           {
+            "name": "Bound",
+            "type": "boolean",
+            "jsonPath": ".status.bound"
+          },
+          {
             "name": "Age",
             "type": "date",
             "jsonPath": ".metadata.creationTimestamp"
@@ -132,6 +137,10 @@
                 "properties": {
                   "bound": {
                     "type": "boolean"
+                  },
+                  "observedGeneration": {
+                    "type": "integer",
+                    "format": "int64"
                   },
                   "conditions": {
                     "type": "array",

@@ -217,4 +217,25 @@ func TestOtherTypesAndListDeepCopyIndependence(t *testing.T) {
 	if app.Spec.ProposalPreview.Target != "config/app.yaml" || app.Spec.ProposalPreview.Files[0] != "config/app.yaml" {
 		t.Fatalf("Approval.Spec.ProposalPreview mutated: %+v", app.Spec.ProposalPreview)
 	}
+
+	rb := &ResourceBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "rb-1", Namespace: "payment-prod", Generation: 2},
+		Spec: ResourceBindingSpec{
+			Form:      OwnershipBound,
+			TargetRef: ResourceRef{Kind: "GitRepository", Name: "repo-1"},
+			Risk:      RiskHigh,
+		},
+		Status: ResourceBindingStatus{
+			Bound:              true,
+			ObservedGeneration: 2,
+			Conditions:         []Condition{{Type: "Bound", Status: "True"}},
+		},
+	}
+	rbCopy := rb.DeepCopyObject().(*ResourceBinding)
+	rbCopy.Status.Bound = false
+	rbCopy.Status.ObservedGeneration = 99
+	rbCopy.Status.Conditions[0].Status = "False"
+	if !rb.Status.Bound || rb.Status.ObservedGeneration != 2 || rb.Status.Conditions[0].Status != "True" {
+		t.Fatalf("ResourceBinding.Status mutated: %+v", rb.Status)
+	}
 }

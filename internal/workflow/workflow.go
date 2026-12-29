@@ -39,6 +39,7 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 		out.Phase, state.Phase, state.Step = phase, phase, step
 		return seal(ctx, &act, in, out)
 	}
+	stop := newStopController(ctx, &act, in.PathRunID, record)
 	if in.LockedGoldenPathDigest != "" {
 		msg := fmt.Sprintf("digest locked goldenPath=%s policy=%s toolAdapter=%s toolTaskQueue=%s",
 			in.LockedGoldenPathDigest, in.LockedPolicyDigest, in.ToolAdapter, in.ToolTaskQueue)
@@ -94,8 +95,10 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			readIn.Tool, readIn.ToolAdapter, readIn.ToolTaskQueue = step.Ref, step.ToolAdapter, step.ToolTaskQueue
 			readIn.ToolGrant, readIn.ToolConfig = step.ToolGrant, step.ToolConfig
 			var res contract.ReadResult
-			if err := workflow.ExecuteActivity(toolOpts(step.ToolTaskQueue), contract.ActivityRead, readIn, step).Get(ctx, &res); err != nil {
+			if stopped, err := stop.runActivity(ctx, toolOpts(step.ToolTaskQueue), contract.ActivityRead, &res, readIn, step); err != nil {
 				return out, err
+			} else if stopped {
+				return stop.finishPreApply(ctx, in, out, &state, step.Name)
 			}
 			rc, ev, err := processReadResult(step, res, contract.MaxReadToolTotalBytes-totalReadBytes)
 			if err != nil {
@@ -110,8 +113,10 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			agentIdx, attempt, state.Step = idx, attempt+1, "AgentProposal"
 			agentIn := in
 			agentIn.Prompt.ReadContexts = readContexts
-			if err := workflow.ExecuteActivity(proposalCtx, act.AgentProposal, agentIn, attempt, feedback).Get(ctx, &proposal); err != nil {
+			if stopped, err := stop.runActivity(ctx, proposalCtx, act.AgentProposal, &proposal, agentIn, attempt, feedback); err != nil {
 				return out, err
+			} else if stopped {
+				return stop.finishPreApply(ctx, in, out, &state, "AgentProposal")
 			}
 			out.SystemPromptDigest, out.UserPromptDigest = proposal.SystemPromptDigest, proposal.UserPromptDigest
 			record("proposal attempt=" + strconv.Itoa(attempt) + " source=" + proposal.Source + " digest=" + proposal.Digest)
@@ -119,8 +124,10 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 		case contract.StepTypeGate:
 			state.Step = "Gate"
 			var gate contract.GateResult
-			if err := workflow.ExecuteActivity(ctx, act.CedarEvaluate, in, proposal, approved).Get(ctx, &gate); err != nil {
+			if stopped, err := stop.runActivity(ctx, ctx, act.CedarEvaluate, &gate, in, proposal, approved); err != nil {
 				return out, err
+			} else if stopped {
+				return stop.finishPreApply(ctx, in, out, &state, "Gate")
 			}
 			record(formatGateRecord("gate", gate))
 			out.PolicyDecisions = append(out.PolicyDecisions, newPolicyDecisionRecord(attempt, "pre-approval", in, proposal, approved, gate))
@@ -149,17 +156,22 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			if !needsApproval {
 				continue
 			}
-			res, err := waitForVerifiedApproval(ctx, &act, in, proposal, &state, record)
+			res, err := waitForVerifiedApproval(ctx, &act, stop, in, proposal, &state, record)
 			if err != nil {
 				return out, err
+			}
+			if res.Stopped {
+				return stop.finishPreApply(ctx, in, out, &state, "Approval")
 			}
 			if !res.Approved {
 				return fail(res.Phase, res.Step, res.Message)
 			}
 			approved, needsApproval, state.Phase = true, false, "Running"
 			var gate2 contract.GateResult
-			if err := workflow.ExecuteActivity(ctx, act.CedarEvaluate, in, proposal, approved).Get(ctx, &gate2); err != nil {
+			if stopped, err := stop.runActivity(ctx, ctx, act.CedarEvaluate, &gate2, in, proposal, approved); err != nil {
 				return out, err
+			} else if stopped {
+				return stop.finishPreApply(ctx, in, out, &state, "Gate")
 			}
 			record(formatGateRecord("gate after approval", gate2))
 			out.PolicyDecisions = append(out.PolicyDecisions, newPolicyDecisionRecord(attempt, "post-approval", in, proposal, approved, gate2))
@@ -184,6 +196,9 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 					return fail("Denied", "CredentialBroker", "credential broker denied: "+err.Error())
 				}
 			}
+			if stop.checkPending(ctx) {
+				return stop.finishPreApply(ctx, in, out, &state, "ToolApply")
+			}
 			q := step.ToolTaskQueue
 			if q == "" {
 				q = in.ToolTaskQueue
@@ -191,12 +206,18 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			toolCtx = toolOpts(q)
 			var apply contract.ApplyResult
 			if err := workflow.ExecuteActivity(toolCtx, contract.ActivityApply, in, proposal).Get(ctx, &apply); err != nil {
+				if stop.checkPending(ctx) {
+					return stop.finishPostApply(ctx, toolCtx, in, proposal, apply, false, out, &state, "ToolApply")
+				}
 				if in.Credential != nil && in.Credential.Required {
 					return fail("Failed", "CredentialBroker", "credential broker failed: "+err.Error())
 				}
 				return out, err
 			}
 			if apply.CredentialDenied != "" {
+				if stop.checkPending(ctx) {
+					return stop.finishPostApply(ctx, toolCtx, in, proposal, apply, false, out, &state, "ToolApply")
+				}
 				return fail("Denied", "CredentialBroker", "credential broker denied: "+apply.CredentialDenied)
 			}
 			if in.Credential != nil && in.Credential.Required &&
@@ -210,6 +231,10 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			}
 			out.Revision, out.Duplicate, applyRes, applied = apply.Revision, apply.Duplicate, apply, true
 			record("tool apply revision=" + apply.Revision)
+			stop.markApplied()
+			if stop.checkPending(ctx) {
+				return stop.finishPostApply(ctx, toolCtx, in, proposal, applyRes, true, out, &state, "ToolApply")
+			}
 
 		case contract.StepTypeVerify:
 			if !applied {
@@ -217,7 +242,10 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			}
 			state.Step = "Verify"
 			var verify contract.VerifyResult
-			verErr := workflow.ExecuteActivity(toolCtx, contract.ActivityVerify, in, proposal, applyRes).Get(ctx, &verify)
+			verStopped, verErr := stop.runActivity(ctx, toolCtx, contract.ActivityVerify, &verify, in, proposal, applyRes)
+			if verStopped {
+				return stop.finishPostApply(ctx, toolCtx, in, proposal, applyRes, true, out, &state, "Verify")
+			}
 			for _, c := range verify.Checks {
 				record(fmt.Sprintf("verify check name=%s expression=\"%s\" observed=%s threshold=\"%s\" passed=%t", c.Name, c.Expression, c.Observed, c.Threshold, c.Passed))
 			}
@@ -257,19 +285,6 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 		return fail("Failed", "StepValidation", "workflow finished without gate Allow")
 	}
 	return fail("Succeeded", "EvidenceSealed", "")
-}
-
-func joinDetail(detail string, err error, fallback string) string {
-	if err != nil {
-		if detail != "" {
-			return detail + ": " + err.Error()
-		}
-		return err.Error()
-	}
-	if detail == "" {
-		return fallback
-	}
-	return detail
 }
 
 func seal(ctx workflow.Context, act *Activities, in contract.Input, out contract.Output) (contract.Output, error) {

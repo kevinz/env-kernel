@@ -123,6 +123,15 @@ func (Activities) VerifyApprovalSignature(_ context.Context, req contract.Verify
 	return contract.VerifyApprovalSignal(primary, prev, req), nil
 }
 
+// VerifyEmergencyStopSignature verifies the platform-channel HMAC-SHA256 tag on
+// a domain-separated ("stop-v1") emergency stop signal. Always returns
+// (result, nil) so invalid signatures or missing keys never trigger retries.
+func (Activities) VerifyEmergencyStopSignature(_ context.Context, req contract.VerifyStopSignatureRequest) (contract.VerifySignatureResult, error) {
+	primary := os.Getenv(contract.ApprovalHMACKeyEnv)
+	prev := os.Getenv(contract.ApprovalHMACPrevKeyEnv)
+	return contract.VerifyEmergencyStopSignal(primary, prev, req), nil
+}
+
 func (Activities) WriteEvidence(ctx context.Context, in contract.Input, out contract.Output) (contract.Output, error) {
 	if err := os.MkdirAll(in.EvidenceDir, 0o755); err != nil {
 		return out, err
@@ -178,6 +187,12 @@ func (Activities) WriteEvidence(ctx context.Context, in contract.Input, out cont
 		// Record non-secret credential metadata (ref, broker, purpose, scopes,
 		// issuedAt, expiresAt) only; secret values never reach Evidence.
 		doc["credentialRef"] = out.CredentialRef
+	}
+	if out.CancelStep != "" {
+		doc["cancelStep"] = out.CancelStep
+	}
+	if out.EmergencyStop != nil {
+		doc["emergencyStop"] = out.EmergencyStop
 	}
 	payload, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

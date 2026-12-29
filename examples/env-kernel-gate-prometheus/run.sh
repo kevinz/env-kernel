@@ -79,6 +79,11 @@ fi
 
 say "apply payment-metrics-prod Project + worker + fake-exporter + Prometheus"
 k apply -f "$EX/manifests/project.yaml" >/dev/null
+rb_gen="$(k -n "$NS" get resourcebinding payment-config -o jsonpath='{.metadata.generation}' 2>/dev/null || true)"
+[ -n "$rb_gen" ] || rb_gen=1
+k -n "$NS" patch resourcebinding payment-config --subresource=status --type=merge \
+  -p "{\"status\":{\"bound\":true,\"observedGeneration\":$rb_gen}}" >/dev/null
+info "platform binder simulation (no external Git/CMDB binder in demo): patched ResourceBinding/payment-config status.bound=true observedGeneration=$rb_gen"
 k apply -f "$EX/manifests/worker.yaml" >/dev/null
 k apply -f "$EX/manifests/prometheus.yaml" >/dev/null
 k -n "$NS" rollout restart deployment/env-kernel-gate-prometheus-worker >/dev/null

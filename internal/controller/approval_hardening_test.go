@@ -158,7 +158,7 @@ func TestSyncApprovalSignalHardeningChecks(t *testing.T) {
 				ExpiresAt:       expAt,
 			},
 		}
-		c := newMemClient(scheme, run, approval)
+		c := newMemClient(scheme, append(baseToolGrantTestObjects(), run, approval)...)
 		r := &PathRunReconciler{Client: c, Scheme: scheme, Temporal: fakeTC, Now: func() time.Time { return fixedNow }}
 		return c, fakeTC, r, run, approval
 	}

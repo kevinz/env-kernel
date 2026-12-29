@@ -218,6 +218,14 @@ info "9 CRDs Established"
 awk 'BEGIN{RS="\n---\n"} NR<=5{printf "%s", $0; if(NR<5) printf "\n---\n"}' \
   "$ROOT/config/samples/payment-prod.yaml" | "$KUBECTL" apply -f - >/dev/null
 info "Project payment-prod + AgentDefinition/GoldenPath/ResourceBinding/ToolAdapter/ToolGrant applied"
+# Built-in Bound target has no external Git/CMDB binder controller in the local
+# demo; patch status.bound=true + observedGeneration via platform identity while
+# controller/agent/approver remain strictly read-only on ResourceBinding.status.
+rb_gen="$("$KUBECTL" -n payment-prod get resourcebinding payment-config -o jsonpath='{.metadata.generation}' 2>/dev/null || true)"
+[ -n "$rb_gen" ] || rb_gen=1
+"$KUBECTL" -n payment-prod patch resourcebinding payment-config --subresource=status --type=merge \
+  -p "{\"status\":{\"bound\":true,\"observedGeneration\":$rb_gen}}" >/dev/null
+info "platform binder simulation (no external Git/CMDB binder in demo): patched ResourceBinding/payment-config status.bound=true observedGeneration=$rb_gen"
 # Idempotently create platform channel HMAC Secret BEFORE deploy.yaml (ADR-0009).
 # Never overwrite an existing key and never print the secret value.
 "$KUBECTL" create namespace envkernel-system --dry-run=client -o yaml | "$KUBECTL" apply -f - >/dev/null
@@ -263,23 +271,37 @@ say "identity & admission check"
 SA="system:serviceaccount:envkernel-system:envkernel-controller"
 can_secrets="$("$KUBECTL" auth can-i get secrets -n payment-prod --as="$SA" 2>/dev/null || true)"
 can_status="$("$KUBECTL" auth can-i update pathruns --subresource=status -n payment-prod --as="$SA" 2>/dev/null || true)"
-info "controller SA get secrets:              $can_secrets (want: no)"
-info "controller SA update pathruns/status:   $can_status (want: yes)"
+can_rb_status="$("$KUBECTL" auth can-i update resourcebindings --subresource=status -n payment-prod --as="$SA" 2>/dev/null || true)"
+info "controller SA get secrets:                    $can_secrets (want: no)"
+info "controller SA update pathruns/status:         $can_status (want: yes)"
+info "controller SA update resourcebindings/status: $can_rb_status (want: no)"
 can_adapters="$("$KUBECTL" auth can-i get tooladapters -n payment-prod --as="$SA" 2>/dev/null || true)"
-info "controller SA get tooladapters:         $can_adapters (want: yes)"
-if [ "$can_secrets" != "no" ] || [ "$can_status" != "yes" ] || [ "$can_adapters" != "yes" ]; then
-  die "controller RBAC check failed (secrets=$can_secrets status=$can_status tooladapters=$can_adapters)"
+info "controller SA get tooladapters:               $can_adapters (want: yes)"
+if [ "$can_secrets" != "no" ] || [ "$can_status" != "yes" ] || [ "$can_rb_status" != "no" ] || [ "$can_adapters" != "yes" ]; then
+  die "controller RBAC check failed (secrets=$can_secrets status=$can_status rb_status=$can_rb_status tooladapters=$can_adapters)"
 fi
 
 AGENT_SA="system:serviceaccount:payment-prod:sre-agent"
 agent_approve="$("$KUBECTL" auth can-i update approvals -n payment-prod --as="$AGENT_SA" 2>/dev/null || true)"
 agent_secrets="$("$KUBECTL" auth can-i get secrets -n payment-prod --as="$AGENT_SA" 2>/dev/null || true)"
-info "sre-agent SA update approvals:          $agent_approve (want: no)"
-info "sre-agent SA get secrets:               $agent_secrets (want: no)"
 agent_adapter_write="$("$KUBECTL" auth can-i create tooladapters -n payment-prod --as="$AGENT_SA" 2>/dev/null || true)"
-info "sre-agent SA create tooladapters:       $agent_adapter_write (want: no)"
-if [ "$agent_approve" != "no" ] || [ "$agent_secrets" != "no" ] || [ "$agent_adapter_write" != "no" ]; then
-  die "sre-agent RBAC check failed (update_approvals=$agent_approve get_secrets=$agent_secrets create_tooladapters=$agent_adapter_write)"
+agent_rb_status="$("$KUBECTL" auth can-i update resourcebindings --subresource=status -n payment-prod --as="$AGENT_SA" 2>/dev/null || true)"
+agent_patch_pr="$("$KUBECTL" auth can-i patch pathruns -n payment-prod --as="$AGENT_SA" 2>/dev/null || true)"
+info "sre-agent SA update approvals:                $agent_approve (want: no)"
+info "sre-agent SA get secrets:                     $agent_secrets (want: no)"
+info "sre-agent SA create tooladapters:             $agent_adapter_write (want: no)"
+info "sre-agent SA update resourcebindings/status:  $agent_rb_status (want: no)"
+info "sre-agent SA patch pathruns:                  $agent_patch_pr (want: no)"
+if [ "$agent_approve" != "no" ] || [ "$agent_secrets" != "no" ] || [ "$agent_adapter_write" != "no" ] || [ "$agent_rb_status" != "no" ] || [ "$agent_patch_pr" != "no" ]; then
+  die "sre-agent RBAC check failed (update_approvals=$agent_approve get_secrets=$agent_secrets create_tooladapters=$agent_adapter_write rb_status=$agent_rb_status patch_pathruns=$agent_patch_pr)"
+fi
+
+human_rb_status="$("$KUBECTL" auth can-i update resourcebindings --subresource=status -n payment-prod --as=demo-human 2>/dev/null || true)"
+human_patch_pr="$("$KUBECTL" auth can-i patch pathruns -n payment-prod --as=demo-human 2>/dev/null || true)"
+info "demo-human update resourcebindings/status:    $human_rb_status (want: no)"
+info "demo-human patch pathruns (emergency stop):   $human_patch_pr (want: yes)"
+if [ "$human_rb_status" != "no" ] || [ "$human_patch_pr" != "yes" ]; then
+  die "demo-human RBAC check failed (rb_status=$human_rb_status patch_pathruns=$human_patch_pr)"
 fi
 
 SUBMITTER="$("$KUBECTL" auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null || true)"

@@ -66,6 +66,90 @@ type grantRevokedError struct {
 func (e *grantRevokedError) Error() string { return e.err.Error() }
 func (e *grantRevokedError) Unwrap() error { return e.err }
 
+// bindingUnboundError signals that the target ResourceBinding disappeared,
+// became unbound, or drifted to a stale observedGeneration while a PathRun is
+// waiting for approval.
+type bindingUnboundError struct {
+	reason string
+	err    error
+}
+
+func (e *bindingUnboundError) Error() string { return e.err.Error() }
+func (e *bindingUnboundError) Unwrap() error { return e.err }
+
+// validateResourceBindingStatus enforces ResourceBinding.status.bound for
+// Bound, SharedProvider, and ExternalUnowned forms (NativeOwned is exempt) and
+// enforces status.observedGeneration == metadata.generation whenever
+// status.observedGeneration > 0 (preserving 0-valued compatibility with frozen
+// extensions that do not project observedGeneration).
+func validateResourceBindingStatus(binding *v1alpha1.ResourceBinding) error {
+	switch binding.Spec.Form {
+	case v1alpha1.OwnershipNativeOwned:
+		if binding.Status.ObservedGeneration > 0 && binding.Generation > 0 &&
+			binding.Status.ObservedGeneration != binding.Generation {
+			return &refLookupError{
+				step:   "ResourceBindingCheck",
+				reason: "ResourceBindingStale",
+				err: fmt.Errorf("resourceBinding %q status.observedGeneration %d != metadata.generation %d",
+					binding.Name, binding.Status.ObservedGeneration, binding.Generation),
+			}
+		}
+		return nil
+	case v1alpha1.OwnershipBound, v1alpha1.OwnershipSharedProvider, v1alpha1.OwnershipExternalUnowned:
+		if !binding.Status.Bound {
+			return &refLookupError{
+				step:   "ResourceBindingCheck",
+				reason: "ResourceBindingNotBound",
+				err:    fmt.Errorf("resourceBinding %q (form=%s) status.bound is false", binding.Name, binding.Spec.Form),
+			}
+		}
+		if binding.Status.ObservedGeneration > 0 && binding.Generation > 0 &&
+			binding.Status.ObservedGeneration != binding.Generation {
+			return &refLookupError{
+				step:   "ResourceBindingCheck",
+				reason: "ResourceBindingStale",
+				err: fmt.Errorf("resourceBinding %q status.observedGeneration %d != metadata.generation %d",
+					binding.Name, binding.Status.ObservedGeneration, binding.Generation),
+			}
+		}
+		return nil
+	default:
+		return &refLookupError{
+			step:   "PolicyCompile",
+			reason: policycompiler.ReasonCompileFailed,
+			err:    fmt.Errorf("invalid or missing ResourceBinding.spec.form %q", binding.Spec.Form),
+		}
+	}
+}
+
+// verifyResourceBindingAlive re-checks that the target ResourceBinding still
+// exists, remains bound (for non-NativeOwned forms), and is not generation-stale
+// while a PathRun is in WaitingApproval or before forwarding Approved.
+func (r *PathRunReconciler) verifyResourceBindingAlive(ctx context.Context, run *v1alpha1.PathRun) error {
+	var binding v1alpha1.ResourceBinding
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.TargetRef.Name}, &binding); err != nil {
+		if kerrors.IsNotFound(err) {
+			return &bindingUnboundError{
+				reason: "ResourceBindingUnbound",
+				err:    fmt.Errorf("target ResourceBinding %q no longer exists", run.Spec.TargetRef.Name),
+			}
+		}
+		return err
+	}
+	if err := validateResourceBindingStatus(&binding); err != nil {
+		var lookupErr *refLookupError
+		if errors.As(err, &lookupErr) {
+			reason := lookupErr.reason
+			if reason == "ResourceBindingNotBound" || reason == policycompiler.ReasonCompileFailed {
+				reason = "ResourceBindingUnbound"
+			}
+			return &bindingUnboundError{reason: reason, err: lookupErr.err}
+		}
+		return err
+	}
+	return nil
+}
+
 func (r *PathRunReconciler) readNamespaceMeta(ctx context.Context, namespace string) (namespaceMeta, error) {
 	meta := namespaceMeta{Environment: "prod"}
 	var ns corev1.Namespace
@@ -149,6 +233,9 @@ func (r *PathRunReconciler) resolveRefs(ctx context.Context, run *v1alpha1.PathR
 	if binding.Spec.TargetRef.Kind == "" && run.Spec.TargetRef.Kind == "" {
 		return nil, &refLookupError{step: "TargetLookup", reason: "ResourceKindMissing",
 			err: fmt.Errorf("resourceBinding %q targetRef.kind is required", binding.Name)}
+	}
+	if err := validateResourceBindingStatus(&binding); err != nil {
+		return nil, err
 	}
 	nsMeta, err := r.readNamespaceMeta(ctx, run.Namespace)
 	if err != nil {
@@ -706,4 +793,13 @@ func setCondition(run *v1alpha1.PathRun, cond v1alpha1.Condition) {
 		}
 	}
 	run.Status.Conditions = append(run.Status.Conditions, cond)
+}
+
+func hasConditionTrue(run *v1alpha1.PathRun, condType string) bool {
+	for i := range run.Status.Conditions {
+		if run.Status.Conditions[i].Type == condType && run.Status.Conditions[i].Status == "True" {
+			return true
+		}
+	}
+	return false
 }

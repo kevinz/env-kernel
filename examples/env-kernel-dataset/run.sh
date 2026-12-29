@@ -61,6 +61,11 @@ info "imported into $NODE"
 
 say "apply analytics-prod Project + extension worker"
 k apply -f "$EX/manifests/project.yaml" >/dev/null
+rb_gen="$(k -n "$NS" get resourcebinding orders-daily -o jsonpath='{.metadata.generation}' 2>/dev/null || true)"
+[ -n "$rb_gen" ] || rb_gen=1
+k -n "$NS" patch resourcebinding orders-daily --subresource=status --type=merge \
+  -p "{\"status\":{\"bound\":true,\"observedGeneration\":$rb_gen}}" >/dev/null
+info "platform binder simulation (no external Dataset/catalog binder in demo): patched ResourceBinding/orders-daily status.bound=true observedGeneration=$rb_gen"
 k apply -f "$EX/manifests/worker.yaml" >/dev/null
 k -n "$NS" rollout restart deployment/env-kernel-dataset-worker >/dev/null
 k -n "$NS" rollout status deployment/env-kernel-dataset-worker --timeout=180s >/dev/null \

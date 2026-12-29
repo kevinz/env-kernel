@@ -56,6 +56,21 @@ type temporalDriver struct {
 func (d *temporalDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, resolved *resolvedRefs, environment string) (ctrl.Result, error) {
 	r := d.r
 	workflowID := run.Status.WorkflowID
+	if run.Spec.Suspended {
+		if workflowID == "" {
+			workflowID = fmt.Sprintf("pathrun-%s", run.UID)
+			run.Status.WorkflowID = workflowID
+		}
+		// Never forward Approved when spec.suspended is set; emergency stop wins.
+		if err := r.syncEmergencyStopSignal(ctx, run, workflowID); err != nil {
+			var blockedErr *approvalBlockedError
+			if errors.As(err, &blockedErr) {
+				return r.failPathRun(ctx, run, blockedErr.step, blockedErr.reason, blockedErr.Error())
+			}
+			return ctrl.Result{}, err
+		}
+		return r.projectWorkflowState(ctx, run, workflowID)
+	}
 	if workflowID == "" {
 		workflowID = fmt.Sprintf("pathrun-%s", run.UID)
 		in, err := r.buildWorkflowInput(run, resolved, environment)
@@ -72,6 +87,10 @@ func (d *temporalDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun
 		run.Status.WorkflowID = workflowID
 	}
 	if err := r.syncApprovalSignal(ctx, run, workflowID); err != nil {
+		var unboundErr *bindingUnboundError
+		if errors.As(err, &unboundErr) {
+			return r.failPathRun(ctx, run, "ResourceBindingCheck", unboundErr.reason, unboundErr.Error())
+		}
 		var revokedErr *grantRevokedError
 		if errors.As(err, &revokedErr) {
 			return r.failPathRun(ctx, run, "ApprovalGrantCheck", "ToolGrantRevoked", revokedErr.Error())
@@ -324,6 +343,124 @@ func (r *PathRunReconciler) ensureWorkflowStarted(ctx context.Context, workflowI
 	return nil
 }
 
+func isTemporalNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var notFound *serviceerror.NotFound
+	return errors.As(err, &notFound)
+}
+
+func signEmergencyStop(workflowID, pathRunID string, sig *contract.EmergencyStop) error {
+	key := os.Getenv(contract.ApprovalHMACKeyEnv)
+	tag, err := contract.SignEmergencyStopSignal(key, contract.VerifyStopSignatureRequest{
+		WorkflowID:  workflowID,
+		PathRunID:   pathRunID,
+		RequestedBy: sig.RequestedBy,
+		Reason:      sig.Reason,
+	})
+	if err != nil {
+		return fmt.Errorf("sign emergency stop signal (fail-closed): %w", err)
+	}
+	sig.Signature = tag
+	return nil
+}
+
+func (r *PathRunReconciler) syncEmergencyStopSignal(ctx context.Context, run *v1alpha1.PathRun, workflowID string) error {
+	logger := log.FromContext(ctx)
+	by, reason, metaErr := parseEmergencyStopAnnotations(run)
+	if metaErr != nil {
+		setCondition(run, v1alpha1.Condition{
+			Type:    "EmergencyStopRejected",
+			Status:  "True",
+			Reason:  "InvalidEmergencyStopMetadata",
+			Message: metaErr.Error(),
+		})
+		// Never forge a human emergency-stop actor. When waiting on Approval,
+		// abort deterministically via controller Approval=false if key is available.
+		if run.Status.ApprovalRef != nil {
+			var approval v1alpha1.Approval
+			if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Status.ApprovalRef.Name}, &approval); err == nil {
+				abortSig := contract.Approval{
+					Approved:       false,
+					By:             contract.ControllerActor,
+					Reason:         "InvalidEmergencyStopMetadata: " + metaErr.Error(),
+					ProposalDigest: approval.Spec.ProposalDigest,
+					PreviewDigest:  approval.Spec.PreviewDigest,
+					ExpiresAt:      approval.Spec.ExpiresAt,
+				}
+				if err := signApproval(workflowID, string(run.UID), &abortSig); err == nil {
+					_ = r.Temporal.SignalWorkflow(ctx, workflowID, "", contract.ApprovalSignal, abortSig)
+				}
+			}
+			return &approvalBlockedError{
+				step:   "EmergencyStopCheck",
+				reason: "InvalidEmergencyStopMetadata",
+				err:    metaErr,
+			}
+		}
+		return nil
+	}
+	if hasConditionTrue(run, emergencyStopSentCondition) {
+		return nil
+	}
+	stopSig := contract.EmergencyStop{
+		RequestedBy: by,
+		Reason:      reason,
+	}
+	if err := signEmergencyStop(workflowID, string(run.UID), &stopSig); err != nil {
+		return err
+	}
+	if err := r.Temporal.SignalWorkflow(ctx, workflowID, "", contract.EmergencyStopSignal, stopSig); err != nil {
+		if isTemporalNotFound(err) {
+			logger.Info("emergency stop target workflow already closed or not found; projecting state", "workflowID", workflowID)
+			return nil
+		}
+		return fmt.Errorf("signal emergency stop for %s: %w", workflowID, err)
+	}
+	setCondition(run, v1alpha1.Condition{
+		Type:    emergencyStopSentCondition,
+		Status:  "True",
+		Reason:  "SignalForwarded",
+		Message: "by=" + by,
+	})
+	logger.Info("emergency stop signal forwarded", "workflowID", workflowID, "requestedBy", by)
+	return nil
+}
+
+func (r *PathRunReconciler) abortApprovalForUnboundBinding(
+	ctx context.Context,
+	workflowID string,
+	run *v1alpha1.PathRun,
+	approval *v1alpha1.Approval,
+	unboundErr *bindingUnboundError,
+) error {
+	logger := log.FromContext(ctx)
+	abortSig := contract.Approval{
+		Approved:       false,
+		By:             contract.ControllerActor,
+		Reason:         unboundErr.reason + ": " + unboundErr.Error(),
+		ProposalDigest: approval.Spec.ProposalDigest,
+		PreviewDigest:  approval.Spec.PreviewDigest,
+		ExpiresAt:      approval.Spec.ExpiresAt,
+	}
+	if err := signApproval(workflowID, string(run.UID), &abortSig); err != nil {
+		return err
+	}
+	if sigErr := r.Temporal.SignalWorkflow(ctx, workflowID, "", contract.ApprovalSignal, abortSig); sigErr != nil && !isTemporalNotFound(sigErr) {
+		logger.Error(sigErr, "best-effort abort signal failed after ResourceBinding unbind/stale", "workflowID", workflowID)
+	}
+	if approval.Annotations == nil {
+		approval.Annotations = map[string]string{}
+	}
+	approval.Annotations[approvalSignalAnnotation] = "Unbound"
+	if updErr := r.Update(ctx, approval); updErr != nil && !kerrors.IsConflict(updErr) {
+		logger.Error(updErr, "best-effort approval annotation update failed after ResourceBinding unbind/stale", "workflowID", workflowID)
+	}
+	logger.Info("approval blocked: target ResourceBinding unbound or stale", "workflowID", workflowID, "reason", unboundErr.Error())
+	return unboundErr
+}
+
 func signApproval(workflowID, pathRunID string, sig *contract.Approval) error {
 	key := os.Getenv(contract.ApprovalHMACKeyEnv)
 	tag, err := contract.SignApprovalSignal(key, contract.VerifySignatureRequest{
@@ -356,8 +493,21 @@ func (r *PathRunReconciler) syncApprovalSignal(ctx context.Context, run *v1alpha
 	}
 	decision := string(approval.Spec.Decision)
 	sent := approval.Annotations[approvalSignalAnnotation]
-	if (approval.Spec.Decision != v1alpha1.ApprovalApproved && approval.Spec.Decision != v1alpha1.ApprovalRejected) ||
-		sent == decision || sent == "Revoked" || sent == "Expired" {
+	if sent == "Approved" || sent == "Rejected" || sent == "Revoked" || sent == "Expired" || sent == "Unbound" ||
+		(decision != "" && decision != string(v1alpha1.ApprovalPending) && sent == decision) {
+		return nil
+	}
+	if approval.Spec.Decision == v1alpha1.ApprovalPending {
+		if err := r.verifyResourceBindingAlive(ctx, run); err != nil {
+			var unboundErr *bindingUnboundError
+			if errors.As(err, &unboundErr) {
+				return r.abortApprovalForUnboundBinding(ctx, workflowID, run, &approval, unboundErr)
+			}
+			return err
+		}
+		return nil
+	}
+	if approval.Spec.Decision != v1alpha1.ApprovalApproved && approval.Spec.Decision != v1alpha1.ApprovalRejected {
 		return nil
 	}
 
@@ -413,6 +563,13 @@ func (r *PathRunReconciler) syncApprovalSignal(ctx context.Context, run *v1alpha
 
 	if approval.Spec.Decision == v1alpha1.ApprovalApproved {
 		if err := validateApprovalDecisionIdentity(approval.Spec.RequestedBy, approval.Spec.DecidedBy); err != nil {
+			return err
+		}
+		if err := r.verifyResourceBindingAlive(ctx, run); err != nil {
+			var unboundErr *bindingUnboundError
+			if errors.As(err, &unboundErr) {
+				return r.abortApprovalForUnboundBinding(ctx, workflowID, run, &approval, unboundErr)
+			}
 			return err
 		}
 		if err := r.verifyToolGrantAlive(ctx, run); err != nil {
@@ -474,6 +631,28 @@ func (r *PathRunReconciler) projectWorkflowState(ctx context.Context, run *v1alp
 	logger := log.FromContext(ctx)
 	desc, err := r.Temporal.DescribeWorkflowExecution(ctx, workflowID, "")
 	if err != nil {
+		if run.Spec.Suspended && isTemporalNotFound(err) {
+			by, reason, metaErr := parseEmergencyStopAnnotations(run)
+			if metaErr != nil {
+				return r.failPathRun(ctx, run, "EmergencyStopCheck", "InvalidEmergencyStopMetadata", metaErr.Error())
+			}
+			msg := fmt.Sprintf("emergency stop requested by %s (workflow %s not found): %s", by, workflowID, reason)
+			run.Status.Phase = v1alpha1.PathRunCancelled
+			run.Status.CurrentStep = "EmergencyStopped"
+			setCondition(run, v1alpha1.Condition{
+				Type:    "Ready",
+				Status:  "False",
+				Reason:  "EmergencyStopped",
+				Message: msg,
+			})
+			if err := r.ensureEvidence(ctx, run); err != nil {
+				return ctrl.Result{}, err
+			}
+			if err := r.recordEvidenceCondition(ctx, run, "EmergencyStopped", msg); err != nil {
+				return ctrl.Result{}, err
+			}
+			return r.updatePathRunStatus(ctx, run, 0)
+		}
 		logger.Error(err, "describe workflow failed", "workflowID", workflowID)
 		return ctrl.Result{}, fmt.Errorf("describe workflow %s: %w", workflowID, err)
 	}
@@ -517,12 +696,58 @@ func (r *PathRunReconciler) projectTerminalState(ctx context.Context, run *v1alp
 	case "Succeeded":
 		run.Status.Phase = v1alpha1.PathRunSucceeded
 		run.Status.CurrentStep = "EvidenceSealed"
+		if run.Spec.Suspended {
+			setCondition(run, v1alpha1.Condition{
+				Type:    "EmergencyStopLate",
+				Status:  "True",
+				Reason:  "WorkflowAlreadyCompleted",
+				Message: "workflow completed with Succeeded before emergency stop took effect",
+			})
+		}
+	case "Cancelled":
+		step := out.CancelStep
+		if step == "" {
+			step = "EmergencyStopped"
+		}
+		run.Status.Phase = v1alpha1.PathRunCancelled
+		run.Status.CurrentStep = step
+		msg := "workflow cancelled by emergency stop"
+		if out.EmergencyStop != nil {
+			msg = fmt.Sprintf("emergency stop by %s at %s (compensation=%s): %s",
+				out.EmergencyStop.RequestedBy, out.EmergencyStop.StoppedAtStep,
+				out.EmergencyStop.CompensationStatus, out.EmergencyStop.Reason)
+		}
+		setCondition(run, v1alpha1.Condition{
+			Type:    "Ready",
+			Status:  "False",
+			Reason:  step,
+			Message: msg,
+		})
 	case "Denied":
 		run.Status.Phase = v1alpha1.PathRunFailed
-		run.Status.CurrentStep = "GateDenied"
+		step := "GateDenied"
+		if out.CancelStep != "" {
+			step = out.CancelStep
+		} else if run.Spec.Suspended {
+			setCondition(run, v1alpha1.Condition{
+				Type:    "EmergencyStopLate",
+				Status:  "True",
+				Reason:  "WorkflowAlreadyCompleted",
+				Message: "workflow completed with Denied before emergency stop took effect",
+			})
+		}
+		run.Status.CurrentStep = step
 	default:
 		run.Status.Phase = v1alpha1.PathRunFailed
 		run.Status.CurrentStep = "Failed"
+		if run.Spec.Suspended {
+			setCondition(run, v1alpha1.Condition{
+				Type:    "EmergencyStopLate",
+				Status:  "True",
+				Reason:  "WorkflowAlreadyCompleted",
+				Message: fmt.Sprintf("workflow completed with %s before emergency stop took effect", out.Phase),
+			})
+		}
 	}
 	if err := r.ensureEvidence(ctx, run); err != nil {
 		return ctrl.Result{}, err
@@ -553,6 +778,11 @@ func (r *PathRunReconciler) projectRunningState(ctx context.Context, run *v1alph
 		} else if st.Phase != "" {
 			switch st.Phase {
 			case "WaitingApproval":
+				if run.Spec.Suspended {
+					run.Status.Phase = v1alpha1.PathRunWaitingApproval
+					run.Status.CurrentStep = "Approval"
+					break
+				}
 				if strings.TrimSpace(st.ProposalDigest) == "" {
 					logger.Info("workflow waiting approval with empty proposalDigest; refusing to create Approval (fail-closed)", "workflowID", workflowID, "pathrun", run.Name)
 					run.Status.Phase = v1alpha1.PathRunWaitingApproval

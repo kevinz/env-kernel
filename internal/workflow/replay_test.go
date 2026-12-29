@@ -76,6 +76,8 @@ func (b *histBuilder) add(typ enumspb.EventType, attrs any) int64 {
 		ev.Attributes = a
 	case *historypb.HistoryEvent_ActivityTaskCompletedEventAttributes:
 		ev.Attributes = a
+	case *historypb.HistoryEvent_ActivityTaskCancelRequestedEventAttributes:
+		ev.Attributes = a
 	case *historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes:
 		ev.Attributes = a
 	case *historypb.HistoryEvent_TimerStartedEventAttributes:
@@ -133,6 +135,30 @@ func (b *histBuilder) activity(wtCompletedID int64, name, queue string, result a
 			ScheduledEventId: sched,
 			StartedEventId:   started,
 			Result:           b.payload(result),
+		},
+	})
+}
+
+func (b *histBuilder) activityScheduledOnly(wtCompletedID int64, name, queue string) int64 {
+	if queue == "" {
+		queue = contract.TaskQueue
+	}
+	schedID := b.nextID
+	return b.add(enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+		ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
+			ActivityId:                   strconv.FormatInt(schedID, 10),
+			ActivityType:                 &commonpb.ActivityType{Name: name},
+			TaskQueue:                    &taskqueuepb.TaskQueue{Name: queue},
+			WorkflowTaskCompletedEventId: wtCompletedID,
+		},
+	})
+}
+
+func (b *histBuilder) activityCancelRequested(wtCompletedID, scheduledID int64) {
+	b.add(enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCEL_REQUESTED, &historypb.HistoryEvent_ActivityTaskCancelRequestedEventAttributes{
+		ActivityTaskCancelRequestedEventAttributes: &historypb.ActivityTaskCancelRequestedEventAttributes{
+			ScheduledEventId:             scheduledID,
+			WorkflowTaskCompletedEventId: wtCompletedID,
 		},
 	})
 }
@@ -313,6 +339,99 @@ func TestWorkflowReplayerDeterminism(t *testing.T) {
 		wt = b.workflowTask()
 		b.activity(wt, "CedarEvaluate", "", contract.GateResult{Decision: "Allow"})
 		wt = b.workflowTask()
+		b.activity(wt, "WriteEvidence", "", out)
+		wt = b.workflowTask()
+		replay(t, b.complete(wt, out))
+	})
+
+	t.Run("emergency stop while WaitingApproval", func(t *testing.T) {
+		in := contract.Input{
+			PathRunID:     "rp-stop-approval",
+			EvidenceDir:   t.TempDir(),
+			Environment:   "prod",
+			Risk:          "High",
+			AgentProvider: "mock",
+			Principal:     "ns/agent",
+			Resource:      "res",
+			ResourceKind:  "GitRepository",
+			Tool:          "wt",
+			ToolGrant:     "g-apply",
+			RequestedBy:   "alice",
+			Steps: []contract.StepSpec{
+				{Name: "propose", Type: contract.StepTypeAgent},
+				{Name: "gate", Type: contract.StepTypeGate},
+				{Name: "approve", Type: contract.StepTypeApproval},
+				{Name: "apply", Type: contract.StepTypeTool, Ref: "wt", ToolTaskQueue: "q-apply", ToolGrant: "g-apply"},
+			},
+		}
+		prop := contract.Proposal{Attempt: 1, Complete: true, Target: "a.yaml", Files: []string{"a.yaml"}, Content: "x: 1\n", Source: "mock"}
+		prop.Digest = contract.ProposalDigest(in, prop)
+		out := contract.Output{
+			PathRunID:  in.PathRunID,
+			Phase:      "Cancelled",
+			CancelStep: "EmergencyStopped",
+		}
+
+		b := newHistBuilder(t, "PathRunWorkflow", in)
+		wt := b.workflowTask()
+		b.activity(wt, "AgentProposal", "", prop)
+		wt = b.workflowTask()
+		b.activity(wt, "CedarEvaluate", "", contract.GateResult{Decision: "RequireApproval"})
+		wt = b.workflowTask()
+		timerID := strconv.FormatInt(b.nextID, 10)
+		timerStartedID := b.timerStarted(wt, timerID, contract.DefaultApprovalTTL)
+		b.signal(contract.EmergencyStopSignal, contract.EmergencyStop{
+			RequestedBy: "demo-human",
+			Reason:      "abort during approval",
+			Signature:   "hmac-sha256:placeholder",
+		})
+		wt = b.workflowTask()
+		b.activity(wt, "VerifyEmergencyStopSignature", "", contract.VerifySignatureResult{Valid: true})
+		wt = b.workflowTask()
+		b.timerCanceled(wt, timerStartedID, timerID)
+		b.activity(wt, "WriteEvidence", "", out)
+		wt = b.workflowTask()
+		replay(t, b.complete(wt, out))
+	})
+
+	t.Run("emergency stop cancels in-flight AgentProposal", func(t *testing.T) {
+		in := contract.Input{
+			PathRunID:     "rp-stop-inflight",
+			EvidenceDir:   t.TempDir(),
+			Environment:   "prod",
+			Risk:          "High",
+			AgentProvider: "mock",
+			Principal:     "ns/agent",
+			Resource:      "res",
+			ResourceKind:  "GitRepository",
+			Tool:          "wt",
+			ToolGrant:     "g-apply",
+			RequestedBy:   "alice",
+			Steps: []contract.StepSpec{
+				{Name: "propose", Type: contract.StepTypeAgent},
+				{Name: "gate", Type: contract.StepTypeGate},
+				{Name: "approve", Type: contract.StepTypeApproval},
+				{Name: "apply", Type: contract.StepTypeTool, Ref: "wt", ToolTaskQueue: "q-apply", ToolGrant: "g-apply"},
+			},
+		}
+		out := contract.Output{
+			PathRunID:  in.PathRunID,
+			Phase:      "Cancelled",
+			CancelStep: "EmergencyStopped",
+		}
+
+		b := newHistBuilder(t, "PathRunWorkflow", in)
+		wt := b.workflowTask()
+		schedID := b.activityScheduledOnly(wt, "AgentProposal", "")
+		b.signal(contract.EmergencyStopSignal, contract.EmergencyStop{
+			RequestedBy: "demo-human",
+			Reason:      "model stuck",
+			Signature:   "hmac-sha256:placeholder",
+		})
+		wt = b.workflowTask()
+		b.activity(wt, "VerifyEmergencyStopSignature", "", contract.VerifySignatureResult{Valid: true})
+		wt = b.workflowTask()
+		b.activityCancelRequested(wt, schedID)
 		b.activity(wt, "WriteEvidence", "", out)
 		wt = b.workflowTask()
 		replay(t, b.complete(wt, out))

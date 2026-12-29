@@ -146,7 +146,20 @@
         "envkernel.io"
       ],
       "resources": [
-        "pathruns",
+        "pathruns"
+      ],
+      "verbs": [
+        "get",
+        "list",
+        "watch",
+        "patch"
+      ]
+    },
+    {
+      "apiGroups": [
+        "envkernel.io"
+      ],
+      "resources": [
         "evidencebundles"
       ],
       "verbs": [
