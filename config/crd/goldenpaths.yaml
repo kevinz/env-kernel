@@ -145,13 +145,20 @@
                             "Approval",
                             "Tool",
                             "Verify",
-                            "Compensate"
+                            "Compensate",
+                            "ReadTool"
                           ]
                         },
                         "ref": {
                           "type": "string"
                         }
                       }
+                    }
+                  },
+                  "allowedInputs": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
                     }
                   }
                 }

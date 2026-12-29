@@ -31,6 +31,7 @@ GRANT="git-config-rollback-payment-config"
 REPO_PATH="/data/payment-config"
 EVIDENCE_DIR="/data/evidence"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-120}"
+SUBMITTER="kubernetes-admin"
 SUFFIX="$(date +%Y%m%d%H%M%S)-$$"
 ORIG_GRANT_JSON=""
 
@@ -39,10 +40,35 @@ info() { printf '   %s\n' "$*"; }
 err()  { printf '   [error] %s\n' "$*" >&2; }
 k()    { "$KUBECTL" "$@"; }
 
+set_mock_proposal() { # <ns> <target> <files>
+  local ns="$1" target="$2" files="$3"
+  local content=$'timeout_ms: 3000\nretries: 2\nfeature_flag: stable\n'
+  local summary="policy compiler demo proposal"
+  local patch_json
+  patch_json="$(python3 -c '
+import json, sys
+print(json.dumps({
+    "metadata": {
+        "annotations": {
+            "envkernel.io/mock-proposal-target": sys.argv[1],
+            "envkernel.io/mock-proposal-files": sys.argv[2],
+            "envkernel.io/mock-proposal-content": sys.argv[3],
+            "envkernel.io/mock-proposal-summary": sys.argv[4],
+            "envkernel.io/mock-proposal-incomplete-attempts": "0",
+            "envkernel.io/mock-proposal-incomplete-summary": "incomplete proposal missing desired content",
+        }
+    }
+}))
+' "$target" "$files" "$content" "$summary")"
+  k -n "$ns" patch goldenpath config-rollback --type=merge -p "$patch_json" >/dev/null
+}
+
 cleanup() {
   if [ -n "$ORIG_GRANT_JSON" ]; then
     info "cleanup: restoring ToolGrant/$GRANT in $NS"
     k -n "$NS" patch toolgrant "$GRANT" --type=merge -p '{"spec":{"conditions":null}}' >/dev/null 2>&1 || true
+    info "cleanup: restoring GoldenPath/config-rollback mock-proposal annotations in $NS"
+    set_mock_proposal "$NS" "config/payment.yaml" "config/payment.yaml" >/dev/null 2>&1 || true
   fi
   k delete namespace "$STAGING_NS" --ignore-not-found --wait=false >/dev/null 2>&1 || true
 }
@@ -82,6 +108,7 @@ wait_for() { # <ns> <name> <want phase/step, |-separated>
 
 apply_pathrun() { # <ns> <name> <proposalTarget> <proposalFiles>
   local ns="$1" name="$2" target="$3" files="$4"
+  set_mock_proposal "$ns" "$target" "$files" || return 1
   k apply -f - >/dev/null <<EOF
 apiVersion: envkernel.io/v1alpha1
 kind: PathRun
@@ -89,22 +116,13 @@ metadata:
   name: $name
   namespace: $ns
   labels: {app.kubernetes.io/part-of: envkernel-policy-demo}
+  annotations:
+    envkernel.io/submitted-by: "$SUBMITTER"
 spec:
   goldenPathRef: {kind: GoldenPath, name: config-rollback}
   agentRef: {kind: AgentDefinition, name: sre-agent}
   targetRef: {kind: ResourceBinding, name: payment-config}
   dedupeKey: "policy-demo:$name"
-  inputs:
-    agentProvider: "mock"
-    targetDir: "$REPO_PATH"
-    evidenceDir: "$EVIDENCE_DIR"
-    proposalTarget: "$target"
-    proposalFiles: "$files"
-    proposalSummary: "policy compiler demo proposal"
-    proposalContent: |
-      timeout_ms: 3000
-      retries: 2
-      feature_flag: stable
 EOF
 }
 
@@ -125,9 +143,11 @@ preflight() {
     k -n "$SYS_NS" rollout status "deployment/$dep" --timeout=120s >/dev/null 2>&1 || {
       err "deployment/$dep not ready"; exit 1; }
   done
+  SUBMITTER="$(k auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null || true)"
+  [ -n "$SUBMITTER" ] || SUBMITTER="kubernetes-admin"
   ORIG_GRANT_JSON="$(k -n "$NS" get toolgrant "$GRANT" -o json)"
   patch_conditions "null"
-  info "cluster ready; baseline ToolGrant/$GRANT saved"
+  info "cluster ready; baseline ToolGrant/$GRANT saved (submitter=$SUBMITTER)"
 }
 
 act1_max_files() {
@@ -233,6 +253,7 @@ spec:
   steps:
     - {name: propose, type: Agent}
     - {name: gate, type: Gate}
+    - {name: approve, type: Approval}
     - {name: apply, type: Tool, ref: git-config-rollback}
     - {name: verify, type: Verify}
 ---
@@ -242,6 +263,8 @@ metadata: {name: git-config-rollback, namespace: $STAGING_NS}
 spec:
   tool: git-config-rollback
   taskQueue: env-kernel-tools-sre
+  config:
+    targetDir: "$REPO_PATH"
   risk: Medium
   idempotency: "operation-id: PathRunID + proposal digest"
   dryRun: {supported: false}

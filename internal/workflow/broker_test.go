@@ -60,6 +60,8 @@ func baseBrokerWorkflowInput(t *testing.T, id string) contract.Input {
 		ToolAdapter:            "demo-tool",
 		ToolTaskQueue:          "demo-queue",
 		ToolGrant:              "demo-grant",
+		RequestedBy:            "alice",
+		Steps:                  standardWriteSteps("demo-tool"),
 		LockedGoldenPathDigest: "sha256:gp-locked",
 		LockedPolicyDigest:     "sha256:pol-locked",
 		Credential: &contract.CredentialSpec{
@@ -81,16 +83,18 @@ func runBrokerWorkflow(t *testing.T, in contract.Input, brokered contract.ToolAd
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(PathRunWorkflow)
 
+	t.Setenv(contract.ApprovalHMACKeyEnv, testApprovalHMACKey())
 	act := &Activities{}
 	env.RegisterActivity(act.AgentProposal)
 	env.RegisterActivity(act.CedarEvaluate)
 	env.RegisterActivity(act.WriteEvidence)
+	env.RegisterActivity(act.VerifyApprovalSignature)
 	env.RegisterActivityWithOptions(brokered.Apply, activity.RegisterOptions{Name: contract.ActivityApply})
 	env.RegisterActivityWithOptions(brokered.Verify, activity.RegisterOptions{Name: contract.ActivityVerify})
 
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
-	}, 0)
+		signalApprovalWithQueriedDigest(t, env, in.PathRunID, "approver", "ok")
+	}, time.Second)
 
 	env.ExecuteWorkflow(PathRunWorkflow, in)
 	if !env.IsWorkflowCompleted() {

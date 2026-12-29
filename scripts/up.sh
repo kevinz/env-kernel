@@ -218,6 +218,23 @@ info "9 CRDs Established"
 awk 'BEGIN{RS="\n---\n"} NR<=5{printf "%s", $0; if(NR<5) printf "\n---\n"}' \
   "$ROOT/config/samples/payment-prod.yaml" | "$KUBECTL" apply -f - >/dev/null
 info "Project payment-prod + AgentDefinition/GoldenPath/ResourceBinding/ToolAdapter/ToolGrant applied"
+# Idempotently create platform channel HMAC Secret BEFORE deploy.yaml (ADR-0009).
+# Never overwrite an existing key and never print the secret value.
+"$KUBECTL" create namespace envkernel-system --dry-run=client -o yaml | "$KUBECTL" apply -f - >/dev/null
+if ! "$KUBECTL" -n envkernel-system get secret envkernel-approval-hmac >/dev/null 2>&1; then
+  if command -v openssl >/dev/null 2>&1; then
+    hmac_key="$(openssl rand -hex 32)"
+  else
+    hmac_key="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+  fi
+  [ "${#hmac_key}" -eq 64 ] || die "failed to generate 32-byte hex approval HMAC key"
+  "$KUBECTL" -n envkernel-system create secret generic envkernel-approval-hmac \
+    --from-literal=key="$hmac_key" >/dev/null
+  unset hmac_key
+  info "Secret/envkernel-approval-hmac created (value not logged)"
+else
+  info "Secret/envkernel-approval-hmac already exists, preserving"
+fi
 # Deploy manifests pin :dev; rewrite when a different tag is requested.
 if [ "$IMAGE_TAG" = dev ]; then
   "$KUBECTL" apply -f "$ROOT/config/deploy/deploy.yaml" >/dev/null
@@ -265,14 +282,20 @@ if [ "$agent_approve" != "no" ] || [ "$agent_secrets" != "no" ] || [ "$agent_ada
   die "sre-agent RBAC check failed (update_approvals=$agent_approve get_secrets=$agent_secrets create_tooladapters=$agent_adapter_write)"
 fi
 
+SUBMITTER="$("$KUBECTL" auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null || true)"
+[ -n "$SUBMITTER" ] || SUBMITTER="kubernetes-admin"
+info "submitter identity (envkernel.io/submitted-by): $SUBMITTER"
+
 adm_out=""
 adm_rc=0
-adm_out="$("$KUBECTL" create --dry-run=server -f - 2>&1 <<'EOF'
+adm_out="$("$KUBECTL" create --dry-run=server -f - 2>&1 <<EOF
 apiVersion: envkernel.io/v1alpha1
 kind: PathRun
 metadata:
   name: malformed-admission-check
   namespace: payment-prod
+  annotations:
+    envkernel.io/submitted-by: "$SUBMITTER"
 spec:
   goldenPathRef: {kind: GoldenPath, name: ""}
   agentRef: {kind: AgentDefinition, name: sre-agent}
@@ -292,12 +315,14 @@ esac
 # inputs (ADR-0005 C1): admission rejects inputs.toolTaskQueue.
 adm_route_out=""
 adm_route_rc=0
-adm_route_out="$("$KUBECTL" create --dry-run=server -f - 2>&1 <<'EOF'
+adm_route_out="$("$KUBECTL" create --dry-run=server -f - 2>&1 <<EOF
 apiVersion: envkernel.io/v1alpha1
 kind: PathRun
 metadata:
   name: routing-input-admission-check
   namespace: payment-prod
+  annotations:
+    envkernel.io/submitted-by: "$SUBMITTER"
 spec:
   goldenPathRef: {kind: GoldenPath, name: config-rollback}
   agentRef: {kind: AgentDefinition, name: sre-agent}

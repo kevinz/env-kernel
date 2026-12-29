@@ -43,13 +43,18 @@ type resolvedRefs struct {
 	// Adapter and Grant are nil when the GoldenPath declares no Tool step.
 	Adapter *v1alpha1.ToolAdapter
 	Grant   *v1alpha1.ToolGrant
+	// ReadSteps holds resolved ReadTool adapters and read-scoped grants in
+	// exact GoldenPath step order.
+	ReadSteps []resolvedReadStep
 	// Credential is non-nil when the resolved ToolAdapter declares
 	// spec.credential.required=true (ADR-0006).
 	Credential *contract.CredentialSpec
 	// Compiled holds the flattened Cedar policy output and provenance (ADR-0007).
 	Compiled *policycompiler.CompiledPolicy
-	// Tool is the tool name declared by the GoldenPath Tool step.
+	// Tool is the tool name resolved from Adapter.Spec.Tool (or Tool step ref).
 	Tool string
+	// ApprovalTTL is resolved from platform GoldenPath annotation (default 24h).
+	ApprovalTTL time.Duration
 }
 
 // grantRevokedError signals that a pinned ToolGrant disappeared, drifted out
@@ -150,53 +155,56 @@ func (r *PathRunReconciler) resolveRefs(ctx context.Context, run *v1alpha1.PathR
 		return nil, err
 	}
 
+	parsed, err := validateGoldenPathSteps(path.Name, path.Spec.Steps)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateGoldenPathAllowedInputs(path.Spec.AllowedInputs); err != nil {
+		return nil, err
+	}
+	if err := ValidatePathRunInputs(run.Spec.Inputs, path.Spec.AllowedInputs); err != nil {
+		return nil, err
+	}
+	approvalTTL, err := parseApprovalTTLAnnotation(path.Annotations)
+	if err != nil {
+		return nil, err
+	}
+
 	resolved := &resolvedRefs{
 		Path:          &path,
 		Agent:         &agent,
 		Binding:       &binding,
 		NamespaceMeta: nsMeta,
+		ApprovalTTL:   approvalTTL,
 	}
 
-	tool, hasToolStep := "", false
-	for _, step := range path.Spec.Steps {
-		if step.Type == v1alpha1.StepTool {
-			hasToolStep = true
-			tool = step.Ref
-			break
-		}
-	}
-	if hasToolStep {
-		if tool == "" {
-			return nil, &refLookupError{step: "ToolAdapterLookup", reason: "ToolStepRefMissing",
-				err: fmt.Errorf("goldenPath %q Tool step has no ref naming a registered tool", path.Name)}
-		}
-		resolved.Tool = tool
-
+	hasToolStep := parsed.ToolStep != nil
+	if len(parsed.ReadSteps) > 0 || hasToolStep {
 		var adapters v1alpha1.ToolAdapterList
 		if err := r.List(ctx, &adapters, client.InNamespace(run.Namespace)); err != nil {
 			return nil, err
 		}
-		var matches []*v1alpha1.ToolAdapter
-		for i := range adapters.Items {
-			a := &adapters.Items[i]
-			if a.Name == tool || a.Spec.Tool == tool {
-				matches = append(matches, a)
+		for _, rs := range parsed.ReadSteps {
+			adapter, err := lookupToolAdapter(adapters.Items, run.Namespace, rs.Ref)
+			if err != nil {
+				return nil, err
 			}
+			if err := validateReadToolAdapter(adapter); err != nil {
+				return nil, err
+			}
+			resolved.ReadSteps = append(resolved.ReadSteps, resolvedReadStep{
+				StepName: rs.Name,
+				Tool:     adapter.Spec.Tool,
+				Adapter:  adapter,
+			})
 		}
-		switch len(matches) {
-		case 0:
-			return nil, &refLookupError{step: "ToolAdapterLookup", reason: "ToolAdapterNotFound",
-				err: fmt.Errorf("no ToolAdapter registered for tool %q in Project namespace %q", tool, run.Namespace)}
-		case 1:
-			adapter := matches[0]
-			if adapter.Spec.Tool == "" || adapter.Spec.TaskQueue == "" {
-				return nil, &refLookupError{step: "ToolAdapterLookup", reason: "ToolAdapterInvalid",
-					err: fmt.Errorf("toolAdapter %q must declare spec.tool and spec.taskQueue", adapter.Name)}
+		if hasToolStep {
+			adapter, err := lookupToolAdapter(adapters.Items, run.Namespace, parsed.ToolStep.Ref)
+			if err != nil {
+				return nil, err
 			}
 			resolved.Adapter = adapter
-		default:
-			return nil, &refLookupError{step: "ToolAdapterLookup", reason: "ToolAdapterAmbiguous",
-				err: fmt.Errorf("%d ToolAdapters match tool %q in Project namespace %q", len(matches), tool, run.Namespace)}
+			resolved.Tool = adapter.Spec.Tool
 		}
 	}
 
@@ -210,8 +218,25 @@ func (r *PathRunReconciler) resolveRefs(ctx context.Context, run *v1alpha1.PathR
 	}
 	resolved.EffectiveRisk = effectiveRisk
 
+	for i := range resolved.ReadSteps {
+		rs := &resolved.ReadSteps[i]
+		readRisk := resolved.EffectiveRisk
+		if rs.Adapter.Spec.Risk != "" {
+			if ar, ok := riskRank(rs.Adapter.Spec.Risk); ok {
+				if rr, rok := riskRank(readRisk); !rok || ar > rr {
+					readRisk = rs.Adapter.Spec.Risk
+				}
+			}
+		}
+		grant, err := r.resolveToolGrantForAction(ctx, run, readRisk, rs.Adapter, "read")
+		if err != nil {
+			return nil, err
+		}
+		rs.Grant = grant
+	}
+
 	if hasToolStep {
-		grant, err := r.resolveToolGrant(ctx, run, resolved)
+		grant, err := r.resolveToolGrantForAction(ctx, run, resolved.EffectiveRisk, resolved.Adapter, "apply")
 		if err != nil {
 			return nil, err
 		}
@@ -299,11 +324,12 @@ func riskRank(r v1alpha1.RiskLevel) (int, bool) {
 	return policycompiler.RiskRank(r)
 }
 
-// resolveToolGrant enforces that EXACTLY ONE active ToolGrant in the
-// PathRun's Project namespace authorizes the agent to apply the resolved
-// tool against the target ResourceBinding within the flattened effectiveRisk.
+// resolveToolGrantForAction enforces that EXACTLY ONE active ToolGrant in the
+// PathRun's Project namespace authorizes the agent to invoke requiredAction
+// ("read" for ReadTool, "apply" for Tool) on adapter.Spec.Tool against the
+// target ResourceBinding within targetRisk.
 // Multiple matching active grants fail closed with ToolGrantAmbiguous (ADR-0007).
-func (r *PathRunReconciler) resolveToolGrant(ctx context.Context, run *v1alpha1.PathRun, resolved *resolvedRefs) (*v1alpha1.ToolGrant, error) {
+func (r *PathRunReconciler) resolveToolGrantForAction(ctx context.Context, run *v1alpha1.PathRun, targetRisk v1alpha1.RiskLevel, adapter *v1alpha1.ToolAdapter, requiredAction string) (*v1alpha1.ToolGrant, error) {
 	var grants v1alpha1.ToolGrantList
 	if err := r.List(ctx, &grants, client.InNamespace(run.Namespace)); err != nil {
 		return nil, err
@@ -317,10 +343,7 @@ func (r *PathRunReconciler) resolveToolGrant(ctx context.Context, run *v1alpha1.
 		now = r.Now()
 	}
 
-	targetRisk := resolved.EffectiveRisk
-	if targetRisk == "" {
-		targetRisk = resolved.Path.Spec.Risk
-	}
+	toolName := adapter.Spec.Tool
 	targetRank, targetRiskOK := riskRank(targetRisk)
 	subjectToolCount := 0
 	var expiredReasons []string
@@ -341,8 +364,8 @@ func (r *PathRunReconciler) resolveToolGrant(ctx context.Context, run *v1alpha1.
 			continue
 		}
 
-		// 2. spec.tool == resolved Tool step ref
-		if g.Spec.Tool != resolved.Tool {
+		// 2. spec.tool == resolved adapter.Spec.Tool (never adapter.Name)
+		if g.Spec.Tool != toolName {
 			continue
 		}
 
@@ -352,9 +375,9 @@ func (r *PathRunReconciler) resolveToolGrant(ctx context.Context, run *v1alpha1.
 		if ref := g.Spec.ToolAdapterRef; ref != nil {
 			if (ref.Kind != "" && ref.Kind != "ToolAdapter") ||
 				(ref.Namespace != "" && ref.Namespace != run.Namespace) ||
-				ref.Name != resolved.Adapter.Name {
+				ref.Name != adapter.Name {
 				scopeReasons = append(scopeReasons,
-					fmt.Sprintf("grant %q toolAdapterRef does not match %q", g.Name, resolved.Adapter.Name))
+					fmt.Sprintf("grant %q toolAdapterRef does not match %q", g.Name, adapter.Name))
 				continue
 			}
 		}
@@ -368,14 +391,14 @@ func (r *PathRunReconciler) resolveToolGrant(ctx context.Context, run *v1alpha1.
 			continue
 		}
 
-		// 5. spec.actions contains apply
-		if !slices.Contains(g.Spec.Actions, "apply") {
+		// 5. spec.actions contains requiredAction
+		if !slices.Contains(g.Spec.Actions, requiredAction) {
 			scopeReasons = append(scopeReasons,
-				fmt.Sprintf("grant %q actions %v do not include \"apply\"", g.Name, g.Spec.Actions))
+				fmt.Sprintf("grant %q actions %v do not include %q", g.Name, g.Spec.Actions, requiredAction))
 			continue
 		}
 
-		// 6. spec.maxRisk >= effectiveRisk (Low<Medium<High<Critical)
+		// 6. spec.maxRisk >= targetRisk (Low<Medium<High<Critical)
 		grantRank, grantRiskOK := riskRank(g.Spec.MaxRisk)
 		if !targetRiskOK || !grantRiskOK || grantRank < targetRank {
 			scopeReasons = append(scopeReasons,
@@ -414,7 +437,7 @@ func (r *PathRunReconciler) resolveToolGrant(ctx context.Context, run *v1alpha1.
 			step:   "ToolGrantCheck",
 			reason: "ToolGrantAmbiguous",
 			err: fmt.Errorf("%d active ToolGrants match agent %q and tool %q for target %q: %s",
-				len(matches), run.Spec.AgentRef.Name, resolved.Tool, run.Spec.TargetRef.Name, strings.Join(names, ", ")),
+				len(matches), run.Spec.AgentRef.Name, toolName, run.Spec.TargetRef.Name, strings.Join(names, ", ")),
 		}
 	}
 
@@ -423,7 +446,7 @@ func (r *PathRunReconciler) resolveToolGrant(ctx context.Context, run *v1alpha1.
 			step:   "ToolGrantCheck",
 			reason: "ToolGrantMissing",
 			err: fmt.Errorf("no ToolGrant for agent %q and tool %q in Project namespace %q",
-				run.Spec.AgentRef.Name, resolved.Tool, run.Namespace),
+				run.Spec.AgentRef.Name, toolName, run.Namespace),
 		}
 	}
 	if len(expiredReasons) > 0 {
@@ -431,14 +454,14 @@ func (r *PathRunReconciler) resolveToolGrant(ctx context.Context, run *v1alpha1.
 			step:   "ToolGrantCheck",
 			reason: "ToolGrantExpired",
 			err: fmt.Errorf("no active ToolGrant for agent %q and tool %q: %s",
-				run.Spec.AgentRef.Name, resolved.Tool, strings.Join(expiredReasons, "; ")),
+				run.Spec.AgentRef.Name, toolName, strings.Join(expiredReasons, "; ")),
 		}
 	}
 	return nil, &refLookupError{
 		step:   "ToolGrantCheck",
 		reason: "ToolGrantScopeMismatch",
 		err: fmt.Errorf("no ToolGrant matching scope for agent %q and tool %q: %s",
-			run.Spec.AgentRef.Name, resolved.Tool, strings.Join(scopeReasons, "; ")),
+			run.Spec.AgentRef.Name, toolName, strings.Join(scopeReasons, "; ")),
 	}
 }
 
@@ -536,6 +559,29 @@ func (r *PathRunReconciler) verifyToolGrantAlive(ctx context.Context, run *v1alp
 	return nil
 }
 
+func parseApprovalTTLAnnotation(ann map[string]string) (time.Duration, error) {
+	raw := strings.TrimSpace(ann[approvalTTLAnnotation])
+	if raw == "" {
+		return contract.DefaultApprovalTTL, nil
+	}
+	ttl, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, &refLookupError{
+			step:   "ApprovalConfigCheck",
+			reason: "ApprovalTTLInvalid",
+			err:    fmt.Errorf("goldenPath annotation %s %q is not a valid duration: %w", approvalTTLAnnotation, raw, err),
+		}
+	}
+	if ttl < contract.MinApprovalTTL || ttl > contract.MaxApprovalTTL {
+		return 0, &refLookupError{
+			step:   "ApprovalConfigCheck",
+			reason: "ApprovalTTLInvalid",
+			err:    fmt.Errorf("goldenPath annotation %s %s out of allowed range [%s, %s]", approvalTTLAnnotation, ttl, contract.MinApprovalTTL, contract.MaxApprovalTTL),
+		}
+	}
+	return ttl, nil
+}
+
 func canonicalDigest(v any) string {
 	data, err := json.Marshal(v)
 	if err != nil {
@@ -587,6 +633,12 @@ func computeLockedDigests(resolved *resolvedRefs) v1alpha1.PinnedDefinitions {
 		locked.ToolGrantName = resolved.Grant.Name
 		locked.ToolGrantGeneration = resolved.Grant.Generation
 	}
+	for _, rs := range resolved.ReadSteps {
+		if rs.Grant != nil {
+			locked.ReadToolGrants = append(locked.ReadToolGrants,
+				fmt.Sprintf("%s:%s@%d", rs.StepName, rs.Grant.Name, rs.Grant.Generation))
+		}
+	}
 	for _, ref := range resolved.Agent.Spec.SkillRefs {
 		if ref.Digest != "" {
 			locked.SkillDigests = append(locked.SkillDigests, ref.Digest)
@@ -626,6 +678,9 @@ func lockDigests(run *v1alpha1.PathRun, resolved *resolvedRefs) bool {
 	}
 	if resolved.Grant != nil {
 		message += fmt.Sprintf(" toolGrant=%s", resolved.Grant.Name)
+	}
+	if len(locked.ReadToolGrants) > 0 {
+		message += fmt.Sprintf(" readToolGrants=%s", strings.Join(locked.ReadToolGrants, ","))
 	}
 	if resolved.Credential != nil && resolved.Credential.Required {
 		message += fmt.Sprintf(" credentialBroker=%s", resolved.Credential.BrokerRef)

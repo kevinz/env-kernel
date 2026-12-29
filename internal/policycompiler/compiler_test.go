@@ -276,6 +276,7 @@ func TestTighteningConditionsBehavior(t *testing.T) {
 func TestEffectiveRiskMaxAcrossFourSourcesAndAgentCap(t *testing.T) {
 	in := sampleCompileInput()
 	in.NamespaceRisk = "low"
+	in.ResourceBinding.Spec.Form = v1alpha1.OwnershipNativeOwned
 	in.ResourceBinding.Spec.Risk = v1alpha1.RiskLow
 	in.GoldenPath.Spec.Risk = v1alpha1.RiskLow
 	in.ToolAdapter.Spec.Risk = v1alpha1.RiskLow
@@ -409,6 +410,12 @@ func TestMonotonicityProperty1000(t *testing.T) {
 
 	envs := []string{"prod", "staging", "dev"}
 	risks := []v1alpha1.RiskLevel{v1alpha1.RiskLow, v1alpha1.RiskMedium, v1alpha1.RiskHigh, v1alpha1.RiskCritical}
+	forms := []v1alpha1.OwnershipForm{
+		v1alpha1.OwnershipNativeOwned,
+		v1alpha1.OwnershipBound,
+		v1alpha1.OwnershipSharedProvider,
+		v1alpha1.OwnershipExternalUnowned,
+	}
 	safePaths := []string{
 		"config/app.yaml",
 		"config/critical/db.yaml",
@@ -431,6 +438,15 @@ func TestMonotonicityProperty1000(t *testing.T) {
 		in.Environment = env
 		in.NamespaceRisk = ""
 		in.GoldenPath.Spec.Risk = gpRisk
+		in.ResourceBinding.Spec.Form = forms[rng.Intn(len(forms))]
+		in.ResourceBinding.Spec.ProviderRef = nil
+		in.ResourceBinding.Spec.ExternalID = ""
+		switch in.ResourceBinding.Spec.Form {
+		case v1alpha1.OwnershipSharedProvider:
+			in.ResourceBinding.Spec.ProviderRef = &v1alpha1.ResourceRef{Kind: "ServiceBinding", Name: "provider-ref"}
+		case v1alpha1.OwnershipExternalUnowned:
+			in.ResourceBinding.Spec.ExternalID = "ext:resource-1"
+		}
 		in.ResourceBinding.Spec.Risk = rbRisk
 		in.ToolAdapter.Spec.Risk = taRisk
 		in.Agent.Spec.MaxRisk = v1alpha1.RiskCritical
@@ -519,4 +535,248 @@ func TestMonotonicityProperty1000(t *testing.T) {
 		}
 	}
 	t.Logf("TestMonotonicityProperty1000 PASS (seed=%d, trials=%d, 0 relaxations)", seed, trials)
+}
+
+func TestEffectiveRiskResourceBindingFormFloors(t *testing.T) {
+	cases := []struct {
+		form v1alpha1.OwnershipForm
+		want v1alpha1.RiskLevel
+	}{
+		{form: v1alpha1.OwnershipNativeOwned, want: v1alpha1.RiskLow},
+		{form: v1alpha1.OwnershipBound, want: v1alpha1.RiskMedium},
+		{form: v1alpha1.OwnershipSharedProvider, want: v1alpha1.RiskHigh},
+		{form: v1alpha1.OwnershipExternalUnowned, want: v1alpha1.RiskHigh},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.form), func(t *testing.T) {
+			binding := &v1alpha1.ResourceBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "rb"},
+				Spec:       v1alpha1.ResourceBindingSpec{Form: tc.form, Risk: v1alpha1.RiskLow},
+			}
+			path := &v1alpha1.GoldenPath{Spec: v1alpha1.GoldenPathSpec{Risk: v1alpha1.RiskLow}}
+			adapter := &v1alpha1.ToolAdapter{Spec: v1alpha1.ToolAdapterSpec{Risk: v1alpha1.RiskLow}}
+			got, err := EffectiveRisk("low", binding, path, adapter)
+			if err != nil {
+				t.Fatalf("EffectiveRisk(%s) error: %v", tc.form, err)
+			}
+			if got != tc.want {
+				t.Fatalf("EffectiveRisk(%s) = %s, want %s", tc.form, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResourceBindingFormApprovalPolicies(t *testing.T) {
+	lowInput := func(env string, form v1alpha1.OwnershipForm) CompileInput {
+		in := sampleCompileInput()
+		in.Environment = env
+		in.NamespaceRisk = "low"
+		in.GoldenPath.Spec.Risk = v1alpha1.RiskLow
+		in.ResourceBinding.Spec.Form = form
+		in.ResourceBinding.Spec.Risk = v1alpha1.RiskLow
+		in.ResourceBinding.Spec.ProviderRef = nil
+		in.ResourceBinding.Spec.ExternalID = ""
+		switch form {
+		case v1alpha1.OwnershipSharedProvider:
+			in.ResourceBinding.Spec.ProviderRef = &v1alpha1.ResourceRef{Kind: "ServiceBinding", Name: "shared-provider-1"}
+		case v1alpha1.OwnershipExternalUnowned:
+			in.ResourceBinding.Spec.ExternalID = "ext:payment-gateway-1"
+		}
+		in.ToolAdapter.Spec.Risk = v1alpha1.RiskLow
+		in.Agent.Spec.MaxRisk = v1alpha1.RiskHigh
+		in.ToolGrant.Spec.MaxRisk = v1alpha1.RiskHigh
+		return in
+	}
+
+	for _, env := range []string{"test", "dev"} {
+		t.Run("ExternalUnowned low "+env+" requires approval", func(t *testing.T) {
+			in := lowInput(env, v1alpha1.OwnershipExternalUnowned)
+			compiled, err := Compile(in)
+			if err != nil {
+				t.Fatalf("Compile error: %v", err)
+			}
+			if compiled.EffectiveRisk != v1alpha1.RiskHigh {
+				t.Fatalf("got EffectiveRisk=%s want High", compiled.EffectiveRisk)
+			}
+			ci := cedarInputFor(in)
+			ci.Risk = string(compiled.EffectiveRisk)
+			ci.Approved = false
+			res, err := cedarpolicy.EvaluateCompiled(compiled.Digest, compiled.CedarText, ci)
+			if err != nil {
+				t.Fatalf("EvaluateCompiled(approved=false): %v", err)
+			}
+			if res.Decision == cedarpolicy.Allow || res.Decision != cedarpolicy.RequireApproval {
+				t.Fatalf("expected RequireApproval for ExternalUnowned (%s) approved=false, got %s (%v)", env, res.Decision, res.Reasons)
+			}
+			if !strings.Contains(strings.Join(res.Reasons, "; "), "compiled:form-external-unowned-require-approval") {
+				t.Fatalf("expected form-external-unowned forbid reason, got %v", res.Reasons)
+			}
+			ci.Approved = true
+			resOK, err := cedarpolicy.EvaluateCompiled(compiled.Digest, compiled.CedarText, ci)
+			if err != nil {
+				t.Fatalf("EvaluateCompiled(approved=true): %v", err)
+			}
+			if resOK.Decision != cedarpolicy.Allow {
+				t.Fatalf("expected Allow for ExternalUnowned (%s) approved=true, got %s (%v)", env, resOK.Decision, resOK.Reasons)
+			}
+		})
+
+		t.Run("SharedProvider low "+env+" requires approval", func(t *testing.T) {
+			in := lowInput(env, v1alpha1.OwnershipSharedProvider)
+			compiled, err := Compile(in)
+			if err != nil {
+				t.Fatalf("Compile error: %v", err)
+			}
+			if compiled.EffectiveRisk != v1alpha1.RiskHigh {
+				t.Fatalf("got EffectiveRisk=%s want High", compiled.EffectiveRisk)
+			}
+			ci := cedarInputFor(in)
+			ci.Risk = string(compiled.EffectiveRisk)
+			ci.Approved = false
+			res, err := cedarpolicy.EvaluateCompiled(compiled.Digest, compiled.CedarText, ci)
+			if err != nil {
+				t.Fatalf("EvaluateCompiled(approved=false): %v", err)
+			}
+			if res.Decision != cedarpolicy.RequireApproval {
+				t.Fatalf("expected RequireApproval for SharedProvider (%s) approved=false, got %s (%v)", env, res.Decision, res.Reasons)
+			}
+			if !strings.Contains(strings.Join(res.Reasons, "; "), "compiled:form-shared-provider-require-approval") {
+				t.Fatalf("expected form-shared-provider forbid reason, got %v", res.Reasons)
+			}
+			ci.Approved = true
+			resOK, err := cedarpolicy.EvaluateCompiled(compiled.Digest, compiled.CedarText, ci)
+			if err != nil {
+				t.Fatalf("EvaluateCompiled(approved=true): %v", err)
+			}
+			if resOK.Decision != cedarpolicy.Allow {
+				t.Fatalf("expected Allow for SharedProvider (%s) approved=true, got %s (%v)", env, resOK.Decision, resOK.Reasons)
+			}
+		})
+	}
+
+	t.Run("NativeOwned low test allows without approval", func(t *testing.T) {
+		in := lowInput("test", v1alpha1.OwnershipNativeOwned)
+		compiled, err := Compile(in)
+		if err != nil {
+			t.Fatalf("Compile error: %v", err)
+		}
+		if compiled.EffectiveRisk != v1alpha1.RiskLow {
+			t.Fatalf("got EffectiveRisk=%s want Low", compiled.EffectiveRisk)
+		}
+		ci := cedarInputFor(in)
+		ci.Risk = string(compiled.EffectiveRisk)
+		ci.Approved = false
+		res, err := cedarpolicy.EvaluateCompiled(compiled.Digest, compiled.CedarText, ci)
+		if err != nil {
+			t.Fatalf("EvaluateCompiled: %v", err)
+		}
+		if res.Decision != cedarpolicy.Allow {
+			t.Fatalf("expected Allow for NativeOwned low test approved=false, got %s (%v)", res.Decision, res.Reasons)
+		}
+	})
+}
+
+func TestResourceBindingFormStructuralInvariants(t *testing.T) {
+	cases := []struct {
+		name      string
+		form      v1alpha1.OwnershipForm
+		provRef   *v1alpha1.ResourceRef
+		extID     string
+		wantErr   bool
+		wantParts []string
+	}{
+		{
+			name:      "SharedProvider missing providerRef",
+			form:      v1alpha1.OwnershipSharedProvider,
+			provRef:   nil,
+			wantErr:   true,
+			wantParts: []string{"SharedProvider", "providerRef"},
+		},
+		{
+			name:      "SharedProvider empty providerRef name",
+			form:      v1alpha1.OwnershipSharedProvider,
+			provRef:   &v1alpha1.ResourceRef{Kind: "ServiceBinding", Name: "   "},
+			wantErr:   true,
+			wantParts: []string{"SharedProvider", "providerRef"},
+		},
+		{
+			name:    "SharedProvider valid providerRef",
+			form:    v1alpha1.OwnershipSharedProvider,
+			provRef: &v1alpha1.ResourceRef{Kind: "ServiceBinding", Name: "risk-binding"},
+			wantErr: false,
+		},
+		{
+			name:      "ExternalUnowned missing externalID",
+			form:      v1alpha1.OwnershipExternalUnowned,
+			extID:     "",
+			wantErr:   true,
+			wantParts: []string{"ExternalUnowned", "externalID"},
+		},
+		{
+			name:      "ExternalUnowned whitespace externalID",
+			form:      v1alpha1.OwnershipExternalUnowned,
+			extID:     "   ",
+			wantErr:   true,
+			wantParts: []string{"ExternalUnowned", "externalID"},
+		},
+		{
+			name:    "ExternalUnowned valid externalID",
+			form:    v1alpha1.OwnershipExternalUnowned,
+			extID:   "ext:legacy-db-1",
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := sampleCompileInput()
+			in.ResourceBinding.Spec.Form = tc.form
+			in.ResourceBinding.Spec.ProviderRef = tc.provRef
+			in.ResourceBinding.Spec.ExternalID = tc.extID
+			_, err := Compile(in)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected Compile error for %s", tc.name)
+				}
+				var ce *CompileError
+				if !errors.As(err, &ce) || ce.Reason != ReasonCompileFailed {
+					t.Fatalf("expected PolicyCompileFailed, got %v", err)
+				}
+				for _, part := range tc.wantParts {
+					if !strings.Contains(err.Error(), part) {
+						t.Fatalf("error %q missing expected substring %q", err.Error(), part)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected Compile success for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestResourceBindingFormInvalidOrMissingFailsClosed(t *testing.T) {
+	for _, form := range []v1alpha1.OwnershipForm{"", "InvalidForm"} {
+		t.Run("form="+string(form), func(t *testing.T) {
+			in := sampleCompileInput()
+			in.ResourceBinding.Spec.Form = form
+			if _, err := EffectiveRisk("low", in.ResourceBinding, in.GoldenPath, in.ToolAdapter); err == nil {
+				t.Fatalf("expected EffectiveRisk error for form=%q", form)
+			} else {
+				var ce *CompileError
+				if !errors.As(err, &ce) || ce.Reason != ReasonCompileFailed {
+					t.Fatalf("expected PolicyCompileFailed, got %v", err)
+				}
+			}
+			if _, err := Compile(in); err == nil {
+				t.Fatalf("expected Compile error for form=%q", form)
+			} else {
+				var ce *CompileError
+				if !errors.As(err, &ce) || ce.Reason != ReasonCompileFailed {
+					t.Fatalf("expected PolicyCompileFailed, got %v", err)
+				}
+			}
+		})
+	}
 }

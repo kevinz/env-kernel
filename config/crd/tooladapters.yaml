@@ -217,6 +217,23 @@
                         "type": "string"
                       }
                     }
+                  },
+                  "read": {
+                    "type": "object",
+                    "required": [
+                      "supported"
+                    ],
+                    "properties": {
+                      "supported": {
+                        "type": "boolean"
+                      },
+                      "activity": {
+                        "type": "string"
+                      },
+                      "notes": {
+                        "type": "string"
+                      }
+                    }
                   }
                 }
               },

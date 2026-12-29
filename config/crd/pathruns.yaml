@@ -186,6 +186,12 @@
                           "type": "string"
                         }
                       },
+                      "readToolGrants": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
                       "promptDigest": {
                         "type": "string"
                       },
@@ -282,6 +288,12 @@
                         "format": "int64"
                       },
                       "skillDigests": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "readToolGrants": {
                         "type": "array",
                         "items": {
                           "type": "string"

@@ -1,0 +1,282 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: payment-collab-prod
+  labels:
+    envkernel.io/project: payment-collab
+    envkernel.io/environment: prod
+    envkernel.io/risk: high
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sre-agent
+  namespace: payment-collab-prod
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: service-caller-executor
+  namespace: payment-collab-prod
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: envkernel-agent
+  namespace: payment-collab-prod
+rules:
+  - apiGroups: ["envkernel.io"]
+    resources: ["goldenpaths"]
+    verbs: ["get", "list", "watch", "run"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["agentdefinitions"]
+    verbs: ["get", "invoke"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["resourcebindings"]
+    verbs: ["get", "use"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["tooladapters"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["pathruns"]
+    verbs: ["create", "get", "list", "watch"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["evidencebundles"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["collab.envkernel.io"]
+    resources: ["servicebindings"]
+    verbs: ["get", "list", "watch"]
+  # Deliberately absent: secrets, approvals write, tooladapters write, servicebindings write.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: envkernel-approver
+  namespace: payment-collab-prod
+rules:
+  - apiGroups: ["envkernel.io"]
+    resources: ["approvals"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["pathruns", "evidencebundles"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sre-agent
+  namespace: payment-collab-prod
+subjects:
+  - kind: ServiceAccount
+    name: sre-agent
+    namespace: payment-collab-prod
+roleRef:
+  kind: Role
+  name: envkernel-agent
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: demo-human-approver
+  namespace: payment-collab-prod
+subjects:
+  - kind: User
+    name: demo-human
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: envkernel-approver
+  apiGroup: rbac.authorization.k8s.io
+---
+# DEMO-ONLY signing key injected strictly into the tokenless Executor pod.
+# AgentDefinition/sre-agent has NO permission to read Secrets.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: obo-signing-key
+  namespace: payment-collab-prod
+type: Opaque
+stringData:
+  key: "demo-only-hs256-key-do-not-use-in-production"
+---
+apiVersion: envkernel.io/v1alpha1
+kind: AgentDefinition
+metadata:
+  name: sre-agent
+  namespace: payment-collab-prod
+spec:
+  displayName: Payment Collab SRE Agent
+  serviceAccount: sre-agent
+  maxRisk: High
+  provider: mock
+---
+apiVersion: envkernel.io/v1alpha1
+kind: ResourceBinding
+metadata:
+  name: risk-check-shared
+  namespace: payment-collab-prod
+spec:
+  form: SharedProvider
+  targetRef:
+    kind: ServiceExport
+    name: risk-check
+    namespace: risk-prod
+  providerRef:
+    kind: ServiceBinding
+    name: payment-to-risk-check
+    namespace: payment-collab-prod
+  risk: High
+---
+apiVersion: envkernel.io/v1alpha1
+kind: ToolAdapter
+metadata:
+  name: risk-check-caller
+  namespace: payment-collab-prod
+spec:
+  tool: risk-check-caller
+  taskQueue: env-kernel-tools-service-binding
+  config:
+    provider.url: "http://risk-service.risk-prod.svc.cluster.local:8080"
+    provider.namespace: "risk-prod"
+    provider.export: "risk-check"
+    binding.namespace: "payment-collab-prod"
+    binding.name: "payment-to-risk-check"
+  credential:
+    required: true
+    brokerRef: obo-service-binding
+    scopes:
+      - "ops/evaluate-change"
+      - "ops/freeze-override"
+    maxTTL: "5m"
+    purpose: "cross-project-risk-check"
+  risk: High
+  idempotency: "correlationID: PathRunID:attempt"
+  dryRun: { supported: false, notes: "read/advisory endpoint guarded by bilateral Gates" }
+  verify: { supported: true, activity: Verify, notes: "verifies ProviderReceipt correlationID, credentialRef, and sha256 digests" }
+  compensate: { supported: false, notes: "risk-check has no destructive side effects to compensate" }
+---
+# Reuses the fixed 5-word ToolGrant conditions (ADR-0007, D3):
+# exported API operations are mapped to virtual paths under allowedPaths.
+apiVersion: envkernel.io/v1alpha1
+kind: ToolGrant
+metadata:
+  name: risk-check-caller-grant
+  namespace: payment-collab-prod
+spec:
+  subjectRef: { kind: AgentDefinition, name: sre-agent }
+  tool: risk-check-caller
+  toolAdapterRef: { kind: ToolAdapter, name: risk-check-caller }
+  targetRef: { kind: ResourceBinding, name: risk-check-shared }
+  actions: ["apply", "verify"]
+  maxRisk: High
+  conditions:
+    environments: ["prod"]
+    requireApproval: true
+    maxFilesChanged: 5
+    allowedPaths:
+      - "ops/evaluate-change"
+      - "ops/freeze-override"
+---
+apiVersion: envkernel.io/v1alpha1
+kind: GoldenPath
+metadata:
+  name: risk-check-call
+  namespace: payment-collab-prod
+spec:
+  displayName: Cross-Project risk check call
+  owner: payment-collab-sre
+  risk: High
+  definition:
+    repository: "git:env-kernel-service-binding-paths"
+    revision: main
+    path: paths/risk-check-call.yaml
+  policyRef:
+    repository: "git:envkernel-policies"
+    revision: main
+    path: policies/payment-collab-prod.yaml
+  steps:
+    - { name: propose, type: Agent }
+    - { name: gate, type: Gate }
+    - { name: approve, type: Approval }
+    - { name: apply, type: Tool, ref: risk-check-caller }
+    - { name: verify, type: Verify }
+---
+apiVersion: collab.envkernel.io/v1alpha1
+kind: ServiceBinding
+metadata:
+  name: payment-to-risk-check
+  namespace: payment-collab-prod
+spec:
+  providerRef:
+    namespace: risk-prod
+    exportName: risk-check
+  requestedVersion: v1
+  requestedOperations:
+    - "ops/evaluate-change"
+    - "ops/freeze-override"
+  requestedQuota:
+    requestsPerMinute: 30
+    maxConcurrent: 2
+  localResourceBindingName: risk-check-shared
+  purpose: "Pre-change deterministic risk evaluation for payment-collab-prod"
+---
+apiVersion: collab.envkernel.io/v1alpha1
+kind: ServiceBindingApproval
+metadata:
+  name: binding-payment-collab-prod-payment-to-risk-check
+  namespace: risk-prod
+spec:
+  bindingRef:
+    namespace: payment-collab-prod
+    name: payment-to-risk-check
+  exportName: risk-check
+  requestedBy: sre-agent
+  requestedByNamespace: payment-collab-prod
+  requestedOperations:
+    - "ops/evaluate-change"
+    - "ops/freeze-override"
+  requestedQuota:
+    requestsPerMinute: 30
+    maxConcurrent: 2
+  decision: Pending
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: env-kernel-service-binding-worker
+  namespace: payment-collab-prod
+  labels:
+    app: env-kernel-service-binding-worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: env-kernel-service-binding-worker
+  template:
+    metadata:
+      labels:
+        app: env-kernel-service-binding-worker
+    spec:
+      serviceAccountName: service-caller-executor
+      automountServiceAccountToken: false
+      containers:
+        - name: worker
+          image: env-kernel-service-binding/runtime:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/service-caller-worker"]
+          args:
+            - "-temporal=temporal.envkernel-system.svc.cluster.local:7233"
+            - "-binding-api=http://env-kernel-service-binding-controller.envkernel-system.svc.cluster.local:8090"
+            - "-binding-ns=payment-collab-prod"
+            - "-binding-name=payment-to-risk-check"
+          env:
+            - name: OBO_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: obo-signing-key
+                  key: key
+          resources:
+            requests: { cpu: 25m, memory: 48Mi }
+            limits: { memory: 128Mi }

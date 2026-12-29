@@ -77,6 +77,10 @@ if [ "$agent_approve" != "no" ] || [ "$agent_secrets" != "no" ] || [ "$agent_ada
   die "data-agent RBAC check failed (update_approvals=$agent_approve get_secrets=$agent_secrets create_tooladapters=$agent_adapter_write)"
 fi
 
+SUBMITTER="$(k auth whoami -o jsonpath='{.status.userInfo.username}' 2>/dev/null || true)"
+[ -n "$SUBMITTER" ] || SUBMITTER="kubernetes-admin"
+info "submitter identity (envkernel.io/submitted-by): $SUBMITTER"
+
 adm_out=""
 adm_rc=0
 adm_out="$(k create --dry-run=server -f - 2>&1 <<EOF
@@ -85,6 +89,8 @@ kind: PathRun
 metadata:
   name: malformed-admission-check
   namespace: $NS
+  annotations:
+    envkernel.io/submitted-by: "$SUBMITTER"
 spec:
   goldenPathRef: {kind: GoldenPath, name: ""}
   agentRef: {kind: AgentDefinition, name: data-agent}
@@ -124,20 +130,13 @@ metadata:
   name: $NAME
   namespace: $NS
   labels: {app.kubernetes.io/part-of: env-kernel-dataset}
+  annotations:
+    envkernel.io/submitted-by: "$SUBMITTER"
 spec:
   goldenPathRef: {kind: GoldenPath, name: dataset-correction}
   agentRef: {kind: AgentDefinition, name: data-agent}
   targetRef: {kind: ResourceBinding, name: orders-daily}
   dedupeKey: "demo:$NAME"
-  inputs:
-    targetDir: "/data/orders-dataset"
-    evidenceDir: "/data/evidence"
-    proposalTarget: "data/orders_daily.csv"
-    proposalSummary: "dedupe double-counted 2026-12-17 orders row (2408 -> 1204)"
-    proposalContent: |
-      date,orders,revenue
-      2026-12-16,1180,96410.25
-      2026-12-17,1204,98231.50
 EOF
 info "created PathRun/$NAME (proposal -> gate -> approval -> extension tool -> verify -> evidence)"
 wait_phase "WaitingApproval/Approval"

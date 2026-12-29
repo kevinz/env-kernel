@@ -5,7 +5,10 @@
 // imports examples/*.
 package contract
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 const (
 	TaskQueue      = "envkernel-pathruns"
@@ -22,9 +25,10 @@ const (
 // PromptBundle carries the model prompt and optional context file reference
 // supplied by the GoldenPath / context bundle.
 type PromptBundle struct {
-	SystemPrompt string `json:"systemPrompt,omitempty"`
-	UserPrompt   string `json:"userPrompt,omitempty"`
-	ContextFile  string `json:"contextFile,omitempty"`
+	SystemPrompt string        `json:"systemPrompt,omitempty"`
+	UserPrompt   string        `json:"userPrompt,omitempty"`
+	ContextFile  string        `json:"contextFile,omitempty"`
+	ReadContexts []ReadContext `json:"readContexts,omitempty"`
 }
 
 // ValidationSpec carries declarative checks applied to a model proposal
@@ -94,6 +98,15 @@ type Input struct {
 	BaselinePolicyDigest string         `json:"baselinePolicyDigest,omitempty"`
 	PolicySources        *PolicySources `json:"policySources,omitempty"`
 
+	// Control-plane-resolved step plan interpreted deterministically by
+	// PathRunWorkflow. Empty Steps fail closed.
+	Steps []StepSpec `json:"steps,omitempty"`
+
+	// Authenticated submitter identity copied from envkernel.io/submitted-by
+	// and platform-managed Approval TTL copied from GoldenPath annotation.
+	RequestedBy string        `json:"requestedBy,omitempty"`
+	ApprovalTTL time.Duration `json:"approvalTTL,omitempty"`
+
 	// Generic domain parameters forwarded to prompt context lookup and tool
 	// adapters (for example targetDir).
 	Params map[string]string
@@ -118,14 +131,16 @@ type Input struct {
 
 // Proposal is the structured change proposed by an agent body.
 type Proposal struct {
-	Attempt  int
-	Complete bool
-	Files    []string
-	Target   string
-	Content  string
-	Summary  string
-	Digest   string
-	Source   string // mock | openai:<model>
+	Attempt            int
+	Complete           bool
+	Files              []string
+	Target             string
+	Content            string
+	Summary            string
+	Digest             string
+	Source             string // mock | openai:<model>
+	SystemPromptDigest string `json:"systemPromptDigest,omitempty"`
+	UserPromptDigest   string `json:"userPromptDigest,omitempty"`
 }
 
 // GateResult is the deterministic gate outcome for a proposal.
@@ -172,29 +187,40 @@ type CompensateResult struct {
 
 // Output is the terminal workflow output sealed into evidence.
 type Output struct {
-	PathRunID       string
-	Phase           string // Succeeded | Failed | Denied
-	History         []string
-	PolicyDecisions []PolicyDecisionRecord `json:"policyDecisions,omitempty"`
-	Revision        string
-	Duplicate       bool
-	CredentialRef   *CredentialRef `json:"credentialRef,omitempty"`
-	Evidence        string
-	Digest          string
+	PathRunID          string
+	Phase              string // Succeeded | Failed | Denied
+	History            []string
+	PolicyDecisions    []PolicyDecisionRecord `json:"policyDecisions,omitempty"`
+	ReadResults        []ReadEvidenceRecord   `json:"readResults,omitempty"`
+	Revision           string
+	Duplicate          bool
+	CredentialRef      *CredentialRef `json:"credentialRef,omitempty"`
+	SystemPromptDigest string         `json:"systemPromptDigest,omitempty"`
+	UserPromptDigest   string         `json:"userPromptDigest,omitempty"`
+	Evidence           string
+	Digest             string
 }
 
 // Approval is the human approval signal forwarded from an Approval resource.
 type Approval struct {
-	Approved bool
-	By       string
-	Reason   string
+	Approved       bool
+	By             string
+	Reason         string
+	ProposalDigest string
+	PreviewDigest  string `json:"previewDigest,omitempty"`
+	ExpiresAt      string `json:"expiresAt,omitempty"`
+	Signature      string `json:"signature,omitempty"`
 }
 
 // State is the live workflow state exposed via StatusQuery.
 type State struct {
-	Phase   string
-	Step    string
-	History []string
+	Phase             string
+	Step              string
+	ProposalDigest    string
+	ProposalPreview   *ProposalPreview `json:"proposalPreview,omitempty"`
+	PreviewDigest     string           `json:"previewDigest,omitempty"`
+	ApprovalExpiresAt string           `json:"approvalExpiresAt,omitempty"`
+	History           []string
 }
 
 // ToolAdapter is the contract implemented by every out-of-kernel tool

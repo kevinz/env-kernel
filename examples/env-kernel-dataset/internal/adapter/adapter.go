@@ -88,9 +88,9 @@ func (Activities) Apply(ctx context.Context, in contract.Input, p contract.Propo
 	if err := ValidateDataset(p.Content); err != nil {
 		return contract.ApplyResult{}, err
 	}
-	targetDir := in.Params["targetDir"]
+	targetDir := in.ToolConfig["targetDir"]
 	if targetDir == "" {
-		return contract.ApplyResult{}, fmt.Errorf("params.targetDir is required")
+		return contract.ApplyResult{}, fmt.Errorf("toolConfig.targetDir is required")
 	}
 	operation := in.PathRunID + ":" + p.Digest
 	if _, err := os.Stat(filepath.Join(targetDir, ".git")); err != nil {
@@ -138,11 +138,11 @@ func (Activities) Apply(ctx context.Context, in contract.Input, p contract.Propo
 func (Activities) Verify(ctx context.Context, in contract.Input, p contract.Proposal, apply contract.ApplyResult) (contract.VerifyResult, error) {
 	const checkName = "dataset-schema-and-commit"
 	const threshold = "valid CSV schema + exact content + 1 operation commit"
-	targetDir := in.Params["targetDir"]
+	targetDir := in.ToolConfig["targetDir"]
 	if targetDir == "" {
 		return contract.VerifyResult{
 			OK:     false,
-			Detail: "params.targetDir is required",
+			Detail: "toolConfig.targetDir is required",
 			Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: "missing-targetDir", Threshold: threshold, Passed: false}},
 		}, nil
 	}

@@ -1,0 +1,90 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: env-kernel-service-binding-controller
+  namespace: envkernel-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: env-kernel-service-binding-controller
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["collab.envkernel.io"]
+    resources: ["serviceexports", "servicebindings", "servicebindingapprovals"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["collab.envkernel.io"]
+    resources: ["serviceexports/status", "servicebindings/status"]
+    verbs: ["update", "patch"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["resourcebindings"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["envkernel.io"]
+    resources: ["resourcebindings/status"]
+    verbs: ["update", "patch"]
+  # Deliberately absent: secrets, approvals, tooladapters, pods, exec.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: env-kernel-service-binding-controller
+subjects:
+  - kind: ServiceAccount
+    name: env-kernel-service-binding-controller
+    namespace: envkernel-system
+roleRef:
+  kind: ClusterRole
+  name: env-kernel-service-binding-controller
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: env-kernel-service-binding-controller
+  namespace: envkernel-system
+  labels:
+    app: env-kernel-service-binding-controller
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: env-kernel-service-binding-controller
+  template:
+    metadata:
+      labels:
+        app: env-kernel-service-binding-controller
+    spec:
+      serviceAccountName: env-kernel-service-binding-controller
+      containers:
+        - name: controller
+          image: env-kernel-service-binding/runtime:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/binding-controller"]
+          args:
+            - "-addr=:8090"
+            - "-risk-sync-url=http://risk-service.risk-prod.svc.cluster.local:8080"
+            - "-resync=2s"
+          ports:
+            - containerPort: 8090
+              name: http
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8090 }
+            periodSeconds: 2
+          resources:
+            requests: { cpu: 25m, memory: 48Mi }
+            limits: { memory: 128Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: env-kernel-service-binding-controller
+  namespace: envkernel-system
+spec:
+  selector:
+    app: env-kernel-service-binding-controller
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
