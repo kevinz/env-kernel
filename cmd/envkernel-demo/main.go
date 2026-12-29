@@ -19,10 +19,17 @@ import (
 	"envkernel.io/kernel/pkg/contract"
 )
 
+func rejectApproveCommand() error {
+	return fmt.Errorf("envkernel-demo approve is disabled (fail-closed): approval signals require HMAC-SHA256 authentication from envkernel-controller; use `kubectl patch approval <name> --type=merge -p '{\"spec\":{\"decision\":\"Approved\",\"decidedBy\":\"<user>\"}}'` instead")
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
+	}
+	if os.Args[1] == "approve" {
+		fatal(rejectApproveCommand())
 	}
 	addr := os.Getenv("TEMPORAL_ADDRESS")
 	if addr == "" {
@@ -39,11 +46,12 @@ func main() {
 	case "start":
 		fs := flag.NewFlagSet("start", flag.ExitOnError)
 		id := fs.String("id", "", "pathrun id")
-		targetDir := fs.String("target-dir", "", "target directory forwarded to tool adapter params")
+		targetDir := fs.String("target-dir", "", "target directory passed in toolConfig.targetDir")
 		toolQueue := fs.String("tool-queue", "", "tool adapter Temporal task queue")
 		principal := fs.String("principal", "", "Cedar principal identity (e.g. namespace/agent)")
 		resource := fs.String("resource", "", "Cedar resource name")
 		resourceKind := fs.String("resource-kind", "", "Cedar resource kind (e.g. GitRepository or Dataset)")
+		requestedBy := fs.String("requested-by", "demo-submitter", "submitter identity recorded on Input.RequestedBy")
 		proposalTarget := fs.String("proposal-target", "", "structured proposal target path")
 		proposalContent := fs.String("proposal-content", "", "structured proposal content")
 		proposalSummary := fs.String("proposal-summary", "", "structured proposal summary")
@@ -61,15 +69,23 @@ func main() {
 			*evidence = filepath.Join(os.TempDir(), "envkernel-evidence")
 		}
 		in := contract.Input{
-			PathRunID:              *id,
-			EvidenceDir:            *evidence,
-			Environment:            "prod",
-			Risk:                   "High",
-			Principal:              *principal,
-			Resource:               *resource,
-			ResourceKind:           *resourceKind,
-			ToolTaskQueue:          *toolQueue,
-			Params:                 map[string]string{"targetDir": *targetDir},
+			PathRunID:     *id,
+			EvidenceDir:   *evidence,
+			Environment:   "prod",
+			Risk:          "High",
+			Principal:     *principal,
+			Resource:      *resource,
+			ResourceKind:  *resourceKind,
+			RequestedBy:   *requestedBy,
+			ToolTaskQueue: *toolQueue,
+			ToolConfig:    map[string]string{"targetDir": *targetDir},
+			Steps: []contract.StepSpec{
+				{Name: "propose", Type: contract.StepTypeAgent},
+				{Name: "gate", Type: contract.StepTypeGate},
+				{Name: "approve", Type: contract.StepTypeApproval},
+				{Name: "apply", Type: contract.StepTypeTool, ToolTaskQueue: *toolQueue},
+				{Name: "verify", Type: contract.StepTypeVerify},
+			},
 			ProposalTarget:         *proposalTarget,
 			ProposalContent:        *proposalContent,
 			ProposalSummary:        *proposalSummary,
@@ -85,16 +101,6 @@ func main() {
 		if *wait {
 			printResult(ctx, run)
 		}
-	case "approve":
-		fs := flag.NewFlagSet("approve", flag.ExitOnError)
-		id := fs.String("id", "", "pathrun id")
-		by := fs.String("by", "ben", "approver")
-		_ = fs.Parse(os.Args[2:])
-		if err := c.SignalWorkflow(ctx, "pathrun-"+*id, "", contract.ApprovalSignal,
-			contract.Approval{Approved: true, By: *by, Reason: "demo approval"}); err != nil {
-			fatal(err)
-		}
-		fmt.Println("approval signal sent")
 	case "query":
 		fs := flag.NewFlagSet("query", flag.ExitOnError)
 		id := fs.String("id", "", "pathrun id")

@@ -202,6 +202,20 @@ spec:
             - temporal.envkernel-system.svc.cluster.local:7233
             - -evidence
             - /data/evidence
+          env:
+            # Platform channel MAC key for signing approval signals (ADR-0009).
+            # Injected via secretKeyRef so controller SA needs no secrets RBAC.
+            - name: ENVKERNEL_APPROVAL_HMAC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: envkernel-approval-hmac
+                  key: key
+            - name: ENVKERNEL_APPROVAL_HMAC_PREV_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: envkernel-approval-hmac
+                  key: prev-key
+                  optional: true
           resources:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {memory: 256Mi}
@@ -257,6 +271,20 @@ spec:
                 secretKeyRef:
                   name: envkernel-llm-credentials
                   key: api-key
+                  optional: true
+            # Platform channel MAC key for verifying approval signals (ADR-0009).
+            # Injected ONLY into envkernel-controller and envkernel-worker;
+            # sre-worker, fake-model, agents, and extensions never see it.
+            - name: ENVKERNEL_APPROVAL_HMAC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: envkernel-approval-hmac
+                  key: key
+            - name: ENVKERNEL_APPROVAL_HMAC_PREV_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: envkernel-approval-hmac
+                  key: prev-key
                   optional: true
           volumeMounts:
             - {name: data, mountPath: /data}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
@@ -53,6 +54,9 @@ func TestFakeModelCorrectionLoopEndToEnd(t *testing.T) {
 	srv := httptest.NewServer(newHandler())
 	defer srv.Close()
 
+	testKey := "fake-model-test-" + "hmac-" + "0123456789abcdef"
+	t.Setenv(contract.ApprovalHMACKeyEnv, testKey)
+
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(workflow.PathRunWorkflow)
@@ -61,6 +65,7 @@ func TestFakeModelCorrectionLoopEndToEnd(t *testing.T) {
 	env.RegisterActivity(act.AgentProposal)
 	env.RegisterActivity(act.CedarEvaluate)
 	env.RegisterActivity(act.WriteEvidence)
+	env.RegisterActivity(act.VerifyApprovalSignature)
 
 	applyCalled := false
 	verifyCalled := false
@@ -73,12 +78,45 @@ func TestFakeModelCorrectionLoopEndToEnd(t *testing.T) {
 		return contract.VerifyResult{OK: true, Detail: "verified after LLM correction"}, nil
 	}, activity.RegisterOptions{Name: contract.ActivityVerify})
 
+	const pathRunID = "wf-llm-correction-fake-model"
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "approver", Reason: "ok"})
-	}, 0)
+		val, err := env.QueryWorkflow(contract.StatusQuery)
+		if err != nil {
+			t.Fatalf("query status: %v", err)
+		}
+		var st contract.State
+		if err := val.Get(&st); err != nil {
+			t.Fatalf("decode state: %v", err)
+		}
+		if st.ProposalDigest == "" || st.PreviewDigest == "" || st.ApprovalExpiresAt == "" {
+			t.Fatalf("expected ProposalDigest/PreviewDigest/ApprovalExpiresAt in WaitingApproval state: %+v", st)
+		}
+		sig := contract.Approval{
+			Approved:       true,
+			By:             "approver",
+			Reason:         "ok",
+			ProposalDigest: st.ProposalDigest,
+			PreviewDigest:  st.PreviewDigest,
+			ExpiresAt:      st.ApprovalExpiresAt,
+		}
+		tag, err := contract.SignApprovalSignal(testKey, contract.VerifySignatureRequest{
+			WorkflowID:     "default-test-workflow-id",
+			PathRunID:      pathRunID,
+			Approved:       sig.Approved,
+			By:             sig.By,
+			ProposalDigest: sig.ProposalDigest,
+			PreviewDigest:  sig.PreviewDigest,
+			ExpiresAt:      sig.ExpiresAt,
+		})
+		if err != nil {
+			t.Fatalf("sign approval signal: %v", err)
+		}
+		sig.Signature = tag
+		env.SignalWorkflow(contract.ApprovalSignal, sig)
+	}, time.Second)
 
 	in := contract.Input{
-		PathRunID:     "wf-llm-correction-fake-model",
+		PathRunID:     pathRunID,
 		EvidenceDir:   t.TempDir(),
 		Environment:   "prod",
 		Risk:          "High",
@@ -90,6 +128,14 @@ func TestFakeModelCorrectionLoopEndToEnd(t *testing.T) {
 		ResourceKind:  "GitRepository",
 		Tool:          "git-config-rollback",
 		ToolGrant:     "git-config-rollback-payment-config",
+		RequestedBy:   "alice",
+		Steps: []contract.StepSpec{
+			{Name: "propose", Type: contract.StepTypeAgent},
+			{Name: "gate", Type: contract.StepTypeGate},
+			{Name: "approve", Type: contract.StepTypeApproval},
+			{Name: "apply", Type: contract.StepTypeTool, Ref: "git-config-rollback", ToolGrant: "git-config-rollback-payment-config"},
+			{Name: "verify", Type: contract.StepTypeVerify},
+		},
 		Prompt: contract.PromptBundle{
 			UserPrompt: "Propose rolling back config/payment.yaml to timeout_ms 3000, retries 2, feature_flag stable.",
 		},

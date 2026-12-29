@@ -70,6 +70,7 @@ const (
 	StepTool       StepType = "Tool"
 	StepVerify     StepType = "Verify"
 	StepCompensate StepType = "Compensate"
+	StepReadTool   StepType = "ReadTool"
 )
 
 type GoldenPathStep struct {
@@ -79,12 +80,13 @@ type GoldenPathStep struct {
 }
 
 type GoldenPathSpec struct {
-	DisplayName string           `json:"displayName,omitempty"`
-	Owner       string           `json:"owner"`
-	Definition  GitRef           `json:"definition"`
-	PolicyRef   GitRef           `json:"policyRef"`
-	Risk        RiskLevel        `json:"risk"`
-	Steps       []GoldenPathStep `json:"steps"`
+	DisplayName   string           `json:"displayName,omitempty"`
+	Owner         string           `json:"owner"`
+	Definition    GitRef           `json:"definition"`
+	PolicyRef     GitRef           `json:"policyRef"`
+	Risk          RiskLevel        `json:"risk"`
+	Steps         []GoldenPathStep `json:"steps"`
+	AllowedInputs []string         `json:"allowedInputs,omitempty"`
 }
 
 type GoldenPathStatus struct {
@@ -125,6 +127,7 @@ type PinnedDefinitions struct {
 	ToolGrantName        string   `json:"toolGrantName,omitempty"`
 	ToolGrantGeneration  int64    `json:"toolGrantGeneration,omitempty"`
 	SkillDigests         []string `json:"skillDigests,omitempty"`
+	ReadToolGrants       []string `json:"readToolGrants,omitempty"` // ordered "<step>:<grantName>@<gen>"
 	PromptDigest         string   `json:"promptDigest,omitempty"`
 	AgentGeneration      int64    `json:"agentGeneration,omitempty"`
 }
@@ -255,6 +258,7 @@ type ToolAdapterSpec struct {
 	DryRun     CapabilityDeclaration  `json:"dryRun"`
 	Verify     CapabilityDeclaration  `json:"verify"`
 	Compensate CapabilityDeclaration  `json:"compensate"`
+	Read       *CapabilityDeclaration `json:"read,omitempty"`
 }
 
 type ToolAdapterStatus struct {
@@ -271,14 +275,30 @@ const (
 	ApprovalRejected ApprovalDecision = "Rejected"
 )
 
+// ProposalPreview is the bounded, redacted summary of a proposed change
+// displayed to human approvers. It is NOT a unified diff against live state.
+type ProposalPreview struct {
+	Target         string   `json:"target"`
+	Files          []string `json:"files,omitempty"`
+	FilesTotal     int64    `json:"filesTotal"`
+	Summary        string   `json:"summary,omitempty"`
+	ContentPreview string   `json:"contentPreview,omitempty"`
+	ContentBytes   int64    `json:"contentBytes"`
+	Truncated      bool     `json:"truncated,omitempty"`
+	Redacted       bool     `json:"redacted,omitempty"`
+}
+
 type ApprovalSpec struct {
-	PathRunRef     ResourceRef      `json:"pathRunRef"`
-	Step           string           `json:"step"`
-	ProposalDigest string           `json:"proposalDigest"`
-	RequestedBy    string           `json:"requestedBy"`
-	Decision       ApprovalDecision `json:"decision"`
-	DecidedBy      string           `json:"decidedBy,omitempty"`
-	Reason         string           `json:"reason,omitempty"`
+	PathRunRef      ResourceRef      `json:"pathRunRef"`
+	Step            string           `json:"step"`
+	ProposalDigest  string           `json:"proposalDigest"`
+	RequestedBy     string           `json:"requestedBy"`
+	Decision        ApprovalDecision `json:"decision"`
+	DecidedBy       string           `json:"decidedBy,omitempty"`
+	Reason          string           `json:"reason,omitempty"`
+	ProposalPreview *ProposalPreview `json:"proposalPreview,omitempty"`
+	PreviewDigest   string           `json:"previewDigest,omitempty"`
+	ExpiresAt       string           `json:"expiresAt,omitempty"`
 }
 
 type ApprovalStatus struct {

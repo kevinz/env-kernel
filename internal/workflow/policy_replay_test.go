@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
@@ -50,10 +51,12 @@ when { context.filesChanged > 3 };
 	env := suite.NewTestWorkflowEnvironment()
 	env.RegisterWorkflow(PathRunWorkflow)
 
+	t.Setenv(contract.ApprovalHMACKeyEnv, testApprovalHMACKey())
 	act := &Activities{}
 	env.RegisterActivity(act.AgentProposal)
 	env.RegisterActivity(act.CedarEvaluate)
 	env.RegisterActivity(act.WriteEvidence)
+	env.RegisterActivity(act.VerifyApprovalSignature)
 	env.RegisterActivityWithOptions(func(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
 		return contract.ApplyResult{Revision: "rev-99", Operation: in.PathRunID + ":" + p.Digest}, nil
 	}, activity.RegisterOptions{Name: contract.ActivityApply})
@@ -62,8 +65,8 @@ when { context.filesChanged > 3 };
 	}, activity.RegisterOptions{Name: contract.ActivityVerify})
 
 	env.RegisterDelayedCallback(func() {
-		env.SignalWorkflow(contract.ApprovalSignal, contract.Approval{Approved: true, By: "demo-human", Reason: "ok"})
-	}, 0)
+		signalApprovalWithQueriedDigest(t, env, "wf-replay", "demo-human", "ok")
+	}, time.Second)
 
 	in := contract.Input{
 		PathRunID:              "wf-replay",
@@ -76,6 +79,8 @@ when { context.filesChanged > 3 };
 		ResourceKind:           "Dataset",
 		Tool:                   "dataset-correction",
 		ToolGrant:              "orders-grant",
+		RequestedBy:            "alice",
+		Steps:                  standardWriteSteps("dataset-correction"),
 		LockedGoldenPathDigest: "sha256:gp-1",
 		LockedPolicyDigest:     compiledDigest,
 		BaselinePolicyDigest:   baseDigest,

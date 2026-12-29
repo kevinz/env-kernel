@@ -23,8 +23,13 @@ import (
 
 func resolvedFixture() (*v1alpha1.PathRun, *resolvedRefs) {
 	run := &v1alpha1.PathRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "payment-prod", UID: "uid-1"},
-		Spec:       validSpec(),
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-1",
+			Namespace:   "payment-prod",
+			UID:         "uid-1",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: validSpec(),
 	}
 	resolved := &resolvedRefs{
 		Path: &v1alpha1.GoldenPath{
@@ -40,7 +45,12 @@ func resolvedFixture() (*v1alpha1.PathRun, *resolvedRefs) {
 					Repository: "git:envkernel-policies", Revision: "main",
 					Path: "policies/payment-prod.yaml", Digest: "sha256:placeholder",
 				},
-				Steps: []v1alpha1.GoldenPathStep{{Name: "apply", Type: v1alpha1.StepTool, Ref: "git-config-rollback"}},
+				Steps: []v1alpha1.GoldenPathStep{
+					{Name: "propose", Type: v1alpha1.StepAgent},
+					{Name: "gate", Type: v1alpha1.StepGate},
+					{Name: "approve", Type: v1alpha1.StepApproval},
+					{Name: "apply", Type: v1alpha1.StepTool, Ref: "git-config-rollback"},
+				},
 			},
 		},
 		Agent: &v1alpha1.AgentDefinition{
@@ -49,7 +59,10 @@ func resolvedFixture() (*v1alpha1.PathRun, *resolvedRefs) {
 		},
 		Binding: &v1alpha1.ResourceBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "payment-prod"},
-			Spec:       v1alpha1.ResourceBindingSpec{TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"}},
+			Spec: v1alpha1.ResourceBindingSpec{
+				Form:      v1alpha1.OwnershipBound,
+				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
+			},
 		},
 		Adapter: &v1alpha1.ToolAdapter{
 			ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "payment-prod"},
@@ -135,8 +148,13 @@ func TestDigestChangesWithDefinition(t *testing.T) {
 func TestMissingReferenceFailsPathRunWithEvidence(t *testing.T) {
 	scheme := newTestScheme(t)
 	run := &v1alpha1.PathRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "payment-prod", UID: "uid-1"},
-		Spec:       validSpec(),
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-1",
+			Namespace:   "payment-prod",
+			UID:         "uid-1",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: validSpec(),
 	}
 	c := newMemClient(scheme, run)
 	r := &PathRunReconciler{Client: c, Scheme: scheme}
@@ -171,7 +189,13 @@ func baseToolGrantTestObjects() []client.Object {
 			Spec: v1alpha1.GoldenPathSpec{
 				Owner: "payment-sre",
 				Risk:  v1alpha1.RiskHigh,
-				Steps: []v1alpha1.GoldenPathStep{{Name: "apply", Type: v1alpha1.StepTool, Ref: "git-config-rollback"}},
+				Steps: []v1alpha1.GoldenPathStep{
+					{Name: "propose", Type: v1alpha1.StepAgent},
+					{Name: "gate", Type: v1alpha1.StepGate},
+					{Name: "approve", Type: v1alpha1.StepApproval},
+					{Name: "apply", Type: v1alpha1.StepTool, Ref: "git-config-rollback"},
+					{Name: "verify", Type: v1alpha1.StepVerify},
+				},
 			},
 		},
 		&v1alpha1.AgentDefinition{
@@ -180,7 +204,10 @@ func baseToolGrantTestObjects() []client.Object {
 		},
 		&v1alpha1.ResourceBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "payment-prod"},
-			Spec:       v1alpha1.ResourceBindingSpec{TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"}},
+			Spec: v1alpha1.ResourceBindingSpec{
+				Form:      v1alpha1.OwnershipBound,
+				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
+			},
 		},
 		&v1alpha1.ToolAdapter{
 			ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "payment-prod"},
@@ -424,8 +451,13 @@ func TestToolGrantValidResolvesAndRecordsName(t *testing.T) {
 	valid.Spec.ExpiresAt = "2026-12-25T00:00:00Z"
 
 	run := &v1alpha1.PathRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "run-ok", Namespace: "payment-prod", UID: "uid-ok"},
-		Spec:       validSpec(),
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-ok",
+			Namespace:   "payment-prod",
+			UID:         "uid-ok",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: validSpec(),
 	}
 
 	objs := append(baseToolGrantTestObjects(), expired, wrongTarget, valid, run)
@@ -464,8 +496,13 @@ func TestToolGrantNotRequiredWhenGoldenPathHasNoToolStep(t *testing.T) {
 		{Name: "gate", Type: v1alpha1.StepGate},
 	}
 	run := &v1alpha1.PathRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "run-readonly", Namespace: "payment-prod", UID: "uid-readonly"},
-		Spec:       validSpec(),
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-readonly",
+			Namespace:   "payment-prod",
+			UID:         "uid-readonly",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: validSpec(),
 	}
 	c := newMemClient(scheme, append(objs, run)...)
 	r := &PathRunReconciler{Client: c, Scheme: scheme}
@@ -586,7 +623,7 @@ func TestShippedProjectManifestsPassToolGrantResolution(t *testing.T) {
 					DedupeKey:     "verify:" + tc.namespace,
 				},
 			}
-			r := &PathRunReconciler{Client: c, Scheme: scheme}
+			r := &PathRunReconciler{Client: c, Scheme: scheme, AllowMissingSubmittedByForTests: true}
 			resolved, err := r.resolveRefs(context.Background(), run)
 			if err != nil {
 				t.Fatalf("shipped manifest %s failed resolveRefs: %v", tc.manifest, err)
@@ -695,7 +732,7 @@ func TestCredentialSpecPropagatedAndSubmitterOverridesScrubbed(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "run-cred-ok", Namespace: "payment-prod", UID: "uid-cred-ok"},
 		Spec:       validSpec(),
 	}
-	run.Spec.Inputs = map[string]string{
+	attackInputs := map[string]string{
 		"credentialBroker": "attacker-broker",
 		"credentialRef":    "attacker-ref",
 		"credentialScopes": "*",
@@ -706,6 +743,13 @@ func TestCredentialSpecPropagatedAndSubmitterOverridesScrubbed(t *testing.T) {
 	}
 	c := newMemClient(scheme, append(objs, grant, run)...)
 	r := &PathRunReconciler{Client: c, Scheme: scheme}
+
+	// Control plane rejects platform-managed override keys in resolveRefs.
+	run.Spec.Inputs = attackInputs
+	if _, err := r.resolveRefs(context.Background(), run); err == nil {
+		t.Fatal("expected resolveRefs to reject credential/routing override inputs")
+	}
+	run.Spec.Inputs = nil
 
 	resolved, err := r.resolveRefs(context.Background(), run)
 	if err != nil {
@@ -724,6 +768,10 @@ func TestCredentialSpecPropagatedAndSubmitterOverridesScrubbed(t *testing.T) {
 		t.Fatalf("expected credentialBroker in DigestLocked condition, got %q", condMsg)
 	}
 
+	// Defense in depth: even if attack inputs reach buildWorkflowInput directly,
+	// they are scrubbed from Params.
+	run.Spec.Inputs = attackInputs
+	r.AllowMissingSubmittedByForTests = true
 	in, err := r.buildWorkflowInput(run, resolved, "prod")
 	if err != nil {
 		t.Fatalf("buildWorkflowInput error: %v", err)

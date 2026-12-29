@@ -1,0 +1,158 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: risk-prod
+  labels:
+    envkernel.io/project: risk
+    envkernel.io/environment: prod
+    envkernel.io/risk: high
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: risk-service
+  namespace: risk-prod
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: provider-owner
+  namespace: risk-prod
+rules:
+  - apiGroups: ["collab.envkernel.io"]
+    resources: ["serviceexports"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["collab.envkernel.io"]
+    resources: ["servicebindingapprovals"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: demo-risk-owner
+  namespace: risk-prod
+subjects:
+  - kind: User
+    name: demo-risk-owner
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: provider-owner
+  apiGroup: rbac.authorization.k8s.io
+---
+# DEMO-ONLY symmetric key for local HS256 OBO token verification.
+# Production deployments replace this with SPIRE/SPIFFE or Vault OIDC/STS.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: obo-signing-key
+  namespace: risk-prod
+type: Opaque
+stringData:
+  key: "demo-only-hs256-key-do-not-use-in-production"
+---
+apiVersion: collab.envkernel.io/v1alpha1
+kind: ServiceExport
+metadata:
+  name: risk-check
+  namespace: risk-prod
+spec:
+  serviceName: risk-check
+  api:
+    version: v1
+    protocol: http-json
+    endpointRef:
+      kind: Service
+      name: risk-service
+      port: 8080
+    operations:
+      - name: evaluate-change
+        path: ops/evaluate-change
+        mutating: false
+        idempotent: true
+      - name: freeze-override
+        path: ops/freeze-override
+        mutating: true
+        idempotent: true
+  risk: High
+  slo:
+    availabilityTarget: "99.9%"
+    p99LatencyMs: 250
+    degradationMode: fail-closed
+  consumerPolicy:
+    allowedNamespaces:
+      - payment-collab-prod
+    allowedEnvironments:
+      - prod
+    approvalMode: Manual
+  quotaCeiling:
+    requestsPerMinute: 60
+    maxConcurrent: 5
+  policyBaseline:
+    forbidOperations: []
+    maxItemsPerRequest: 10
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: risk-service
+  namespace: risk-prod
+  labels:
+    app: risk-service
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: risk-service
+  template:
+    metadata:
+      labels:
+        app: risk-service
+    spec:
+      serviceAccountName: risk-service
+      automountServiceAccountToken: false
+      containers:
+        - name: risk-service
+          image: env-kernel-service-binding/runtime:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/usr/local/bin/risk-service"]
+          args:
+            - "-addr=:8080"
+            - "-audit-dir=/data/provider-audit"
+            - "-export-ns=risk-prod"
+            - "-export-name=risk-check"
+          env:
+            - name: OBO_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: obo-signing-key
+                  key: key
+          ports:
+            - containerPort: 8080
+              name: http
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8080 }
+            periodSeconds: 2
+          volumeMounts:
+            - name: audit
+              mountPath: /data/provider-audit
+          resources:
+            requests: { cpu: 25m, memory: 48Mi }
+            limits: { memory: 128Mi }
+      volumes:
+        - name: audit
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: risk-service
+  namespace: risk-prod
+spec:
+  selector:
+    app: risk-service
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

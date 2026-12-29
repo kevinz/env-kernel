@@ -216,14 +216,25 @@ func TestSealEvidenceRequeuesWithoutSleepAndSealsWhenPresent(t *testing.T) {
 func TestResolveRefsFailsExplicitlyOnMissingRefs(t *testing.T) {
 	scheme := newTestScheme(t)
 	run := &v1alpha1.PathRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "analytics-prod", UID: "uid-1"},
-		Spec:       validSpec(),
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-1",
+			Namespace:   "analytics-prod",
+			UID:         "uid-1",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: validSpec(),
 	}
 	path := &v1alpha1.GoldenPath{
 		ObjectMeta: metav1.ObjectMeta{Name: "config-rollback", Namespace: "analytics-prod"},
 		Spec: v1alpha1.GoldenPathSpec{
-			Risk:  v1alpha1.RiskHigh,
-			Steps: []v1alpha1.GoldenPathStep{{Name: "apply", Type: v1alpha1.StepTool, Ref: "dataset-correction"}},
+			Risk: v1alpha1.RiskHigh,
+			Steps: []v1alpha1.GoldenPathStep{
+				{Name: "propose", Type: v1alpha1.StepAgent},
+				{Name: "gate", Type: v1alpha1.StepGate},
+				{Name: "approve", Type: v1alpha1.StepApproval},
+				{Name: "apply", Type: v1alpha1.StepTool, Ref: "dataset-correction"},
+				{Name: "verify", Type: v1alpha1.StepVerify},
+			},
 		},
 	}
 
@@ -260,6 +271,7 @@ func TestResolveRefsFailsExplicitlyOnMissingRefs(t *testing.T) {
 	binding := &v1alpha1.ResourceBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "analytics-prod"},
 		Spec: v1alpha1.ResourceBindingSpec{
+			Form:      v1alpha1.OwnershipBound,
 			TargetRef: v1alpha1.ResourceRef{Kind: "Dataset", Name: "orders-daily"},
 		},
 	}
@@ -339,8 +351,13 @@ func TestResolveRefsRejectsCrossProjectReference(t *testing.T) {
 	spec := validSpec()
 	spec.GoldenPathRef.Namespace = "other-prod"
 	run := &v1alpha1.PathRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "analytics-prod", UID: "uid-1"},
-		Spec:       spec,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-1",
+			Namespace:   "analytics-prod",
+			UID:         "uid-1",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: spec,
 	}
 	r := &PathRunReconciler{Client: newMemClient(scheme), Scheme: scheme}
 	_, err := r.resolveRefs(context.Background(), run)
@@ -355,8 +372,14 @@ func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
 	path := &v1alpha1.GoldenPath{
 		ObjectMeta: metav1.ObjectMeta{Name: "config-rollback", Namespace: "analytics-prod"},
 		Spec: v1alpha1.GoldenPathSpec{
-			Risk:  v1alpha1.RiskHigh,
-			Steps: []v1alpha1.GoldenPathStep{{Name: "apply", Type: v1alpha1.StepTool, Ref: "git-config-rollback"}},
+			Risk: v1alpha1.RiskHigh,
+			Steps: []v1alpha1.GoldenPathStep{
+				{Name: "propose", Type: v1alpha1.StepAgent},
+				{Name: "gate", Type: v1alpha1.StepGate},
+				{Name: "approve", Type: v1alpha1.StepApproval},
+				{Name: "apply", Type: v1alpha1.StepTool, Ref: "git-config-rollback"},
+				{Name: "verify", Type: v1alpha1.StepVerify},
+			},
 		},
 	}
 	agent := &v1alpha1.AgentDefinition{
@@ -366,6 +389,7 @@ func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
 	binding := &v1alpha1.ResourceBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "analytics-prod"},
 		Spec: v1alpha1.ResourceBindingSpec{
+			Form:      v1alpha1.OwnershipBound,
 			TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
 		},
 	}
@@ -385,8 +409,13 @@ func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
 		},
 	}
 	run := &v1alpha1.PathRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "run-1", Namespace: "analytics-prod", UID: "uid-1"},
-		Spec:       validSpec(),
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-1",
+			Namespace:   "analytics-prod",
+			UID:         "uid-1",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: validSpec(),
 	}
 	c := newMemClient(scheme, path, agent, binding, adapter, grant, run)
 	r := &PathRunReconciler{Client: c, Scheme: scheme}
@@ -427,6 +456,7 @@ func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
 		t.Fatal(err)
 	}
 	approval.Spec.Decision = v1alpha1.ApprovalApproved
+	approval.Spec.DecidedBy = "demo-human"
 	if err := c.Update(context.Background(), &approval); err != nil {
 		t.Fatal(err)
 	}
@@ -467,8 +497,14 @@ func TestBuildWorkflowInputCopiesToolConfigAndCompensate(t *testing.T) {
 		Path: &v1alpha1.GoldenPath{
 			ObjectMeta: metav1.ObjectMeta{Name: "config-rollback", Namespace: "analytics-prod"},
 			Spec: v1alpha1.GoldenPathSpec{
-				Risk:  v1alpha1.RiskHigh,
-				Steps: []v1alpha1.GoldenPathStep{{Name: "apply", Type: v1alpha1.StepTool, Ref: "metric-tool"}},
+				Risk: v1alpha1.RiskHigh,
+				Steps: []v1alpha1.GoldenPathStep{
+					{Name: "propose", Type: v1alpha1.StepAgent},
+					{Name: "gate", Type: v1alpha1.StepGate},
+					{Name: "approve", Type: v1alpha1.StepApproval},
+					{Name: "apply", Type: v1alpha1.StepTool, Ref: "metric-tool"},
+					{Name: "verify", Type: v1alpha1.StepVerify},
+				},
 			},
 		},
 		Agent: &v1alpha1.AgentDefinition{
@@ -478,6 +514,7 @@ func TestBuildWorkflowInputCopiesToolConfigAndCompensate(t *testing.T) {
 		Binding: &v1alpha1.ResourceBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "analytics-prod"},
 			Spec: v1alpha1.ResourceBindingSpec{
+				Form:      v1alpha1.OwnershipBound,
 				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
 			},
 		},
@@ -485,8 +522,13 @@ func TestBuildWorkflowInputCopiesToolConfigAndCompensate(t *testing.T) {
 		Tool:    "metric-tool",
 	}
 	run := &v1alpha1.PathRun{
-		ObjectMeta: metav1.ObjectMeta{Name: "run-cfg", Namespace: "analytics-prod", UID: "uid-cfg"},
-		Spec:       validSpec(),
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "run-cfg",
+			Namespace:   "analytics-prod",
+			UID:         "uid-cfg",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: validSpec(),
 	}
 	run.Spec.Inputs = map[string]string{
 		"verify.threshold":   "999",

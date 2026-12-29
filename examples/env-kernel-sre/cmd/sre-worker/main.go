@@ -26,6 +26,7 @@ func main() {
 
 	w := worker.New(c, adapter.TaskQueue, worker.Options{})
 	act := &adapter.Activities{}
+	w.RegisterActivityWithOptions(act.Read, activity.RegisterOptions{Name: contract.ActivityRead})
 	w.RegisterActivityWithOptions(act.Apply, activity.RegisterOptions{Name: contract.ActivityApply})
 	w.RegisterActivityWithOptions(act.Verify, activity.RegisterOptions{Name: contract.ActivityVerify})
 	w.RegisterActivityWithOptions(act.Compensate, activity.RegisterOptions{Name: contract.ActivityCompensate})

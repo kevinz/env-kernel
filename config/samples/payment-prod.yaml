@@ -42,7 +42,13 @@
       "envkernel.io/prompt-user": "Incident: payment-prod latency SLO breached after a config change.\nCurrent config/payment.yaml:\n{{context}}\nLast known good values: timeout_ms 3000, retries 2, feature_flag stable.\nPropose rolling back ONLY config/payment.yaml to the last known good values.\nReturn ONLY a JSON object, no markdown, with fields:\n{\"complete\":true,\"files\":[\"config/payment.yaml\"],\"target\":\"config/payment.yaml\",\"content\":\"<full file content>\",\"summary\":\"<one line>\"}",
       "envkernel.io/prompt-context-file": "config/payment.yaml",
       "envkernel.io/validator-target": "config/payment.yaml",
-      "envkernel.io/validator-contains": "timeout_ms: 3000\nretries: 2\nfeature_flag: stable"
+      "envkernel.io/validator-contains": "timeout_ms: 3000\nretries: 2\nfeature_flag: stable",
+      "envkernel.io/mock-proposal-target": "config/payment.yaml",
+      "envkernel.io/mock-proposal-files": "config/payment.yaml",
+      "envkernel.io/mock-proposal-content": "timeout_ms: 3000\nretries: 2\nfeature_flag: stable\n",
+      "envkernel.io/mock-proposal-summary": "roll back payment config to last known good timeout/retries",
+      "envkernel.io/mock-proposal-incomplete-attempts": "0",
+      "envkernel.io/mock-proposal-incomplete-summary": "incomplete proposal missing desired content"
     }
   },
   "spec": {
@@ -99,6 +105,9 @@
   "spec": {
     "tool": "git-config-rollback",
     "taskQueue": "env-kernel-tools-sre",
+    "config": {
+      "targetDir": "/data/payment-config"
+    },
     "inputSchemaRef": {
       "repository": "git:envkernel-paths",
       "revision": "main",
@@ -163,7 +172,10 @@
   "kind": "PathRun",
   "metadata": {
     "name": "config-rollback-demo",
-    "namespace": "payment-prod"
+    "namespace": "payment-prod",
+    "annotations": {
+      "envkernel.io/submitted-by": "kubernetes-admin"
+    }
   },
   "spec": {
     "goldenPathRef": {

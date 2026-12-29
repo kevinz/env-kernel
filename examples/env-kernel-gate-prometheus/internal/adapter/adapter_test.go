@@ -87,8 +87,8 @@ func TestVerifyPassesAfterPollingVector(t *testing.T) {
 
 	in := contract.Input{
 		PathRunID: "test-pass",
-		Params:    map[string]string{"targetDir": repo},
 		ToolConfig: map[string]string{
+			"targetDir":             repo,
 			"metrics.url":           srv.URL,
 			"verify.query":          `avg_over_time(payment_error_rate{job="payment-demo"}[10s])`,
 			"verify.threshold":      "0.05",
@@ -123,8 +123,8 @@ func TestVerifyFailsOnThresholdAndNoDataWithoutError(t *testing.T) {
 	p := testProposal()
 	act := Activities{}
 	in := contract.Input{
-		PathRunID: "test-fail",
-		Params:    map[string]string{"targetDir": repo},
+		PathRunID:  "test-fail",
+		ToolConfig: map[string]string{"targetDir": repo},
 	}
 	apply, err := act.Apply(context.Background(), in, p)
 	if err != nil {
@@ -136,6 +136,7 @@ func TestVerifyFailsOnThresholdAndNoDataWithoutError(t *testing.T) {
 		return []map[string]any{{"metric": map[string]string{}, "value": []any{1700000000.0, "0.20"}}}
 	})
 	in.ToolConfig = map[string]string{
+		"targetDir":             repo,
 		"metrics.url":           srvHigh.URL,
 		"verify.query":          `avg_over_time(payment_error_rate{job="payment-demo"}[10s])`,
 		"verify.threshold":      "0.05",
@@ -179,8 +180,8 @@ func TestVerifyFailsOnThresholdAndNoDataWithoutError(t *testing.T) {
 		t.Fatalf("unexpected scalar result: res=%+v err=%v", resScalar, err)
 	}
 
-	// Case 4: missing/invalid config returns OK=false, nil error.
-	in.ToolConfig = map[string]string{}
+	// Case 4: missing/invalid metric config returns OK=false, nil error.
+	in.ToolConfig = map[string]string{"targetDir": repo}
 	resCfg, err := act.Verify(context.Background(), in, p, apply)
 	if err != nil || resCfg.OK || !strings.Contains(resCfg.Detail, "invalid ToolConfig") {
 		t.Fatalf("unexpected invalid config result: res=%+v err=%v", resCfg, err)
@@ -196,7 +197,7 @@ func TestVerifyIgnoresParamsOverrideAttempts(t *testing.T) {
 	in := contract.Input{
 		PathRunID: "test-override",
 		Params: map[string]string{
-			"targetDir":             repo,
+			"targetDir":             "/attacker/dir",
 			"verify.threshold":      "999",
 			"verifyThreshold":       "999",
 			"verify.comparator":     ">=",
@@ -204,6 +205,7 @@ func TestVerifyIgnoresParamsOverrideAttempts(t *testing.T) {
 			"verify.timeoutSeconds": "999",
 		},
 		ToolConfig: map[string]string{
+			"targetDir":             repo,
 			"metrics.url":           srv.URL,
 			"verify.query":          `avg_over_time(payment_error_rate{job="payment-demo"}[10s])`,
 			"verify.threshold":      "0.05",
@@ -233,8 +235,8 @@ func TestVerifyIgnoresParamsOverrideAttempts(t *testing.T) {
 func TestCompensateRevertsAndIsIdempotent(t *testing.T) {
 	repo := initTestRepo(t)
 	in := contract.Input{
-		PathRunID: "test-comp",
-		Params:    map[string]string{"targetDir": repo},
+		PathRunID:  "test-comp",
+		ToolConfig: map[string]string{"targetDir": repo},
 	}
 	p := testProposal()
 	act := Activities{}
