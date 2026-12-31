@@ -4,7 +4,7 @@ go 1.27.0
 
 require (
 	envkernel.io/kernel v0.0.0
-	github.com/cedar-policy/cedar-go v1.9.4
+	github.com/cedar-policy/cedar-go v1.9.5
 	go.temporal.io/sdk v1.53.0
 	k8s.io/apimachinery v0.38.0
 	k8s.io/client-go v0.38.0
