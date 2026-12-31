@@ -122,11 +122,21 @@ if [ "$PROVIDER" = k3d ]; then
   else
     info "creating k3d cluster (image $K3S_IMAGE; first run pulls ~200MB)..."
     "$K3D" cluster create "$CLUSTER_NAME" --image "$K3S_IMAGE" --servers 1 --agents 0 \
-      --k3s-arg "--disable=traefik@server:0" --k3s-arg "--disable=metrics-server@server:0" --wait --timeout 180s \
+      --api-port "127.0.0.1:${ENVKERNEL_API_PORT:-44225}" \
+      --k3s-arg "--disable=traefik@server:0" \
+      --k3s-arg "--disable=metrics-server@server:0" \
+      --k3s-arg "--disable=servicelb@server:0" \
+      --wait --timeout 180s \
       || die "k3d cluster create failed (see output above; try ENVKERNEL_CLUSTER=kind ./scripts/up.sh)"
   fi
   "$K3D" kubeconfig merge "$CLUSTER_NAME" --kubeconfig-merge-default=false --output "$KUBECONFIG" >/dev/null
   CONTEXT="k3d-$CLUSTER_NAME"
+  k3d_server="$("$KUBECTL" config view -o jsonpath="{.clusters[?(@.name==\"$CONTEXT\")].cluster.server}" 2>/dev/null || true)"
+  case "$k3d_server" in
+    https://0.0.0.0:*)
+      "$KUBECTL" config set-cluster "$CONTEXT" --server="https://127.0.0.1:${k3d_server#https://0.0.0.0:}" >/dev/null
+      ;;
+  esac
 else
   if "$KIND" get clusters 2>/dev/null | grep -qx "$CLUSTER_NAME"; then
     info "kind cluster $CLUSTER_NAME already exists, reusing"

@@ -52,6 +52,17 @@ type: Opaque
 stringData:
   key: "demo-only-hs256-key-do-not-use-in-production"
 ---
+# DEMO-ONLY bearer token authenticating binding-controller -> risk-service /internal/sync.
+# Production deployments replace this with mTLS or SPIFFE SVID authentication.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sync-token
+  namespace: risk-prod
+type: Opaque
+stringData:
+  token: "demo-only-sync-token-do-not-use-in-production"
+---
 apiVersion: collab.envkernel.io/v1alpha1
 kind: ServiceExport
 metadata:
@@ -122,15 +133,26 @@ spec:
             - "-audit-dir=/data/provider-audit"
             - "-export-ns=risk-prod"
             - "-export-name=risk-check"
+            - "-sync-max-staleness=10s"
           env:
             - name: OBO_SIGNING_KEY
               valueFrom:
                 secretKeyRef:
                   name: obo-signing-key
                   key: key
+            - name: SYNC_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sync-token
+                  key: token
           ports:
             - containerPort: 8080
               name: http
+          # Deliberately probes /healthz (process liveness) rather than /readyz
+          # (snapshot freshness) so Service/risk-service keeps endpoints during a
+          # binding-controller outage and the Provider Gate can return deterministic
+          # HTTP 503 SnapshotStale with a sealed ProviderAuditRecord. /readyz remains
+          # exposed for freshness observability.
           readinessProbe:
             httpGet: { path: /healthz, port: 8080 }
             periodSeconds: 2
@@ -156,3 +178,31 @@ spec:
     - name: http
       port: 8080
       targetPort: 8080
+---
+# Restrict risk-service ingress on TCP 8080 strictly to:
+#   - payment-collab-prod (bound Consumer Executor / dataplane-probe)
+#   - envkernel-system (binding-controller /internal/sync heartbeat)
+# Policy scopes Ingress only so DNS/egress and node-local kubelet /healthz probes
+# remain unharmed while unbound Projects (e.g. rogue-prod) are blocked at L3/L4.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: risk-service-ingress
+  namespace: risk-prod
+spec:
+  podSelector:
+    matchLabels:
+      app: risk-service
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: payment-collab-prod
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envkernel-system
+      ports:
+        - protocol: TCP
+          port: 8080

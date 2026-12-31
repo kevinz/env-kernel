@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	"envkernel.io/examples/env-kernel-service-binding/internal/model"
 	"envkernel.io/examples/env-kernel-service-binding/internal/obo"
@@ -19,6 +20,8 @@ func main() {
 	exportNS := flag.String("export-ns", "risk-prod", "Provider Project namespace")
 	exportName := flag.String("export-name", "risk-check", "ServiceExport name")
 	keyEnv := flag.String("signing-key-env", "OBO_SIGNING_KEY", "env var holding DEMO-ONLY HS256 OBO signing key")
+	syncTokenEnv := flag.String("sync-token-env", "SYNC_TOKEN", "env var holding DEMO-ONLY bearer token for /internal/sync")
+	maxStaleness := flag.Duration("sync-max-staleness", providergate.DefaultMaxSyncStaleness, "maximum snapshot age before fail-closed 503 SnapshotStale")
 	flag.Parse()
 
 	key := os.Getenv(*keyEnv)
@@ -27,11 +30,18 @@ func main() {
 		log.Fatalf("initialize OBO signer from %s: %v", *keyEnv, err)
 	}
 
+	syncToken := strings.TrimSpace(os.Getenv(*syncTokenEnv))
+	if syncToken == "" {
+		log.Printf("WARNING: %s is not configured; /internal/sync is fail-closed (HTTP 503) and /v1/risk-check will reject with 503 SnapshotNotReady", *syncTokenEnv)
+	}
+
 	svc, err := providergate.NewRiskService(providergate.Config{
 		ProviderNamespace: *exportNS,
 		ExportName:        *exportName,
 		AuditDir:          *auditDir,
 		Signer:            signer,
+		SyncToken:         syncToken,
+		MaxSyncStaleness:  *maxStaleness,
 	})
 	if err != nil {
 		log.Fatalf("init risk service: %v", err)
@@ -72,8 +82,8 @@ func main() {
 		log.Fatalf("seed service export policy: %v", err)
 	}
 
-	log.Printf("risk-service listening on %s export=%s/%s policyDigest=%s auditDir=%s",
-		*addr, *exportNS, *exportName, digest, *auditDir)
+	log.Printf("risk-service listening on %s export=%s/%s policyDigest=%s auditDir=%s syncAuthConfigured=%v maxSyncStaleness=%s",
+		*addr, *exportNS, *exportName, digest, *auditDir, syncToken != "", *maxStaleness)
 	if err := http.ListenAndServe(*addr, svc); err != nil {
 		log.Fatalf("risk-service failed: %v", err)
 	}

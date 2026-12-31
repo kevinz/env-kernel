@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -26,8 +27,14 @@ func main() {
 	kubeconfig := flag.String("kubeconfig", "", "optional kubeconfig path (defaults to in-cluster)")
 	addr := flag.String("addr", ":8090", "HTTP listen address for read-only binding lookups")
 	riskSyncURL := flag.String("risk-sync-url", "http://risk-service.risk-prod.svc.cluster.local:8080", "Provider Gate sync base URL")
+	syncTokenEnv := flag.String("sync-token-env", "SYNC_TOKEN", "env var holding DEMO-ONLY bearer token for Provider Gate /internal/sync")
 	resync := flag.Duration("resync", 3*time.Second, "reconciliation interval")
 	flag.Parse()
+
+	syncToken := strings.TrimSpace(os.Getenv(*syncTokenEnv))
+	if syncToken == "" {
+		log.Printf("WARNING: %s is not configured; pushSync to %s will fail-closed before sending HTTP requests", *syncTokenEnv, *riskSyncURL)
+	}
 
 	var (
 		cfg *rest.Config
@@ -50,6 +57,7 @@ func main() {
 	rec := &binding.K8sReconciler{
 		Client:      dyn,
 		RiskSyncURL: *riskSyncURL,
+		SyncToken:   syncToken,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -57,7 +65,7 @@ func main() {
 
 	srv := &http.Server{Addr: *addr, Handler: rec}
 	go func() {
-		log.Printf("binding-controller serving read-only API on %s (sync=%s)", *addr, *riskSyncURL)
+		log.Printf("binding-controller serving read-only API on %s (sync=%s syncAuthConfigured=%v)", *addr, *riskSyncURL, syncToken != "")
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server: %v", err)
 		}

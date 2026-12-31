@@ -3,3 +3,4 @@
 bin
 *.md
 infographic.html
+examples/env-kernel-service-binding/evidence/*.json

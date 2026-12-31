@@ -4,6 +4,17 @@ metadata:
   name: env-kernel-service-binding-controller
   namespace: envkernel-system
 ---
+# DEMO-ONLY bearer token authenticating binding-controller -> risk-service /internal/sync.
+# Injected by kubelet via secretKeyRef; controller ServiceAccount retains zero RBAC on secrets.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: sync-token
+  namespace: envkernel-system
+type: Opaque
+stringData:
+  token: "demo-only-sync-token-do-not-use-in-production"
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -66,6 +77,12 @@ spec:
             - "-addr=:8090"
             - "-risk-sync-url=http://risk-service.risk-prod.svc.cluster.local:8080"
             - "-resync=2s"
+          env:
+            - name: SYNC_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: sync-token
+                  key: token
           ports:
             - containerPort: 8090
               name: http

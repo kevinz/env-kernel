@@ -1,12 +1,16 @@
 package adapter
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"envkernel.io/examples/env-kernel-service-binding/internal/binding"
 	"envkernel.io/examples/env-kernel-service-binding/internal/model"
 	"envkernel.io/examples/env-kernel-service-binding/internal/obo"
 	"envkernel.io/examples/env-kernel-service-binding/internal/providergate"
@@ -15,6 +19,7 @@ import (
 
 func TestBrokeredCallerAdapterIntegration(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0).UTC()
+	const syncTok = "adapter-test-sync-token-32bytes!!"
 	signer, err := obo.NewSigner([]byte("adapter-test-signing-key-32bytes!"))
 	if err != nil {
 		t.Fatalf("NewSigner: %v", err)
@@ -24,6 +29,8 @@ func TestBrokeredCallerAdapterIntegration(t *testing.T) {
 		ExportName:        "risk-check",
 		AuditDir:          t.TempDir(),
 		Signer:            signer,
+		SyncToken:         syncTok,
+		MaxSyncStaleness:  10 * time.Second,
 		Now:               func() time.Time { return now },
 	})
 	if err != nil {
@@ -66,7 +73,20 @@ func TestBrokeredCallerAdapterIntegration(t *testing.T) {
 		EffectiveQuota:      model.QuotaSpec{RequestsPerMinute: 30, MaxConcurrent: 2},
 		BindingDigest:       "sha256:binding-abc",
 	}
-	svc.PutBinding(snap)
+	syncBody, _ := json.Marshal(binding.SyncPayload{
+		SyncedAt: now.Format(time.RFC3339Nano),
+		Sequence: 1,
+		Exports:  []model.ServiceExport{exp},
+		Bindings: []model.BindingSnapshot{snap},
+	})
+	syncReq, _ := http.NewRequest(http.MethodPut, srv.URL+"/internal/sync", bytes.NewReader(syncBody))
+	syncReq.Header.Set("Content-Type", "application/json")
+	syncReq.Header.Set("Authorization", "Bearer "+syncTok)
+	syncResp, err := http.DefaultClient.Do(syncReq)
+	if err != nil || syncResp.StatusCode != http.StatusOK {
+		t.Fatalf("initial /internal/sync failed: resp=%v err=%v", syncResp, err)
+	}
+	syncResp.Body.Close()
 
 	lookup := obo.NewMemoryBindingLookup()
 	lookup.Put(snap)
@@ -142,6 +162,21 @@ func TestBrokeredCallerAdapterIntegration(t *testing.T) {
 	verDeny, _ := wrapped.Verify(context.Background(), in, pDeny, resDeny)
 	if verDeny.OK || !strings.Contains(verDeny.Checks[0].Expression, newDigest) {
 		t.Fatalf("expected Verify fail with new policyDigest, got %+v", verDeny)
+	}
+
+	// Snapshot staleness -> Provider Gate returns 503 SnapshotStale with receipt; Adapter Verify fails closed cleanly.
+	lookup.Put(snap)
+	now = now.Add(15 * time.Second)
+	resStale, err := wrapped.Apply(context.Background(), in, p)
+	if err != nil {
+		t.Fatalf("Apply stale returned transport error instead of receipt: %v", err)
+	}
+	if !strings.HasPrefix(resStale.Revision, "denied:SnapshotStale:") {
+		t.Fatalf("expected denied:SnapshotStale revision, got %+v", resStale)
+	}
+	verStale, _ := wrapped.Verify(context.Background(), in, p, resStale)
+	if verStale.OK || !strings.Contains(verStale.Detail, "Deny:SnapshotStale") {
+		t.Fatalf("expected Verify fail on SnapshotStale, got %+v", verStale)
 	}
 
 	// Revoke binding -> Broker fails closed before calling Provider.

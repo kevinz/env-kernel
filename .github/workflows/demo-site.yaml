@@ -1,0 +1,66 @@
+# env-kernel Stage 2 visitor demo site — NOT yet run on GitHub Actions;
+# first run after push is the verification (未在 GitHub 实跑，push 后首跑验证).
+# Builds a fresh evidence bundle on a real k3d cluster (scripts/up.sh +
+# service-binding run.sh --cluster), assembles the zero-dependency static
+# replay site, and publishes it to GitHub Pages. No workflow inputs at
+# all, so nothing user-controlled is ever spliced into a run script.
+# Prerequisite (one-time, repo Settings): Pages source = GitHub Actions.
+name: demo-site
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: demo-site-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: "**/go.sum"
+
+      - name: Bootstrap k3d cluster (scripts/up.sh)
+        timeout-minutes: 30
+        run: ./scripts/up.sh
+
+      - name: Run service-binding acceptance, export evidence bundle
+        timeout-minutes: 20
+        run: >-
+          ./examples/env-kernel-service-binding/run.sh --cluster
+          --bundle-out examples/env-kernel-service-binding/evidence/evidence-bundle.json
+
+      - name: Assemble static demo site (secret-marker check inside)
+        run: ./scripts/build-demo-site.sh
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/demo-site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

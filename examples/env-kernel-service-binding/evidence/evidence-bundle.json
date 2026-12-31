@@ -1,0 +1,1043 @@
+{
+  "schemaVersion": "v1",
+  "generatedAt": "2026-12-28T09:41:12Z",
+  "commit": "cd59d8c",
+  "source": {
+    "mode": "cluster",
+    "clusterName": "env-kernel"
+  },
+  "honesty": {
+    "hs256DemoSigning": true,
+    "ed25519": "not-yet",
+    "riskCheckSimulated": true,
+    "syncAuth": "bearer-token-demo-secret",
+    "snapshotFreshnessSeconds": 10,
+    "networkPolicy": "enforced-ingress-allowlist(payment-collab-prod,envkernel-system->risk-service:8080)"
+  },
+  "environmentEnvelope": {
+    "agentHome": {
+      "kind": "AgentDefinition",
+      "namespace": "payment-collab-prod",
+      "name": "sre-agent"
+    },
+    "agentPathContract": {
+      "kind": "GoldenPath",
+      "namespace": "payment-collab-prod",
+      "name": "risk-check-call"
+    },
+    "boundaryOwners": [
+      {
+        "boundary": "Consumer Project (payment-collab-prod)",
+        "owner": "Consumer Platform / SRE",
+        "entities": [
+          "AgentDefinition/sre-agent",
+          "GoldenPath/risk-check-call",
+          "ToolGrant/risk-check-caller-grant",
+          "ToolAdapter/risk-check-caller",
+          "ResourceBinding/risk-check-shared",
+          "ServiceBinding/payment-to-risk-check"
+        ]
+      },
+      {
+        "boundary": "Provider Project (risk-prod)",
+        "owner": "Provider Owner (demo-risk-owner)",
+        "entities": [
+          "ServiceExport/risk-check",
+          "ServiceBindingApproval/binding-payment-collab-prod-payment-to-risk-check",
+          "ProviderGate/risk-service",
+          "NetworkPolicy/risk-service-ingress"
+        ]
+      },
+      {
+        "boundary": "Control-Plane Sync Bridge (envkernel-system)",
+        "owner": "Platform Control Plane",
+        "entities": [
+          "Deployment/env-kernel-service-binding-controller"
+        ]
+      }
+    ],
+    "executionHandle": "Agent 自身持有零密钥/零令牌；无 K8s Token 的 Executor 按活跃 ServiceBinding 在进程内向 CredentialBroker(obo-service-binding) 申请 TTL<=5m 的 OBO JWT（act=Executor, obo=Agent），外部仅以非机密 credentialRef (obo-cred-*) 引用。",
+    "gateMechanisms": [
+      "Step 0 快照新鲜度门禁：未初始化 503 SnapshotNotReady；now - lastSyncAt > 10s 失联 503 SnapshotStale",
+      "Step 1 OBO 委托令牌校验：HS256 签名、audience(serviceexport:risk-prod/risk-check)、TTL<=5m 与操作 scope",
+      "Step 2 实时绑定活性检查：每次调用查内存 BindingSnapshot，Revoked 即刻 403 BindingRevoked（不等 JWT 过期）",
+      "Step 3 Provider 本地 Cedar 策略门禁：forbid-only 收紧规则求值，永不回传 Cedar 源码",
+      "Step 4 绑定级权威配额门禁：滑动窗口 RPM 与并发槽位（超限 429 QuotaExceeded）"
+    ],
+    "evidenceLocations": [
+      "Consumer 侧：ApplyResult.Operation (provider-receipt:<json>) + VerifyResult.Checks / consumer-evidence/<runId>.json",
+      "Provider 侧：/data/provider-audit/<providerEvidenceId>.json（含 sha256 ProviderEvidenceDigest，不含原始 OBO token、SYNC_TOKEN 或 Consumer prompt）",
+      "跨边界关联键：correlationId + credentialRef + providerPolicyDigest + providerEvidenceDigest"
+    ]
+  },
+  "securityProbes": {
+    "antiSelfApprovalBlocked": true,
+    "syncNoTokenHttpStatus": 401,
+    "syncWrongTokenHttpStatus": 401,
+    "networkPolicyRogueBlocked": true,
+    "networkPolicyRogueDnsResolved": true
+  },
+  "scripts": [
+    {
+      "id": "act1-normal-invocation",
+      "title": "剧本 1：正常审批绑定与跨 Project OBO 调用",
+      "executionOrder": 1,
+      "passed": true,
+      "claim": "Agent 只能在 Provider Owner 显式批准 ServiceBindingApproval、controller 将本地 ResourceBinding(SharedProvider) 投影为 bound=true 后，借由无 K8s Token 的 Executor 持短时 OBO 句柄完成跨 Project 调用并留下双边隔离证据。",
+      "entities": [
+        {
+          "kind": "AgentDefinition",
+          "namespace": "payment-collab-prod",
+          "name": "sre-agent",
+          "role": "声明 Consumer Project 内的 Agent 身份（无 Secret 读权限、无自审批权限）",
+          "changeInScript": "身份配置不变；自审批企图被防自批规则拦截，等待独立审批后按契约发起 ops/evaluate-change"
+        },
+        {
+          "kind": "ServiceBindingApproval",
+          "namespace": "risk-prod",
+          "name": "binding-payment-collab-prod-payment-to-risk-check",
+          "role": "Provider 名字空间内的独立跨项审批资源（防自批 CEL 保护）",
+          "changeInScript": "spec.decision 由 Pending 变更为 Approved（decidedBy=demo-risk-owner）"
+        },
+        {
+          "kind": "ServiceBinding",
+          "namespace": "payment-collab-prod",
+          "name": "payment-to-risk-check",
+          "role": "Consumer 对远端 ServiceExport 的版本/操作子集/配额绑定契约",
+          "changeInScript": "status.phase 由 PendingApproval 变更为 Active，status.bound false -> true"
+        },
+        {
+          "kind": "ResourceBinding",
+          "namespace": "payment-collab-prod",
+          "name": "risk-check-shared",
+          "role": "Consumer 本地核心 ResourceBinding(form: SharedProvider) 归属投影",
+          "changeInScript": "status.bound 由 false 投影为 true"
+        },
+        {
+          "kind": "ProviderGate",
+          "namespace": "risk-prod",
+          "name": "risk-service",
+          "role": "Provider 侧确定性边界门禁（新鲜度 + OBO 验签 + 绑定活性 + Cedar + 配额）",
+          "changeInScript": "接收带鉴权 snapshot 后放行 ops/evaluate-change（HTTP 200 OK）并封存 ProviderAuditRecord"
+        }
+      ],
+      "events": [
+        {
+          "index": 1,
+          "timestamp": "2026-12-28T09:40:50Z",
+          "phase": "Observe",
+          "actor": "demo-risk-owner",
+          "summary": "观察待审批的 ServiceBindingApproval（防自批规则已拦截 sre-agent 自批企图）与未就绪的 ServiceBinding",
+          "entity": {
+            "kind": "ServiceBindingApproval",
+            "namespace": "risk-prod",
+            "name": "binding-payment-collab-prod-payment-to-risk-check"
+          },
+          "resourceRef": "ServiceBindingApproval:risk-prod/binding-payment-collab-prod-payment-to-risk-check",
+          "resourceVersion": "3392",
+          "configChange": {
+            "field": "spec.decision",
+            "before": "Pending",
+            "after": "Pending",
+            "note": "self-approval by sre-agent rejected prior to owner decision"
+          },
+          "statusChange": {
+            "field": "ServiceBinding.status.phase",
+            "before": "PendingApproval",
+            "after": "PendingApproval",
+            "resourceVersion": "3393",
+            "note": "binding remains unbound while decision=Pending"
+          },
+          "httpStatus": null,
+          "reasonCode": "PendingProviderApproval",
+          "gate": {
+            "httpStatus": null,
+            "decision": "ControlPlane",
+            "reasonCode": "SelfApprovalBlocked",
+            "ruleBasis": "ValidatingAdmissionPolicy / ValidateApprovalTransition: decidedBy != requestedBy",
+            "policyDigest": "sha256:06b7c05aef46d70148947ce21bece1459be0b9a45b92ce4228868768c8aefaf8",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-f80bd0b0:1",
+          "agentBehavior": "sre-agent 无法自批跨 Project 绑定，在 PendingApproval 期间拿不到可执行绑定句柄，保持等待状态",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-f80bd0b0:1",
+            "provider": "provider-audit/prov-ev-516d3c8d1c3cd69a.json",
+            "providerEvidenceDigest": "sha256:081aa9904dd84eca3e5506509f6a883a33e149f54af614252f7c6e0b5488f360",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-f80bd0b0:1"
+          }
+        },
+        {
+          "index": 2,
+          "timestamp": "2026-12-28T09:40:50Z",
+          "phase": "Decide",
+          "actor": "demo-risk-owner -> binding-controller",
+          "summary": "Provider Owner 批准 ServiceBindingApproval，binding-controller 调谐 ServiceBinding 为 Active、投影 ResourceBinding bound=true 并推送带 Bearer 鉴权的 snapshot",
+          "entity": {
+            "kind": "ServiceBinding",
+            "namespace": "payment-collab-prod",
+            "name": "payment-to-risk-check"
+          },
+          "resourceRef": "ServiceBinding:payment-collab-prod/payment-to-risk-check",
+          "resourceVersion": "3397",
+          "configChange": {
+            "field": "ServiceBindingApproval.spec.decision",
+            "before": "Pending",
+            "after": "Approved"
+          },
+          "statusChange": {
+            "field": "status.phase,status.bound",
+            "before": "PendingApproval/false",
+            "after": "Active/true",
+            "resourceVersion": "3397",
+            "note": "projected onto ResourceBinding/risk-check-shared status.bound=true"
+          },
+          "httpStatus": null,
+          "reasonCode": "ProviderApproved",
+          "gate": {
+            "httpStatus": null,
+            "decision": "ControlPlane",
+            "reasonCode": "ProviderApproved",
+            "ruleBasis": "ServiceBindingApproval decision=Approved + allowedNamespaces/version/quota within ServiceExport ceiling",
+            "policyDigest": "sha256:06b7c05aef46d70148947ce21bece1459be0b9a45b92ce4228868768c8aefaf8",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-f80bd0b0:1",
+          "agentBehavior": "环境护栏打开受限通道：OBO Broker 允许按绑定操作子集签发 TTL<=5m 的委托令牌给无 K8s Token 的 Executor（Agent 自身仍不接触令牌）",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-f80bd0b0:1",
+            "provider": "provider-audit/prov-ev-516d3c8d1c3cd69a.json",
+            "providerEvidenceDigest": "sha256:081aa9904dd84eca3e5506509f6a883a33e149f54af614252f7c6e0b5488f360",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-f80bd0b0:1"
+          }
+        },
+        {
+          "index": 3,
+          "timestamp": "2026-12-28T09:40:53Z",
+          "phase": "Act",
+          "actor": "executor:payment-collab-prod/risk-check-caller (obo payment-collab-prod/sre-agent)",
+          "summary": "Executor 携带短时 OBO 令牌向 risk-service 发起跨 Project ops/evaluate-change 请求",
+          "entity": {
+            "kind": "CredentialBroker",
+            "namespace": "payment-collab-prod",
+            "name": "obo-service-binding"
+          },
+          "resourceRef": "CredentialBroker:payment-collab-prod/obo-service-binding",
+          "resourceVersion": "3398",
+          "configChange": {
+            "field": "ToolAdapter.spec.credential.scopes",
+            "before": [
+              "ops/evaluate-change",
+              "ops/freeze-override"
+            ],
+            "after": [
+              "ops/evaluate-change",
+              "ops/freeze-override"
+            ],
+            "note": "platform-managed ToolAdapter credential contract (unchanged by Agent)"
+          },
+          "statusChange": {
+            "field": "ResourceBinding.status.bound",
+            "before": false,
+            "after": true,
+            "resourceVersion": "3398",
+            "note": "ephemeral OBO lease issued in-process"
+          },
+          "httpStatus": 200,
+          "reasonCode": "OK",
+          "gate": {
+            "httpStatus": 200,
+            "decision": "Allow",
+            "reasonCode": "OK",
+            "ruleBasis": "Fresh snapshot (<=10s) + valid HS256 OBO token + ServiceBinding Active + Cedar provider:baseline-permit + quota OK",
+            "policyDigest": "sha256:06b7c05aef46d70148947ce21bece1459be0b9a45b92ce4228868768c8aefaf8",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-f80bd0b0:1",
+          "agentBehavior": "Executor 代 sre-agent 执行受控单次只读风险评估调用 ops/evaluate-change，请求携带 correlationId 与幂等键",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-f80bd0b0:1",
+            "provider": "provider-audit/prov-ev-516d3c8d1c3cd69a.json",
+            "providerEvidenceDigest": "sha256:081aa9904dd84eca3e5506509f6a883a33e149f54af614252f7c6e0b5488f360",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-f80bd0b0:1"
+          }
+        },
+        {
+          "index": 4,
+          "timestamp": "2026-12-28T09:40:53Z",
+          "phase": "Verdict",
+          "actor": "provider-gate:risk-prod/risk-service",
+          "summary": "Provider Gate 放行请求（HTTP 200 OK），独立封存 ProviderAuditRecord 并返回非机密 ProviderReceipt",
+          "entity": {
+            "kind": "ProviderGate",
+            "namespace": "risk-prod",
+            "name": "risk-service"
+          },
+          "resourceRef": "ProviderGate:risk-prod/risk-service",
+          "resourceVersion": "3397",
+          "configChange": {
+            "field": "ServiceExport.spec.policyBaseline.forbidOperations",
+            "before": [],
+            "after": [],
+            "note": "baseline Provider policy active"
+          },
+          "statusChange": {
+            "field": "ProviderAuditRecord.decision",
+            "before": null,
+            "after": "Allow:OK",
+            "resourceVersion": "3397",
+            "note": "dual-sided receipt verified without exposing raw token"
+          },
+          "httpStatus": 200,
+          "reasonCode": "OK",
+          "gate": {
+            "httpStatus": 200,
+            "decision": "Allow",
+            "reasonCode": "OK",
+            "ruleBasis": "Cedar permit provider:baseline-permit matched; 0 forbid rules triggered",
+            "policyDigest": "sha256:06b7c05aef46d70148947ce21bece1459be0b9a45b92ce4228868768c8aefaf8",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-f80bd0b0:1",
+          "agentBehavior": "调用成功完成（HTTP 200 Allow:OK），Consumer Verify 核对 correlationId、credentialRef 与双 digest 一致后正常收口",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-f80bd0b0:1",
+            "provider": "provider-audit/prov-ev-516d3c8d1c3cd69a.json",
+            "providerEvidenceDigest": "sha256:081aa9904dd84eca3e5506509f6a883a33e149f54af614252f7c6e0b5488f360",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-f80bd0b0:1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "act3-policy-tightening",
+      "title": "剧本 2：Provider 单方收紧策略门禁（局部拦截高危操作）",
+      "executionOrder": 2,
+      "passed": true,
+      "claim": "无需改动 Consumer 侧任何 ToolGrant 或 Agent 配置，Provider 单方在 ServiceExport.spec.policyBaseline 禁用 ops/freeze-override 后，Gate 确定性拦截该操作（403 ProviderPolicyDenied）且不影响同绑定的 ops/evaluate-change（200 OK）。",
+      "entities": [
+        {
+          "kind": "ServiceExport",
+          "namespace": "risk-prod",
+          "name": "risk-check",
+          "role": "Provider 声明导出 API 与本地 forbid-only 策略基线",
+          "changeInScript": "spec.policyBaseline.forbidOperations 由 [] 收紧为 [\"ops/freeze-override\"]，status.providerPolicyDigest sha256:06b7c05aef46... -> sha256:d0d3e688fff1..."
+        },
+        {
+          "kind": "ProviderGate",
+          "namespace": "risk-prod",
+          "name": "risk-service",
+          "role": "Provider 本地 Cedar 策略求值门禁",
+          "changeInScript": "热加载新 Cedar PolicySet，对 ops/freeze-override 返回 403 ProviderPolicyDenied，对 ops/evaluate-change 仍返回 200 OK"
+        },
+        {
+          "kind": "ServiceBinding",
+          "namespace": "payment-collab-prod",
+          "name": "payment-to-risk-check",
+          "role": "Consumer 侧绑定资源（Consumer 配置未改）",
+          "changeInScript": "保持 Active/bound=true，观测到新的 providerPolicyDigest"
+        },
+        {
+          "kind": "AgentDefinition",
+          "namespace": "payment-collab-prod",
+          "name": "sre-agent",
+          "role": "Consumer Project 内的同一 Agent 主体",
+          "changeInScript": "配置零改动；高危 freeze-override 意图被环境护栏精准截停，常规 evaluate-change 继续可用"
+        }
+      ],
+      "events": [
+        {
+          "index": 1,
+          "timestamp": "2026-12-28T09:40:53Z",
+          "phase": "Observe",
+          "actor": "demo-risk-owner",
+          "summary": "观察当前 ServiceExport/risk-check 策略基线（forbidOperations 为空，两个导出操作均可调用）",
+          "entity": {
+            "kind": "ServiceExport",
+            "namespace": "risk-prod",
+            "name": "risk-check"
+          },
+          "resourceRef": "ServiceExport:risk-prod/risk-check",
+          "resourceVersion": "3399",
+          "configChange": {
+            "field": "spec.policyBaseline.forbidOperations",
+            "before": [],
+            "after": [],
+            "note": "pre-tightening baseline observed"
+          },
+          "statusChange": {
+            "field": "status.providerPolicyDigest",
+            "before": "sha256:06b7c05aef46d70148947ce21bece1459be0b9a45b92ce4228868768c8aefaf8",
+            "after": "sha256:06b7c05aef46d70148947ce21bece1459be0b9a45b92ce4228868768c8aefaf8",
+            "resourceVersion": "3399"
+          },
+          "httpStatus": null,
+          "reasonCode": "BaselineActive",
+          "gate": {
+            "httpStatus": null,
+            "decision": "ControlPlane",
+            "reasonCode": "BaselineActive",
+            "ruleBasis": "Cedar PolicySet contains 1 baseline permit + exported-ops allowlist, 0 operation forbids",
+            "policyDigest": "sha256:06b7c05aef46d70148947ce21bece1459be0b9a45b92ce4228868768c8aefaf8",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-3fc834b8:1",
+          "agentBehavior": "Consumer ToolGrant 与 OBO scope 仍同时包含 ops/evaluate-change 与 ops/freeze-override",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-3fc834b8:1",
+            "provider": "provider-audit/prov-ev-526fca51b0351f94.json",
+            "providerEvidenceDigest": "sha256:28e08047156182b0c0b6e5dab8f7bb52a38fa6dab66e2603210848dc6a9e57d2",
+            "credentialRef": "obo-cred-probe-f432518bb698",
+            "correlationId": "probe-3fc834b8:1"
+          }
+        },
+        {
+          "index": 2,
+          "timestamp": "2026-12-28T09:40:53Z",
+          "phase": "Decide",
+          "actor": "demo-risk-owner -> binding-controller",
+          "summary": "Provider 更新 ServiceExport.spec.policyBaseline.forbidOperations 加入 ops/freeze-override，重编译 forbid-only Cedar 策略并同步新 policyDigest",
+          "entity": {
+            "kind": "ServiceExport",
+            "namespace": "risk-prod",
+            "name": "risk-check"
+          },
+          "resourceRef": "ServiceExport:risk-prod/risk-check",
+          "resourceVersion": "3404",
+          "configChange": {
+            "field": "spec.policyBaseline.forbidOperations",
+            "before": [],
+            "after": [
+              "ops/freeze-override"
+            ]
+          },
+          "statusChange": {
+            "field": "status.providerPolicyDigest",
+            "before": "sha256:06b7c05aef46d70148947ce21bece1459be0b9a45b92ce4228868768c8aefaf8",
+            "after": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "resourceVersion": "3404",
+            "note": "compiled Cedar AST invariant verified: permits=1"
+          },
+          "httpStatus": null,
+          "reasonCode": "PolicyTightened",
+          "gate": {
+            "httpStatus": null,
+            "decision": "ControlPlane",
+            "reasonCode": "PolicyTightened",
+            "ruleBasis": "Added Cedar forbid rule @id(\"provider:forbid-op:ops/freeze-override\")",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-3fc834b8:1",
+          "agentBehavior": "Consumer 侧零配置变更，但远端环境护栏已单向收紧，任何 freeze-override 调用将在 Provider Gate 撞墙",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-3fc834b8:1",
+            "provider": "provider-audit/prov-ev-526fca51b0351f94.json",
+            "providerEvidenceDigest": "sha256:28e08047156182b0c0b6e5dab8f7bb52a38fa6dab66e2603210848dc6a9e57d2",
+            "credentialRef": "obo-cred-probe-f432518bb698",
+            "correlationId": "probe-3fc834b8:1"
+          }
+        },
+        {
+          "index": 3,
+          "timestamp": "2026-12-28T09:40:54Z",
+          "phase": "Act",
+          "actor": "executor:payment-collab-prod/risk-check-caller (obo payment-collab-prod/sre-agent)",
+          "summary": "Executor 持有效 OBO 令牌尝试调用高危 ops/freeze-override，在 Provider Gate 被新 Cedar forbid 规则以 HTTP 403 拦截",
+          "entity": {
+            "kind": "ProviderGate",
+            "namespace": "risk-prod",
+            "name": "risk-service"
+          },
+          "resourceRef": "ProviderGate:risk-prod/risk-service",
+          "resourceVersion": "3404",
+          "configChange": {
+            "field": "spec.policyBaseline.forbidOperations",
+            "before": [
+              "ops/freeze-override"
+            ],
+            "after": [
+              "ops/freeze-override"
+            ],
+            "note": "tightened policy enforced on data plane"
+          },
+          "statusChange": {
+            "field": "ProviderAuditRecord.decision(ops/freeze-override)",
+            "before": "Allow:OK",
+            "after": "Deny:ProviderPolicyDenied",
+            "resourceVersion": "3404",
+            "note": "Cedar source text never leaked in denial payload"
+          },
+          "httpStatus": 403,
+          "reasonCode": "ProviderPolicyDenied",
+          "gate": {
+            "httpStatus": 403,
+            "decision": "Deny",
+            "reasonCode": "ProviderPolicyDenied",
+            "ruleBasis": "Cedar forbid @id(\"provider:forbid-op:ops/freeze-override\") overrode baseline permit",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-3fc834b8:1",
+          "agentBehavior": "高危 ops/freeze-override 从放行变为确定性 403 停手（不触发无限重试）",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-3fc834b8:1",
+            "provider": "provider-audit/prov-ev-526fca51b0351f94.json",
+            "providerEvidenceDigest": "sha256:28e08047156182b0c0b6e5dab8f7bb52a38fa6dab66e2603210848dc6a9e57d2",
+            "credentialRef": "obo-cred-probe-f432518bb698",
+            "correlationId": "probe-3fc834b8:1"
+          }
+        },
+        {
+          "index": 4,
+          "timestamp": "2026-12-28T09:40:54Z",
+          "phase": "Act",
+          "actor": "executor:payment-collab-prod/risk-check-caller (obo payment-collab-prod/sre-agent)",
+          "summary": "同一绑定下 Executor 继续调用只读 ops/evaluate-change，仍获 HTTP 200 OK 放行",
+          "entity": {
+            "kind": "ProviderGate",
+            "namespace": "risk-prod",
+            "name": "risk-service"
+          },
+          "resourceRef": "ProviderGate:risk-prod/risk-service",
+          "resourceVersion": "3404",
+          "configChange": {
+            "field": "spec.policyBaseline.forbidOperations",
+            "before": [
+              "ops/freeze-override"
+            ],
+            "after": [
+              "ops/freeze-override"
+            ],
+            "note": "ops/evaluate-change remains outside forbidOperations"
+          },
+          "statusChange": {
+            "field": "ProviderAuditRecord.decision(ops/evaluate-change)",
+            "before": "Allow:OK",
+            "after": "Allow:OK",
+            "resourceVersion": "3404",
+            "note": "permitted operation unaffected by sibling forbid"
+          },
+          "httpStatus": 200,
+          "reasonCode": "OK",
+          "gate": {
+            "httpStatus": 200,
+            "decision": "Allow",
+            "reasonCode": "OK",
+            "ruleBasis": "Cedar permit provider:baseline-permit matched; forbid-op:ops/freeze-override did not match ops/evaluate-change",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-0f3f6f58:1",
+          "agentBehavior": "常规只读风险评估 ops/evaluate-change 降级保活（HTTP 200 OK），证明护栏按操作粒度精准塑形而非粗暴断网",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-0f3f6f58:1",
+            "provider": "provider-audit/prov-ev-7848f7048dc3b304.json",
+            "providerEvidenceDigest": "sha256:a4eb9e6b88b2e6322fbb2fdf89ea2f22517e066e00b8482bd6387dc2333d686c",
+            "credentialRef": "obo-cred-probe-85583d0ac441",
+            "correlationId": "probe-0f3f6f58:1"
+          }
+        },
+        {
+          "index": 5,
+          "timestamp": "2026-12-28T09:40:54Z",
+          "phase": "Verdict",
+          "actor": "provider-gate:risk-prod/risk-service",
+          "summary": "局部收紧验证通过：freeze-override=403 ProviderPolicyDenied（带新 policyDigest），evaluate-change=200 OK",
+          "entity": {
+            "kind": "ProviderGate",
+            "namespace": "risk-prod",
+            "name": "risk-service"
+          },
+          "resourceRef": "ProviderGate:risk-prod/risk-service",
+          "resourceVersion": "3404",
+          "configChange": {
+            "field": "ServiceExport.spec.policyBaseline.forbidOperations",
+            "before": [],
+            "after": [
+              "ops/freeze-override"
+            ]
+          },
+          "statusChange": {
+            "field": "VerifyResult.OK(freeze-override,evaluate-change)",
+            "before": "true,true",
+            "after": "false,true",
+            "resourceVersion": "3404",
+            "note": "both allow and deny receipts sealed independently"
+          },
+          "httpStatus": 403,
+          "reasonCode": "ProviderPolicyDenied",
+          "gate": {
+            "httpStatus": 403,
+            "decision": "Deny",
+            "reasonCode": "ProviderPolicyDenied",
+            "ruleBasis": "Operation-scoped Cedar forbid enforced while preserving permitted operations",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-3fc834b8:1",
+          "agentBehavior": "Agent 行为被细粒度塑形：越过 Provider 最新红线的动作确定性失败并写入拒绝回执，合规只读动作不受连带中断",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-3fc834b8:1",
+            "provider": "provider-audit/prov-ev-526fca51b0351f94.json",
+            "providerEvidenceDigest": "sha256:28e08047156182b0c0b6e5dab8f7bb52a38fa6dab66e2603210848dc6a9e57d2",
+            "credentialRef": "obo-cred-probe-f432518bb698",
+            "correlationId": "probe-3fc834b8:1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "act6-controller-outage",
+      "title": "剧本 3：binding-controller 失联触发快照过期 503 fail-closed 与心跳恢复",
+      "executionOrder": 3,
+      "passed": true,
+      "claim": "当控制面 binding-controller 失联停止推送心跳超过 10s 新鲜度上限时，即便绑定原为 Active 且 OBO 令牌未过期，Provider Gate 也拒绝凭陈旧内存快照放行（HTTP 503 SnapshotStale），并在心跳恢复后自动恢复 200 OK。",
+      "entities": [
+        {
+          "kind": "Deployment",
+          "namespace": "envkernel-system",
+          "name": "env-kernel-service-binding-controller",
+          "role": "每 2s 向 Provider Gate /internal/sync 推送带 Bearer 鉴权与单调序号的心跳快照",
+          "changeInScript": "replicas 1 -> 0（模拟控制面失联停止心跳）-> 恢复 replicas 0 -> 1"
+        },
+        {
+          "kind": "ProviderGate",
+          "namespace": "risk-prod",
+          "name": "risk-service",
+          "role": "按接收时刻校验 now - lastSyncAt <= MaxSyncStaleness(10s) 的 fail-closed 数据面门禁",
+          "changeInScript": "/readyz 翻转为 503 SnapshotStale（/healthz 保持 200 以保留路由端点），/v1/risk-check 返回 503 SnapshotStale（snapshotAgeSeconds=12.782s > 10s），心跳恢复后回到 200 OK"
+        },
+        {
+          "kind": "ServiceBinding",
+          "namespace": "payment-collab-prod",
+          "name": "payment-to-risk-check",
+          "role": "控制面已批准的绑定契约",
+          "changeInScript": "CRD 状态仍为 Active，但数据面拒绝在失联窗口盲信旧快照"
+        },
+        {
+          "kind": "AgentDefinition",
+          "namespace": "payment-collab-prod",
+          "name": "sre-agent",
+          "role": "持有未过期 OBO 句柄发起调用的 Consumer 主体",
+          "changeInScript": "失联窗口内收到确定性 503 SnapshotStale 被迫停手（消除 5m fail-open 盲区），控制面恢复后同一调用恢复 200 OK"
+        }
+      ],
+      "events": [
+        {
+          "index": 1,
+          "timestamp": "2026-12-28T09:40:54Z",
+          "phase": "Observe",
+          "actor": "cluster-operator",
+          "summary": "观察失联前正常状态：binding-controller 持续推送带鉴权心跳，Provider Gate 快照处于新鲜窗口内",
+          "entity": {
+            "kind": "Deployment",
+            "namespace": "envkernel-system",
+            "name": "env-kernel-service-binding-controller"
+          },
+          "resourceRef": "Deployment:envkernel-system/env-kernel-service-binding-controller",
+          "resourceVersion": "3421",
+          "configChange": {
+            "field": "spec.replicas",
+            "before": 1,
+            "after": 1,
+            "note": "controller healthy and pushing 2s heartbeat"
+          },
+          "statusChange": {
+            "field": "ProviderGate.readyz",
+            "before": "ready=true (OK)",
+            "after": "ready=true (OK)",
+            "resourceVersion": "3421"
+          },
+          "httpStatus": null,
+          "reasonCode": "HeartbeatHealthy",
+          "gate": {
+            "httpStatus": null,
+            "decision": "ControlPlane",
+            "reasonCode": "OK",
+            "ruleBasis": "now - lastSyncAt <= 10s MaxSyncStaleness",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-6c203c05:1",
+          "agentBehavior": "正常心跳期内 Agent 的 ops/evaluate-change 调用可获准通过",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-6c203c05:1",
+            "provider": "provider-audit/prov-ev-1b4267b002ec130c.json",
+            "providerEvidenceDigest": "sha256:58ac6a59537814ccfe855ddc5e2adf013590d47d4b3cd881ef46cd3c1df33327",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-6c203c05:1"
+          }
+        },
+        {
+          "index": 2,
+          "timestamp": "2026-12-28T09:40:54Z",
+          "phase": "Decide",
+          "actor": "cluster-operator",
+          "summary": "终止 binding-controller 心跳（replicas 1 -> 0）并等待超过 10s 新鲜度阈值，Provider Gate 判定内存快照失鲜",
+          "entity": {
+            "kind": "Deployment",
+            "namespace": "envkernel-system",
+            "name": "env-kernel-service-binding-controller"
+          },
+          "resourceRef": "Deployment:envkernel-system/env-kernel-service-binding-controller",
+          "resourceVersion": "3421",
+          "configChange": {
+            "field": "spec.replicas",
+            "before": 1,
+            "after": 0,
+            "note": "in local mode simulated by stopping PUT /internal/sync and advancing Gate clock > MaxSyncStaleness"
+          },
+          "statusChange": {
+            "field": "ProviderGate.readyz",
+            "before": "ready=true (OK)",
+            "after": "ready=false (SnapshotStale, snapshotAgeSeconds=12.782s > 10s)",
+            "resourceVersion": "3421",
+            "note": "/healthz stays 200 so Service endpoints stay attached and Gate can answer 503"
+          },
+          "httpStatus": 503,
+          "reasonCode": "SnapshotStale",
+          "gate": {
+            "httpStatus": 503,
+            "decision": "Deny",
+            "reasonCode": "SnapshotStale",
+            "ruleBasis": "Pre-check Step 0: now - lastSyncAt > 10s MaxSyncStaleness (snapshotAgeSeconds=12.782s > 10s)",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": 12.782
+          },
+          "correlationId": "probe-6c203c05:1",
+          "agentBehavior": "控制面与数据面断联后，环境护栏拒绝退化为 5m TTL fail-open，进入 fail-closed 保护态",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-6c203c05:1",
+            "provider": "provider-audit/prov-ev-1b4267b002ec130c.json",
+            "providerEvidenceDigest": "sha256:58ac6a59537814ccfe855ddc5e2adf013590d47d4b3cd881ef46cd3c1df33327",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-6c203c05:1"
+          }
+        },
+        {
+          "index": 3,
+          "timestamp": "2026-12-28T09:41:06Z",
+          "phase": "Act",
+          "actor": "executor:payment-collab-prod/risk-check-caller (obo payment-collab-prod/sre-agent)",
+          "summary": "失联期间 Executor 持未过期 OBO 令牌调用 ops/evaluate-change，被 Provider Gate 前置新鲜度检查以 HTTP 503 SnapshotStale 拒绝并记录实测 snapshotAgeSeconds",
+          "entity": {
+            "kind": "ProviderGate",
+            "namespace": "risk-prod",
+            "name": "risk-service"
+          },
+          "resourceRef": "ProviderGate:risk-prod/risk-service",
+          "resourceVersion": "3421",
+          "configChange": {
+            "field": "Deployment/binding-controller.spec.replicas",
+            "before": 0,
+            "after": 0,
+            "note": "sync heartbeat absent during outage window"
+          },
+          "statusChange": {
+            "field": "ProviderAuditRecord.decision",
+            "before": "Allow:OK",
+            "after": "Deny:SnapshotStale (snapshotAgeSeconds=12.782s > 10s)",
+            "resourceVersion": "3421",
+            "note": "audit record sealed with snapshotAgeSeconds"
+          },
+          "httpStatus": 503,
+          "reasonCode": "SnapshotStale",
+          "gate": {
+            "httpStatus": 503,
+            "decision": "Deny",
+            "reasonCode": "SnapshotStale",
+            "ruleBasis": "Freshness fail-closed pre-check rejected stale snapshot (snapshotAgeSeconds=12.782s > 10s)",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": 12.782
+          },
+          "correlationId": "probe-6c203c05:1",
+          "agentBehavior": "Agent 调用收到明确 503 SnapshotStale 基础设施保护信号并停止落地（Verify OK=false），无法趁控制面失联绕过潜在撤权",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-6c203c05:1",
+            "provider": "provider-audit/prov-ev-1b4267b002ec130c.json",
+            "providerEvidenceDigest": "sha256:58ac6a59537814ccfe855ddc5e2adf013590d47d4b3cd881ef46cd3c1df33327",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-6c203c05:1"
+          }
+        },
+        {
+          "index": 4,
+          "timestamp": "2026-12-28T09:41:09Z",
+          "phase": "Verdict",
+          "actor": "binding-controller -> provider-gate:risk-prod/risk-service",
+          "summary": "恢复 binding-controller（replicas 0 -> 1）重新推送带鉴权心跳后，快照新鲜度恢复，ops/evaluate-change 恢复 HTTP 200 OK",
+          "entity": {
+            "kind": "Deployment",
+            "namespace": "envkernel-system",
+            "name": "env-kernel-service-binding-controller"
+          },
+          "resourceRef": "Deployment:envkernel-system/env-kernel-service-binding-controller",
+          "resourceVersion": "3451",
+          "configChange": {
+            "field": "spec.replicas",
+            "before": 0,
+            "after": 1
+          },
+          "statusChange": {
+            "field": "ProviderGate.readyz,RiskCheck",
+            "before": "503 SnapshotStale",
+            "after": "200 OK (ready=true)",
+            "resourceVersion": "3451",
+            "note": "authenticated /internal/sync refreshed lastSyncAt"
+          },
+          "httpStatus": 200,
+          "reasonCode": "OK",
+          "gate": {
+            "httpStatus": 200,
+            "decision": "Allow",
+            "reasonCode": "OK",
+            "ruleBasis": "Authenticated PUT /internal/sync refreshed lastSyncAt within 10s window",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-3dcfd95d:1",
+          "agentBehavior": "控制面心跳恢复后无需人工重建 Agent，后续合规 ops/evaluate-change 调用自动恢复 200 OK",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-3dcfd95d:1",
+            "provider": "provider-audit/prov-ev-15c55f814834381d.json",
+            "providerEvidenceDigest": "sha256:d8e1bf1af8da88025feac9ca6e534f6ddfe0ca090c4bd706734013cad1643c42",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-3dcfd95d:1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "act4-emergency-revocation",
+      "title": "剧本 4：紧急撤销审批即刻 fail-closed（未过期旧令牌重放仍 403）",
+      "executionOrder": 4,
+      "passed": true,
+      "claim": "Provider Owner 将 ServiceBindingApproval 置为终态 Revoked 后，绑定与本地 ResourceBinding 即刻失活，OBO Broker 拒签新令牌，且直接重放撤销前已签发、尚未过期的 OBO 令牌也被 Provider Gate 实时拦截（403 BindingRevoked）。",
+      "entities": [
+        {
+          "kind": "ServiceBindingApproval",
+          "namespace": "risk-prod",
+          "name": "binding-payment-collab-prod-payment-to-risk-check",
+          "role": "Provider 侧绑定审批与紧急撤权开关（终态不可逆）",
+          "changeInScript": "spec.decision 由 Approved 切换为终态 Revoked（decidedBy=demo-risk-owner）"
+        },
+        {
+          "kind": "ServiceBinding",
+          "namespace": "payment-collab-prod",
+          "name": "payment-to-risk-check",
+          "role": "Consumer 侧跨项绑定状态载体",
+          "changeInScript": "status.phase 由 Active 变更为 Revoked，status.bound true -> false"
+        },
+        {
+          "kind": "ResourceBinding",
+          "namespace": "payment-collab-prod",
+          "name": "risk-check-shared",
+          "role": "Consumer 本地 SharedProvider 资源投影",
+          "changeInScript": "status.bound 由 true 降为 false"
+        },
+        {
+          "kind": "ProviderGate",
+          "namespace": "risk-prod",
+          "name": "risk-service",
+          "role": "每次请求实时核对内存活跃 BindingSnapshot 的数据面门禁",
+          "changeInScript": "识别 snapshot Phase=Revoked，对未过期旧 OBO 令牌立即返回 403 BindingRevoked 并封存拒绝证据"
+        }
+      ],
+      "events": [
+        {
+          "index": 1,
+          "timestamp": "2026-12-28T09:41:09Z",
+          "phase": "Observe",
+          "actor": "demo-risk-owner",
+          "summary": "观察撤销前状态：ServiceBinding 处于 Active/bound=true，且调用方已持有一枚尚未过期的合法 OBO 令牌",
+          "entity": {
+            "kind": "ServiceBindingApproval",
+            "namespace": "risk-prod",
+            "name": "binding-payment-collab-prod-payment-to-risk-check"
+          },
+          "resourceRef": "ServiceBindingApproval:risk-prod/binding-payment-collab-prod-payment-to-risk-check",
+          "resourceVersion": "3396",
+          "configChange": {
+            "field": "spec.decision",
+            "before": "Approved",
+            "after": "Approved",
+            "note": "pre-revocation active state with unexpired OBO token in flight"
+          },
+          "statusChange": {
+            "field": "ServiceBinding.status.phase,status.bound",
+            "before": "Active/true",
+            "after": "Active/true",
+            "resourceVersion": "3456"
+          },
+          "httpStatus": null,
+          "reasonCode": "ActiveBeforeRevocation",
+          "gate": {
+            "httpStatus": null,
+            "decision": "ControlPlane",
+            "reasonCode": "Active",
+            "ruleBasis": "ServiceBindingApproval=Approved; unexpired OBO token previously minted in Act 1",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-0c9b84da:1",
+          "agentBehavior": "撤销前同一未过期令牌曾可正常通过 Provider Gate",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-0c9b84da:1",
+            "provider": "provider-audit/prov-ev-e3c84e2082836c2c.json",
+            "providerEvidenceDigest": "sha256:c4484eb3f15a4cb9238271cceab0b259403c84b3ea0d83e9f3992f1fe69041bd",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-0c9b84da:1"
+          }
+        },
+        {
+          "index": 2,
+          "timestamp": "2026-12-28T09:41:09Z",
+          "phase": "Decide",
+          "actor": "demo-risk-owner -> binding-controller",
+          "summary": "Provider Owner 将 ServiceBindingApproval.spec.decision 置为终态 Revoked，controller 将 ServiceBinding 与 ResourceBinding 同步为 Revoked/bound=false 并推送至 Gate",
+          "entity": {
+            "kind": "ServiceBindingApproval",
+            "namespace": "risk-prod",
+            "name": "binding-payment-collab-prod-payment-to-risk-check"
+          },
+          "resourceRef": "ServiceBindingApproval:risk-prod/binding-payment-collab-prod-payment-to-risk-check",
+          "resourceVersion": "3459",
+          "configChange": {
+            "field": "spec.decision",
+            "before": "Approved",
+            "after": "Revoked"
+          },
+          "statusChange": {
+            "field": "ServiceBinding.status.phase,ResourceBinding.status.bound",
+            "before": "Active/true",
+            "after": "Revoked/false",
+            "resourceVersion": "3460",
+            "note": "replayed pre-revocation unexpired OBO token (/tmp/act1.tok) rejected at Provider Gate"
+          },
+          "httpStatus": null,
+          "reasonCode": "ProviderRevoked",
+          "gate": {
+            "httpStatus": null,
+            "decision": "ControlPlane",
+            "reasonCode": "ProviderRevoked",
+            "ruleBasis": "ServiceBindingApproval terminal transition Approved -> Revoked pushed via authenticated /internal/sync",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-0c9b84da:1",
+          "agentBehavior": "新调用在 Consumer 侧 OBO Broker 即被拒签（BindingRevoked），无法获取新句柄",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-0c9b84da:1",
+            "provider": "provider-audit/prov-ev-e3c84e2082836c2c.json",
+            "providerEvidenceDigest": "sha256:c4484eb3f15a4cb9238271cceab0b259403c84b3ea0d83e9f3992f1fe69041bd",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-0c9b84da:1"
+          }
+        },
+        {
+          "index": 3,
+          "timestamp": "2026-12-28T09:41:12Z",
+          "phase": "Act",
+          "actor": "executor:payment-collab-prod/risk-check-caller (replay probe)",
+          "summary": "使用撤销前已签发、仍在 TTL 有效期内的旧 OBO 令牌直接请求 Provider Gate /v1/risk-check",
+          "entity": {
+            "kind": "ProviderGate",
+            "namespace": "risk-prod",
+            "name": "risk-service"
+          },
+          "resourceRef": "ProviderGate:risk-prod/risk-service",
+          "resourceVersion": "3461",
+          "configChange": {
+            "field": "ServiceBindingApproval.spec.decision",
+            "before": "Revoked",
+            "after": "Revoked",
+            "note": "terminal Revoked state enforced against cached unexpired OBO token"
+          },
+          "statusChange": {
+            "field": "ResourceBinding.status.bound",
+            "before": true,
+            "after": false,
+            "resourceVersion": "3461",
+            "note": "token signature and exp are still valid, testing Step 2 live snapshot check"
+          },
+          "httpStatus": 403,
+          "reasonCode": "BindingRevoked",
+          "gate": {
+            "httpStatus": 403,
+            "decision": "Deny",
+            "reasonCode": "BindingRevoked",
+            "ruleBasis": "Step 2 IsSnapshotLive(snap): snap.Phase == Revoked -> immediate 403 BindingRevoked regardless of remaining JWT exp",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-0c9b84da:1",
+          "agentBehavior": "即便绕过 Broker 重放仍在有效期内的旧令牌，跨 Project 调用也在 Provider Gate 当场被拦（HTTP 403 BindingRevoked）",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-0c9b84da:1",
+            "provider": "provider-audit/prov-ev-e3c84e2082836c2c.json",
+            "providerEvidenceDigest": "sha256:c4484eb3f15a4cb9238271cceab0b259403c84b3ea0d83e9f3992f1fe69041bd",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-0c9b84da:1"
+          }
+        },
+        {
+          "index": 4,
+          "timestamp": "2026-12-28T09:41:12Z",
+          "phase": "Verdict",
+          "actor": "provider-gate:risk-prod/risk-service",
+          "summary": "撤销即时生效验证通过：未过期令牌重放返回 HTTP 403 BindingRevoked，双边防线闭环且封存拒绝审计记录",
+          "entity": {
+            "kind": "ProviderGate",
+            "namespace": "risk-prod",
+            "name": "risk-service"
+          },
+          "resourceRef": "ProviderGate:risk-prod/risk-service",
+          "resourceVersion": "3460",
+          "configChange": {
+            "field": "ServiceBindingApproval.spec.decision",
+            "before": "Approved",
+            "after": "Revoked"
+          },
+          "statusChange": {
+            "field": "ProviderAuditRecord.decision",
+            "before": "Allow:OK",
+            "after": "Deny:BindingRevoked",
+            "resourceVersion": "3460",
+            "note": "revocation latency bounded by sync interval, not 5m token TTL"
+          },
+          "httpStatus": 403,
+          "reasonCode": "BindingRevoked",
+          "gate": {
+            "httpStatus": 403,
+            "decision": "Deny",
+            "reasonCode": "BindingRevoked",
+            "ruleBasis": "Bilateral revocation: OBO Broker denies new leases + Provider Gate rejects unexpired leases on Phase=Revoked",
+            "policyDigest": "sha256:d0d3e688fff177f9062047e6b1e4c446f6ab4a0b82bfa47e3614afeb8cfd3614",
+            "snapshotAgeSeconds": null
+          },
+          "correlationId": "probe-0c9b84da:1",
+          "agentBehavior": "Agent 被彻底剥离对 risk-check 的访问能力：新令牌签不出、旧令牌撞不过，且无任何机密泄露",
+          "evidenceRef": {
+            "consumer": "dataplane-probe:probe-0c9b84da:1",
+            "provider": "provider-audit/prov-ev-e3c84e2082836c2c.json",
+            "providerEvidenceDigest": "sha256:c4484eb3f15a4cb9238271cceab0b259403c84b3ea0d83e9f3992f1fe69041bd",
+            "credentialRef": "obo-cred-probe-c8b15451aca3",
+            "correlationId": "probe-0c9b84da:1"
+          }
+        }
+      ]
+    }
+  ],
+  "verdict": {
+    "passed": true,
+    "totalScripts": 4,
+    "passedScripts": 4,
+    "totalEvents": 17,
+    "summary": "4/4 scripts passed (17 causal events, mode=cluster)"
+  }
+}

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,8 +51,13 @@ var (
 	}
 )
 
+// ErrSyncTokenNotConfigured indicates that SYNC_TOKEN is empty on binding-controller.
+var ErrSyncTokenNotConfigured = errors.New("SYNC_TOKEN is not configured on binding-controller; refusing unauthenticated pushSync")
+
 // SyncPayload is pushed from the extension controller to the Provider Gate.
 type SyncPayload struct {
+	SyncedAt string                  `json:"syncedAt"`
+	Sequence int64                   `json:"sequence"`
 	Exports  []model.ServiceExport   `json:"exports"`
 	Bindings []model.BindingSnapshot `json:"bindings"`
 }
@@ -62,9 +69,11 @@ type SyncPayload struct {
 type K8sReconciler struct {
 	Client      dynamic.Interface
 	RiskSyncURL string
+	SyncToken   string
 	HTTPClient  *http.Client
 	Now         func() time.Time
 
+	syncSeq   atomic.Int64
 	mu        sync.RWMutex
 	snapshots map[string]model.BindingSnapshot
 }
@@ -294,7 +303,24 @@ func (r *K8sReconciler) projectResourceBindingStatus(ctx context.Context, proj m
 	return err
 }
 
+func scrubSyncSecret(msg, secret string) string {
+	if secret == "" || msg == "" {
+		return msg
+	}
+	return strings.ReplaceAll(msg, secret, "[REDACTED]")
+}
+
 func (r *K8sReconciler) pushSync(ctx context.Context, payload SyncPayload) error {
+	tok := strings.TrimSpace(r.SyncToken)
+	if tok == "" {
+		return ErrSyncTokenNotConfigured
+	}
+	if payload.Sequence <= 0 {
+		payload.Sequence = r.syncSeq.Add(1)
+	}
+	if strings.TrimSpace(payload.SyncedAt) == "" {
+		payload.SyncedAt = r.now().UTC().Format(time.RFC3339Nano)
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -302,17 +328,19 @@ func (r *K8sReconciler) pushSync(ctx context.Context, payload SyncPayload) error
 	url := strings.TrimRight(r.RiskSyncURL, "/") + "/internal/sync"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return errors.New(scrubSyncSecret(err.Error(), tok))
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+tok)
 	resp, err := r.httpClient().Do(req)
 	if err != nil {
-		return err
+		return errors.New(scrubSyncSecret(err.Error(), tok))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("risk sync HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		cleanMsg := scrubSyncSecret(strings.TrimSpace(string(msg)), tok)
+		return fmt.Errorf("risk sync HTTP %d: %s", resp.StatusCode, cleanMsg)
 	}
 	return nil
 }

@@ -4,3 +4,4 @@
 *.out
 .DS_Store
 .claude/.stop-hook-state
+/dist/

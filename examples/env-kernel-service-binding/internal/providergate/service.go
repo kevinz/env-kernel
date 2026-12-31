@@ -3,6 +3,7 @@ package providergate
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -20,12 +21,18 @@ import (
 	"envkernel.io/examples/env-kernel-service-binding/internal/obo"
 )
 
+// DefaultMaxSyncStaleness bounds how long the Provider Boundary Gate accepts
+// an in-memory snapshot without a fresh authenticated heartbeat from binding-controller.
+const DefaultMaxSyncStaleness = 10 * time.Second
+
 // Config initializes a RiskService instance.
 type Config struct {
 	ProviderNamespace string
 	ExportName        string
 	AuditDir          string
 	Signer            *obo.Signer
+	SyncToken         string
+	MaxSyncStaleness  time.Duration
 	Now               func() time.Time
 }
 
@@ -36,21 +43,28 @@ type cachedResult struct {
 // RiskService hosts the deterministic risk-check shared service fronted by
 // the Provider Boundary Gate.
 type RiskService struct {
-	providerNS string
-	exportName string
-	auditDir   string
-	signer     *obo.Signer
-	now        func() time.Time
-	limiter    *Limiter
+	providerNS       string
+	exportName       string
+	auditDir         string
+	signer           *obo.Signer
+	syncToken        string
+	maxSyncStaleness time.Duration
+	startedAt        time.Time
+	now              func() time.Time
+	limiter          *Limiter
 
-	mu           sync.RWMutex
-	export       model.ServiceExport
-	policy       *PolicyBundle
-	bindings     map[string]model.BindingSnapshot
-	idempotency  map[string]cachedResult
-	auditRecords map[string]model.ProviderAuditRecord
-	totalReqs    int64
-	errorReqs    int64
+	mu               sync.RWMutex
+	hasSynced        bool
+	lastSyncAt       time.Time
+	lastControllerAt string
+	lastSequence     int64
+	export           model.ServiceExport
+	policy           *PolicyBundle
+	bindings         map[string]model.BindingSnapshot
+	idempotency      map[string]cachedResult
+	auditRecords     map[string]model.ProviderAuditRecord
+	totalReqs        int64
+	errorReqs        int64
 }
 
 // NewRiskService creates a RiskService with an optional AuditDir for sealing
@@ -63,21 +77,28 @@ func NewRiskService(cfg Config) (*RiskService, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	maxStale := cfg.MaxSyncStaleness
+	if maxStale <= 0 {
+		maxStale = DefaultMaxSyncStaleness
+	}
 	if cfg.AuditDir != "" {
 		if err := os.MkdirAll(cfg.AuditDir, 0o755); err != nil {
 			return nil, fmt.Errorf("create audit dir: %w", err)
 		}
 	}
 	return &RiskService{
-		providerNS:   cfg.ProviderNamespace,
-		exportName:   cfg.ExportName,
-		auditDir:     cfg.AuditDir,
-		signer:       cfg.Signer,
-		now:          nowFn,
-		limiter:      NewLimiter(nowFn),
-		bindings:     make(map[string]model.BindingSnapshot),
-		idempotency:  make(map[string]cachedResult),
-		auditRecords: make(map[string]model.ProviderAuditRecord),
+		providerNS:       cfg.ProviderNamespace,
+		exportName:       cfg.ExportName,
+		auditDir:         cfg.AuditDir,
+		signer:           cfg.Signer,
+		syncToken:        strings.TrimSpace(cfg.SyncToken),
+		maxSyncStaleness: maxStale,
+		startedAt:        nowFn().UTC(),
+		now:              nowFn,
+		limiter:          NewLimiter(nowFn),
+		bindings:         make(map[string]model.BindingSnapshot),
+		idempotency:      make(map[string]cachedResult),
+		auditRecords:     make(map[string]model.ProviderAuditRecord),
 	}, nil
 }
 
@@ -128,12 +149,14 @@ func (s *RiskService) AuditRecord(id string) (model.ProviderAuditRecord, bool) {
 	return rec, ok
 }
 
-// ServeHTTP exposes /healthz, /v1/slo, /v1/audit/{id}, /internal/sync, and /v1/risk-check.
+// ServeHTTP exposes /healthz, /readyz, /v1/slo, /v1/audit/{id}, /internal/sync, and /v1/risk-check.
 func (s *RiskService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/healthz":
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
+	case r.URL.Path == "/readyz" && r.Method == http.MethodGet:
+		s.handleReadyz(w)
 	case r.URL.Path == "/v1/slo" && r.Method == http.MethodGet:
 		s.handleSLO(w)
 	case strings.HasPrefix(r.URL.Path, "/v1/audit/") && r.Method == http.MethodGet:
@@ -145,6 +168,54 @@ func (s *RiskService) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+func (s *RiskService) freshnessStatus(now time.Time) (fresh bool, reasonCode string, ageSec float64, synced bool, lastSyncStr string, lastSeq int64) {
+	s.mu.RLock()
+	hasSynced := s.hasSynced
+	lastSync := s.lastSyncAt
+	lastSeq = s.lastSequence
+	started := s.startedAt
+	maxStale := s.maxSyncStaleness
+	s.mu.RUnlock()
+
+	if !hasSynced {
+		age := now.Sub(started)
+		if age < 0 {
+			age = 0
+		}
+		return false, "SnapshotNotReady", age.Seconds(), false, "", 0
+	}
+	age := now.Sub(lastSync)
+	if age < 0 {
+		age = 0
+	}
+	lastSyncStr = lastSync.UTC().Format(time.RFC3339Nano)
+	if age > maxStale {
+		return false, "SnapshotStale", age.Seconds(), true, lastSyncStr, lastSeq
+	}
+	return true, "OK", age.Seconds(), true, lastSyncStr, lastSeq
+}
+
+func (s *RiskService) handleReadyz(w http.ResponseWriter) {
+	now := s.now().UTC()
+	fresh, reason, ageSec, synced, lastSyncStr, lastSeq := s.freshnessStatus(now)
+	status := http.StatusOK
+	if !fresh {
+		status = http.StatusServiceUnavailable
+	}
+	resp := map[string]any{
+		"ready":                   fresh,
+		"reasonCode":              reason,
+		"synced":                  synced,
+		"snapshotAgeSeconds":      ageSec,
+		"maxSyncStalenessSeconds": s.maxSyncStaleness.Seconds(),
+		"lastSequence":            lastSeq,
+	}
+	if lastSyncStr != "" {
+		resp["lastSyncAt"] = lastSyncStr
+	}
+	writeJSON(w, status, resp)
 }
 
 func (s *RiskService) handleSLO(w http.ResponseWriter) {
@@ -180,6 +251,34 @@ func (s *RiskService) handleGetAudit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *RiskService) handleSync(w http.ResponseWriter, r *http.Request) {
+	if s.syncToken == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"synced":     false,
+			"reasonCode": "SyncAuthNotConfigured",
+			"message":    "SYNC_TOKEN is not configured on provider gate; unauthenticated sync is disabled (fail-closed)",
+		})
+		return
+	}
+	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	const bearerPrefix = "Bearer "
+	if !strings.HasPrefix(authHdr, bearerPrefix) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"synced":     false,
+			"reasonCode": "MissingSyncToken",
+			"message":    "Authorization Bearer sync token is required",
+		})
+		return
+	}
+	gotToken := strings.TrimSpace(strings.TrimPrefix(authHdr, bearerPrefix))
+	if gotToken == "" || subtle.ConstantTimeCompare([]byte(gotToken), []byte(s.syncToken)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"synced":     false,
+			"reasonCode": "InvalidSyncToken",
+			"message":    "invalid sync token",
+		})
+		return
+	}
+
 	var payload binding.SyncPayload
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&payload); err != nil {
 		http.Error(w, fmt.Sprintf("decode sync payload: %v", err), http.StatusBadRequest)
@@ -193,12 +292,30 @@ func (s *RiskService) handleSync(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	for _, snap := range payload.Bindings {
-		if snap.ProviderNamespace == s.providerNS && snap.ExportName == s.exportName {
-			s.PutBinding(snap)
+	recvNow := s.now().UTC()
+	s.mu.Lock()
+	for k, existing := range s.bindings {
+		if existing.ProviderNamespace == s.providerNS && existing.ExportName == s.exportName {
+			delete(s.bindings, k)
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"synced": true, "policyDigest": s.PolicyDigest()})
+	for _, snap := range payload.Bindings {
+		if snap.ProviderNamespace == s.providerNS && snap.ExportName == s.exportName {
+			s.bindings[snap.Ref()] = snap
+		}
+	}
+	s.hasSynced = true
+	s.lastSyncAt = recvNow
+	s.lastControllerAt = strings.TrimSpace(payload.SyncedAt)
+	s.lastSequence = payload.Sequence
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"synced":       true,
+		"policyDigest": s.PolicyDigest(),
+		"lastSyncAt":   recvNow.Format(time.RFC3339Nano),
+		"lastSequence": payload.Sequence,
+	})
 }
 
 func (s *RiskService) handleRiskCheck(w http.ResponseWriter, r *http.Request) {
@@ -277,6 +394,26 @@ func (s *RiskService) handleRiskCheck(w http.ResponseWriter, r *http.Request) {
 			Message:           detail,
 			Receipt:           receipt,
 		})
+	}
+
+	// Step 0: Snapshot freshness fail-closed pre-check (never serve off uninitialized or stale binding snapshots).
+	if fresh, freshReason, ageSec, _, _, lastSeq := s.freshnessStatus(start); !fresh {
+		var optClaims *obo.Claims
+		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		if strings.HasPrefix(authHdr, "Bearer ") {
+			rawTok := strings.TrimSpace(strings.TrimPrefix(authHdr, "Bearer "))
+			if c, err := s.signer.Verify(rawTok, expectedAud, start); err == nil {
+				optClaims = &c
+			}
+		}
+		detail := fmt.Sprintf("provider snapshot stale: snapshotAgeSeconds=%.3f maxSyncStalenessSeconds=%.3f lastSequence=%d",
+			ageSec, s.maxSyncStaleness.Seconds(), lastSeq)
+		if freshReason == "SnapshotNotReady" {
+			detail = fmt.Sprintf("provider snapshot not ready (never synced): snapshotAgeSeconds=%.3f maxSyncStalenessSeconds=%.3f",
+				ageSec, s.maxSyncStaleness.Seconds())
+		}
+		deny(http.StatusServiceUnavailable, freshReason, detail, optClaims, nil, 0)
+		return
 	}
 
 	// Step 1: Verify short-lived OBO token signature, audience, expiry, and scope.

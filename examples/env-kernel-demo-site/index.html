@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>env-kernel — 环境为中心（Environment-Centric）跨项目治理证据台（访客版）</title>
+  <meta name="description" content="env-kernel 访客版静态证据回放台：展示抽象环境实体如何环抱 Agent，通过确定性 Gate、短时 OBO 句柄与双边隔离证据约束跨 Project 行为。">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳至主内容</a>
+
+  <!-- 1. 顶部诚实边界条（常驻，直接绑定 bundle.honesty + bundle.source） -->
+  <header class="honesty-bar" aria-label="运行来源与诚实边界常驻状态条">
+    <div class="honesty-bar__inner">
+      <div class="honesty-bar__title">
+        <span class="badge badge--warn">诚实边界（常驻）</span>
+        <span id="honesty-subtitle" class="honesty-bar__subtitle">数据实时取自 <code>data/evidence-bundle.json</code>，零写接口静态回放</span>
+      </div>
+      <dl class="honesty-chips" id="honesty-strip" aria-live="polite">
+        <div class="hchip"><dt>mode</dt><dd id="hb-mode">加载中…</dd></div>
+        <div class="hchip"><dt>cluster</dt><dd id="hb-cluster">加载中…</dd></div>
+        <div class="hchip"><dt>commit</dt><dd id="hb-commit">加载中…</dd></div>
+        <div class="hchip"><dt>generatedAt</dt><dd id="hb-generated">加载中…</dd></div>
+        <div class="hchip"><dt>OBO 签名</dt><dd id="hb-hs256">加载中…</dd></div>
+        <div class="hchip"><dt>Ed25519</dt><dd id="hb-ed25519">加载中…</dd></div>
+        <div class="hchip"><dt>risk-check</dt><dd id="hb-risk-sim">加载中…</dd></div>
+        <div class="hchip"><dt>syncAuth</dt><dd id="hb-sync-auth">加载中…</dd></div>
+        <div class="hchip"><dt>snapshotFreshness</dt><dd id="hb-freshness">加载中…</dd></div>
+        <div class="hchip hchip--wide"><dt>NetworkPolicy</dt><dd id="hb-netpol">加载中…</dd></div>
+      </dl>
+    </div>
+  </header>
+
+  <!-- 8. 阶段 3 可选 Live 探测槽位（访客版默认永远隐藏，探测失败静默停止轮询） -->
+  <section id="live-console-slot" class="live-slot" aria-label="集群实时脉搏与受控触发台" hidden aria-hidden="true"></section>
+
+  <main id="main-content" class="page-wrap">
+    <!-- 加载错误或异常横幅（仅当 bundle 拉取失败时显示） -->
+    <div id="load-error" class="alert alert--error" role="alert" hidden></div>
+
+    <!-- 2. 首屏主张 + 访客六问速查 + Run Delta 变化卡 -->
+    <section class="hero-section" aria-labelledby="hero-heading">
+      <div class="kicker">ENV-KERNEL · STAGE 2 STATIC EVIDENCE CONSOLE (VISITOR EDITION)</div>
+      <h1 id="hero-heading">让 Agent 活在确定性环境实体的环抱之中</h1>
+      <p class="hero-lead">
+        企业引入智能体时，模型本体日趋同质，真正的安全与工程差异化在于<strong>环境供给</strong>。在 <code>env-kernel</code> 中，Agent 住在平台划定归属边界的
+        <strong>Project</strong>（对应一个隔离权责的 Kubernetes Namespace）内，没有裸 Shell 与长效密钥，只能沿版本化契约路径
+        <strong>GoldenPath</strong>（平台预定义的变更或调用契约）发起受控运行实例 <strong>PathRun</strong>（单次路径执行记录）：经无“AI 判 AI”的确定性门禁
+        <strong>Gate</strong>（执行前 Cedar 策略门 + 执行后指标门 / 跨项目边界门）把关，高危或跨边界授权经职责分离的
+        <strong>Approval</strong>（防自批人工审批资源）放行，再交由不挂载 Kubernetes Token 的独立受控执行器
+        <strong>Executor</strong>（内核中为无 K8s Token 的 Temporal worker 进程）按平台托管的 <strong>ToolAdapter</strong>（工具路由与凭据契约）和窄权限许可
+        <strong>ToolGrant</strong>（限定风险与目标的工具授权）代为执行，最终把脱敏审计轨迹封存为 <strong>EvidenceBundle</strong>（只存 URI、摘要与凭据引用的证据资源）。
+      </p>
+
+      <!-- 2a. 全链路时间轴总图（时间视图：六站执行总线 + 四剧本对应站位挂点，位于诚实边界条之下、环抱图之上） -->
+      <section class="bus-section" aria-labelledby="bus-heading">
+        <div class="section-head bus-section__head">
+          <div>
+            <div class="kicker">EXECUTION TIMELINE BUS · 时间视图：六站执行总线</div>
+            <h2 id="bus-heading">全链路时间轴总图：意图进 → 提案 → Gate 判定 → 审批 → 执行 → Evidence 出</h2>
+          </div>
+          <p class="section-desc">
+            点击总线上的任一剧本标注即可切换到对应剧本（复用下方剧本标签切换逻辑），当前选中剧本及其在六站上的放行/截停位置会实时高亮。
+          </p>
+        </div>
+
+        <p class="bus-relation-note">
+          <strong>时间视图 × 空间视图互补：</strong>本总线是<strong>时间视图</strong>，按「意图进 → 提案 → Gate 判定 → 审批 → 执行 → Evidence 出」六站顺序看一次动作走到哪一站放行或被截停；下方<a href="#envelope-heading">环境环抱图（空间视图）</a>看同一时刻哪些环境实体围住 Agent、边界归谁管——两者一纵一横互补呈现环境护栏。
+        </p>
+
+        <div id="pipeline-bus" class="pipeline-bus" aria-label="六站执行时间轴总图与四剧本切换标注">
+          <ol class="bus-track" aria-label="六站执行流水线">
+            <li class="bus-step"><span class="bus-step__num">01</span><strong>意图进</strong><span class="bus-step__meta">人类提交者 / 调用意图</span></li>
+            <li class="bus-step"><span class="bus-step__num">02</span><strong>提案</strong><span class="bus-step__meta">Agent 产结构化提案（零密钥）</span></li>
+            <li class="bus-step"><span class="bus-step__num">03</span><strong>Gate 判定</strong><span class="bus-step__meta">新鲜度 · 句柄活性 · Cedar 策略</span></li>
+            <li class="bus-step"><span class="bus-step__num">04</span><strong>审批</strong><span class="bus-step__meta">人类职责分离审批（防自批）</span></li>
+            <li class="bus-step"><span class="bus-step__num">05</span><strong>执行</strong><span class="bus-step__meta">无 Token Executor + 短时句柄</span></li>
+            <li class="bus-step"><span class="bus-step__num">06</span><strong>Evidence 出</strong><span class="bus-step__meta">双边隔离封存 URI + 摘要</span></li>
+          </ol>
+        </div>
+      </section>
+
+      <!-- 实测运行总览 + 访客必答 6 问速查 -->
+      <div class="hero-grid">
+        <article class="card verdict-card" aria-labelledby="verdict-title">
+          <div class="card__head">
+            <h2 id="verdict-title">当前证据包实测总览</h2>
+            <span id="verdict-badge" class="badge">待加载</span>
+          </div>
+          <p class="verdict-summary" id="verdict-summary">正在读取 <code>evidence-bundle.json</code>…</p>
+          <dl class="stat-row">
+            <div class="stat-box">
+              <dt>通过剧本</dt>
+              <dd id="stat-scripts">—</dd>
+            </div>
+            <div class="stat-box">
+              <dt>因果事件总数</dt>
+              <dd id="stat-events">—</dd>
+            </div>
+            <div class="stat-box">
+              <dt>契约版本</dt>
+              <dd id="stat-schema">—</dd>
+            </div>
+            <div class="stat-box">
+              <dt>运行模式</dt>
+              <dd id="stat-mode">—</dd>
+            </div>
+          </dl>
+          <p class="muted-note">
+            注：本页呈现的是内核外跨项目服务绑定扩展 <code>examples/env-kernel-service-binding</code>（<code>collab.envkernel.io/v1alpha1</code>，零改内核 9 个核心 CRD）在
+            <code>payment-collab-prod</code>（调用方 Project）与 <code>risk-prod</code>（提供方 Project）之间的真实因果证据包。
+          </p>
+        </article>
+
+        <!-- Run Delta 变化卡（JS 实时归一化计算 current vs baseline） -->
+        <article class="card delta-card" aria-labelledby="delta-title">
+          <div class="card__head">
+            <h2 id="delta-title">Run Delta 变化卡（Current vs Baseline 实算）</h2>
+            <span id="delta-badge" class="badge">计算中…</span>
+          </div>
+          <p id="delta-headline" class="delta-headline">正在拉取并归一化对比 <code>evidence-bundle.json</code> 与 <code>baseline-bundle.json</code>…</p>
+
+          <dl class="delta-meta" id="delta-meta">
+            <div><dt>generatedAt 变化</dt><dd id="dm-time">—</dd></div>
+            <div><dt>commit 变化</dt><dd id="dm-commit">—</dd></div>
+            <div><dt>source.mode 变化</dt><dd id="dm-mode">—</dd></div>
+            <div><dt>SnapshotStale 实测年龄</dt><dd id="dm-stale-age">—</dd></div>
+          </dl>
+
+          <div id="delta-script-table-wrap" class="delta-scripts"></div>
+          <div id="delta-env-notes" class="delta-notes" hidden></div>
+          <div id="delta-drift-list" class="delta-drifts" hidden></div>
+        </article>
+      </div>
+
+      <!-- 访客 6 个核心治理问题一屏对照（全部绑定真实 bundle 数据） -->
+      <div class="six-questions card" aria-labelledby="six-q-heading">
+        <div class="card__head">
+          <h2 id="six-q-heading">环境为中心：6 个核心治理问题对照（全部绑定实测字段）</h2>
+          <span class="small-tag">无 LLM 内心戏 · 只看环境实体与有形护栏</span>
+        </div>
+        <div class="q-grid" id="six-questions-grid">
+          <!-- 由 app.js 根据 bundle.environmentEnvelope 与 scripts 渲染 -->
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. 环境环抱图（environmentEnvelope + 当前选中剧本 changeInScript 高亮） -->
+    <section class="section-block" aria-labelledby="envelope-heading">
+      <div class="section-head">
+        <div>
+          <div class="kicker">ENVIRONMENT ENVELOPE · 空间视图：抽象实体环抱拓扑</div>
+          <h2 id="envelope-heading">环境环抱图（空间视图）：Agent 在中心，四重护栏与三方权责在外环</h2>
+        </div>
+        <p class="section-desc">
+          与上方六站时间视图互补：下方环抱结构完全由 <code>bundle.environmentEnvelope</code> 驱动；切换剧本时，外环自动高亮当前剧本
+          <code>entities[]</code> 中参与交互及发生配置/状态变化的抽象实体。
+        </p>
+      </div>
+
+      <div class="envelope-stage" id="envelope-stage">
+        <!-- 纯内联装饰 SVG 护栏同心环与连接辐条（桌面端展示环抱感，移动端自动退化为垂直栈不溢出） -->
+        <svg class="envelope-svg" viewBox="0 0 960 620" preserveAspectRatio="xMidYMid meet" aria-hidden="true" focusable="false">
+          <defs>
+            <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#38d6e8" stop-opacity="0.18"/>
+              <stop offset="70%" stop-color="#1e3a5f" stop-opacity="0.06"/>
+              <stop offset="100%" stop-color="#0b1120" stop-opacity="0"/>
+            </radialGradient>
+          </defs>
+          <circle cx="480" cy="310" r="285" fill="url(#coreGlow)" stroke="#24385e" stroke-width="1.5" stroke-dasharray="7 6"/>
+          <circle cx="480" cy="310" r="205" fill="none" stroke="#2d4a7a" stroke-width="1.5" stroke-dasharray="4 5"/>
+          <circle cx="480" cy="310" r="120" fill="none" stroke="#38d6e8" stroke-opacity="0.45" stroke-width="2"/>
+          <line x1="210" y1="120" x2="395" y2="255" stroke="#2d4a7a" stroke-width="1.5" stroke-dasharray="4 4"/>
+          <line x1="480" y1="115" x2="480" y2="215" stroke="#2d4a7a" stroke-width="1.5" stroke-dasharray="4 4"/>
+          <line x1="750" y1="120" x2="565" y2="255" stroke="#2d4a7a" stroke-width="1.5" stroke-dasharray="4 4"/>
+          <line x1="210" y1="310" x2="365" y2="310" stroke="#38d6e8" stroke-opacity="0.45" stroke-width="1.5"/>
+          <line x1="595" y1="310" x2="750" y2="310" stroke="#38d6e8" stroke-opacity="0.45" stroke-width="1.5"/>
+          <line x1="480" y1="405" x2="480" y2="500" stroke="#2d4a7a" stroke-width="1.5" stroke-dasharray="4 4"/>
+        </svg>
+
+        <div class="envelope-grid">
+          <!-- 顶行：三方边界归属 boundaryOwners[0..2] -->
+          <div class="env-card env-card--owner" id="env-owner-0"></div>
+          <div class="env-card env-card--owner" id="env-owner-2"></div>
+          <div class="env-card env-card--owner" id="env-owner-1"></div>
+
+          <!-- 中左：手里句柄 executionHandle -->
+          <div class="env-card env-card--handle" id="env-handle"></div>
+
+          <!-- 正中心：被环抱的 Agent Core (agentHome + agentPathContract) -->
+          <div class="env-card env-card--agent-core" id="env-agent-core"></div>
+
+          <!-- 中右：确定性门禁机制 gateMechanisms -->
+          <div class="env-card env-card--gates" id="env-gates"></div>
+
+          <!-- 底行全宽：证据落点 evidenceLocations -->
+          <div class="env-card env-card--evidence" id="env-evidence"></div>
+        </div>
+      </div>
+
+      <!-- 当前选中剧本关联实体与 changeInScript 详情带 -->
+      <div class="active-entities-panel card" aria-labelledby="active-entities-heading">
+        <div class="card__head">
+          <h3 id="active-entities-heading">当前选中剧本参与实体与配置/状态变化（<code>scripts[].entities[]</code>）</h3>
+          <span id="active-script-tag" class="badge badge--cyan">—</span>
+        </div>
+        <div id="active-entities-list" class="entity-role-grid"></div>
+      </div>
+    </section>
+
+    <!-- 4. 4 剧本因果时间轴（Observe -> Decide -> Act -> Verdict） -->
+    <section class="section-block" aria-labelledby="timeline-heading">
+      <div class="section-head">
+        <div>
+          <div class="kicker">CAUSAL TIMELINE · 四阶段确定性状态流</div>
+          <h2 id="timeline-heading">4 剧本因果时间轴（Observe → Decide → Act → Verdict）</h2>
+        </div>
+        <p class="section-desc">
+          支持鼠标点击或键盘方向键（<code>←</code> / <code>→</code> / <code>Home</code> / <code>End</code>）切换剧本。每一步展示：<strong>抽象实体配置变更</strong> →
+          <strong>状态跃迁与 resourceVersion</strong> → <strong>确定性 Gate 裁决</strong> → <strong>Agent 外部实测行为变化</strong> → <strong>双边无密证据落点</strong>。
+        </p>
+      </div>
+
+      <!-- 键盘可达的剧本切换器 -->
+      <div class="script-tabs" id="script-tablist" role="tablist" aria-label="4 个治理剧本切换"></div>
+
+      <!-- 当前剧本面板 -->
+      <div id="timeline-panel" class="timeline-panel" role="tabpanel" tabindex="0" aria-live="polite">
+        <div class="claim-banner" id="script-claim-box">
+          <div class="claim-banner__meta">
+            <span id="script-order-badge" class="badge badge--cyan">剧本 —</span>
+            <span id="script-pass-badge" class="badge">—</span>
+            <h3 id="script-title-text">—</h3>
+          </div>
+          <p class="claim-banner__text">
+            <strong>治理主张（claim）：</strong><span id="script-claim-text">—</span>
+          </p>
+        </div>
+
+        <ol class="causal-list" id="causal-events-list"></ol>
+      </div>
+    </section>
+
+    <!-- 5. 原始报文检视抽屉（当前剧本/事件原始 JSON + securityProbes） -->
+    <section class="section-block" aria-labelledby="inspector-heading">
+      <div class="section-head">
+        <div>
+          <div class="kicker">RAW EVIDENCE &amp; SECURITY PROBES · 原始证据核验</div>
+          <h2 id="inspector-heading">安全边界探针与原始报文检视抽屉</h2>
+        </div>
+        <p class="section-desc">
+          展示集群预检与辅助安全探针（<code>bundle.securityProbes</code>：防自批 CEL、<code>/internal/sync</code> 鉴权、未授权命名空间
+          <code>rogue-prod</code> 的 <code>NetworkPolicy</code> 阻断与 DNS 解析核验），并支持展开检视任意剧本或单事件的原始 JSON。
+        </p>
+      </div>
+
+      <!-- securityProbes 实测卡片带 -->
+      <div class="probes-card card" aria-labelledby="probes-title">
+        <div class="card__head">
+          <h3 id="probes-title">辅助安全边界探针实测（<code>bundle.securityProbes</code>）</h3>
+          <span class="small-tag">防止假阳性：同时核验 rogue-prod DNS 可解析而 TCP :8080 被丢包</span>
+        </div>
+        <dl class="probes-grid" id="security-probes-grid"></dl>
+      </div>
+
+      <!-- 可展开的原始 JSON 检视抽屉 -->
+      <details class="raw-drawer card" id="raw-json-drawer">
+        <summary class="raw-drawer__summary">
+          <span>展开 / 收起原始 JSON 报文检视器（支持按当前剧本、单条事件、探针或全量 Bundle 切换）</span>
+          <span id="raw-drawer-current-label" class="badge badge--cyan">当前剧本 JSON</span>
+        </summary>
+        <div class="raw-drawer__body">
+          <div class="raw-controls">
+            <label for="raw-scope-select">检视范围：</label>
+            <select id="raw-scope-select" class="raw-select"></select>
+            <button type="button" id="raw-copy-btn" class="btn-secondary">复制当前 JSON</button>
+            <span id="raw-copy-status" class="copy-status" aria-live="polite"></span>
+          </div>
+          <pre class="raw-pre"><code id="raw-json-code">{}</code></pre>
+        </div>
+      </details>
+    </section>
+
+    <!-- 6. 9 CRD 诚实边界表（手写静态，严格对齐仓库 README.md 现文，绝不美化） -->
+    <section class="section-block" aria-labelledby="crd-heading">
+      <div class="section-head">
+        <div>
+          <div class="kicker">KERNEL RESOURCE MODEL · 9 核心资源与真实实现边界</div>
+          <h2 id="crd-heading">内核 9 CRD 职责与诚实边界表（<code>envkernel.io/v1alpha1</code>）</h2>
+        </div>
+        <p class="section-desc">
+          以下 9 个核心自定义资源（CRD，Kubernetes CustomResourceDefinition）构成冻结的内核边界，表格内容严格源自仓库
+          <code>README.md</code> 的 <em>Resource model (9 CRDs)</em> 与 <em>Current scope &amp; honest boundaries</em>，未实现项与残留限制原样摊开，不做美化。
+          上方跨项目演示使用的 <code>ServiceExport</code>、<code>ServiceBindingApproval</code>、<code>ServiceBinding</code> 属于内核外扩展组
+          <code>collab.envkernel.io/v1alpha1</code>，依赖且仅单向导入内核公开契约 <code>pkg/contract</code>。
+        </p>
+      </div>
+
+      <div class="table-card card">
+        <table class="crd-table">
+          <thead>
+            <tr>
+              <th scope="col">核心资源（9 CRDs）</th>
+              <th scope="col">一句话核心职责</th>
+              <th scope="col">当前真实实现状态与诚实边界（对齐 README.md 现文）</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td data-label="核心资源"><code>AgentDefinition</code></td>
+              <td data-label="一句话核心职责">声明 Project 内 Agent 的身份及可替换模型端点配置（<code>mock</code> 或 OpenAI-compatible 端点）。</td>
+              <td data-label="真实状态与诚实边界">
+                <span class="status-pill status-pill--ok">已验证（含边界）</span>
+                五幕演示 Scene 5 验证通过平台更新 <code>spec.provider</code>（而非提交者 <code>PathRun.spec.inputs</code>）切换模型本体而治理链路不变；集群验收默认连接内置无密 <code>fake-model</code>，真实带鉴权远程模型端点不在默认自动验收门禁内。
+              </td>
+            </tr>
+            <tr>
+              <td data-label="核心资源"><code>GoldenPath</code></td>
+              <td data-label="一句话核心职责">定义版本化变更路径契约：<code>steps</code> 步骤序列、可选 <code>allowedInputs</code> 参数白名单（默认空即拒一切 <code>inputs</code>）、风险等级与定义/策略引用。</td>
+              <td data-label="真实状态与诚实边界">
+                <span class="status-pill status-pill--partial">受限管线已实现</span>
+                <code>spec.steps</code> 由确定性、非图灵完备的单轨管线解释器执行（<code>ReadTool{0,4} -&gt; Agent -&gt; Gate -&gt; [Approval] -&gt; Tool -&gt; [Verify -&gt; [Compensate]]</code>，<code>Gate -&gt; Agent</code> 有界反馈 <code>&lt;= 3</code>，无分支/表达式/DAG/多写工具编排）；digest 由 controller 对集群内对象计算锁定，引用背后的外部 Git 对象尚未抓取哈希；单动作 Cedar 下 <code>prod+High</code> 或 <code>ExternalUnowned</code> 上的只读路径仍需审批。
+              </td>
+            </tr>
+            <tr>
+              <td data-label="核心资源"><code>PathRun</code></td>
+              <td data-label="一句话核心职责">代表 <code>GoldenPath</code> 的一次具体运行；强制不可变 <code>envkernel.io/submitted-by</code> 注解与双层 <code>inputs</code> 白名单，首次调谐锁定定义摘要与工具路由至 <code>status</code> 并镜像 Temporal 工作流状态。</td>
+              <td data-label="真实状态与诚实边界">
+                <span class="status-pill status-pill--partial">双阶段急停已验证（缺去重）</span>
+                <code>spec.suspended</code> 支持双阶段（ADR-0010）：未启动（<code>Pending</code> 且 <code>workflowID</code> 为空）时可恢复挂起；已启动后由 <code>Role/envkernel-approver</code> 或管理员（非 Agent SA）触发带不可变身份/原因注解与 <code>stop-v1</code> HMAC 验签的不可逆急停——<code>Apply</code> 派发前到达保证 <code>Apply=0</code>，<code>Apply</code> 已派发后等待结果且仅在声明并支持时（当前仅 <code>gate-prometheus</code>）补偿；<strong><code>dedupeKey</code> 去重与单活跃 <code>PathRun</code> 强制尚未实现</strong>；外部直接取消 Temporal 工作流仍可能跳过 <code>seal()</code>。
+              </td>
+            </tr>
+            <tr>
+              <td data-label="核心资源"><code>Trigger</code></td>
+              <td data-label="一句话核心职责">声明用于启动 <code>PathRun</code> 的事件触发源（Event Source）。</td>
+              <td data-label="真实状态与诚实边界">
+                <span class="status-pill status-pill--shell">仅 CRD 空壳（CRD shell only）</span>
+                仅存在 OpenAPI v3 强 schema CRD 定义，<strong>reconciler 与事件触发运行时逻辑完全未实现</strong>。
+              </td>
+            </tr>
+            <tr>
+              <td data-label="核心资源"><code>ToolGrant</code></td>
+              <td data-label="一句话核心职责">授权特定 <code>AgentDefinition</code> 在 <code>maxRisk</code> 上限与可选 <code>expiresAt</code> 内对目标 <code>ResourceBinding</code> 执行工具，并将可选 <code>spec.conditions</code> 收紧条件编译为纯 <code>forbid</code> Cedar 规则（ADR-0007）。</td>
+              <td data-label="真实状态与诚实边界">
+                <span class="status-pill status-pill--partial">控制面强校验已实现（status 调谐未做）</span>
+                启动工作流前 fail-closed 强制同 Project 唯一有效匹配（多匹配报 <code>ToolGrantAmbiguous</code>），转发 <code>Approved</code> 前复核存活；但<strong>独立的 <code>status.active</code> 预编译 reconciler 尚未实现</strong>，不支持对在跑 <code>PathRun</code> 热更新策略，且不在内核外扩展 Executor 做二次 Cedar 求值。
+              </td>
+            </tr>
+            <tr>
+              <td data-label="核心资源"><code>ToolAdapter</code></td>
+              <td data-label="一句话核心职责">平台托管的工具注册契约：工具名、Temporal 队列绑定、schema 引用、风险、幂等、<code>read</code>/<code>dryRun</code>/<code>verify</code>/<code>compensate</code> 声明及可选短时凭据需求 <code>spec.credential</code>（ADR-0006）。</td>
+              <td data-label="真实状态与诚实边界">
+                <span class="status-pill status-pill--partial">路由与凭据扩展点已实现</span>
+                执行路由只取自平台托管的 <code>ToolAdapter</code>，提交者无法通过 <code>inputs</code> 劫持队列；但 <strong><code>schema</code> 引用目前仅为声明（提案未按该 schema 校验）</strong>，内核不内置生产密钥签发（Vault/SPIRE/STS 须由内核外扩展实现），且目前仅 <code>gate-prometheus</code> 扩展实现了 demo 级 <code>git revert</code> 补偿（<code>sre</code> 与 <code>dataset</code> 仍为 <code>compensate.supported=false</code>）。
+              </td>
+            </tr>
+            <tr>
+              <td data-label="核心资源"><code>Approval</code></td>
+              <td data-label="一句话核心职责">作为独立资源的人工审批决策：绑定全量提案 <code>proposalDigest</code>、有界脱敏预览 <code>proposalPreview</code>/<code>previewDigest</code>、工作流权威 <code>expiresAt</code> TTL 与 <code>requestedBy</code>，由 Admission CEL 强制职责分离与防自批。</td>
+              <td data-label="真实状态与诚实边界">
+                <span class="status-pill status-pill--ok">防自批与信号验签已实现（含边界）</span>
+                <code>proposalPreview</code> 为截断脱敏预览（<code>&lt;= 2 KiB</code>、<code>&lt;= 20</code> 文件），<strong>不是 unified diff</strong>（内核无实时 before 状态，正则脱敏非 DLP，脱敏片段会写入 etcd/审计日志）；Temporal 信号 HMAC 仅证明 controller 转发了 K8s 决策而非批准者本人密码学签名；代理提交或双账号无法识别自然人等价性，本地演示脚本使用 <code>--as</code> impersonation。
+              </td>
+            </tr>
+            <tr>
+              <td data-label="核心资源"><code>EvidenceBundle</code></td>
+              <td data-label="一句话核心职责">引用单次 <code>PathRun</code> 封存后的审计记录（URI + SHA-256 <code>digest</code>），只存非机密引用与摘要，永不落明文密钥或 <code>ReadTool</code> 原文。</td>
+              <td data-label="真实状态与诚实边界">
+                <span class="status-pill status-pill--ok">已验证（演示存储拓扑）</span>
+                每个场景结束均封存摘要（拒绝/校验失败也会留下失败 <code>EvidenceBundle</code>）；但当前演示拓扑中 Temporal Postgres <strong>未挂载持久化卷（写容器层，Pod 重启即丢）</strong>，审计文件落在集群卷或临时目录而非不可篡改外部 WORM 对象存储。
+              </td>
+            </tr>
+            <tr>
+              <td data-label="核心资源"><code>ResourceBinding</code></td>
+              <td data-label="一句话核心职责">将外部目标（Git 仓库、数据集、跨项目共享服务等）注册进 Project 的所有权形态（<code>spec.form</code> 四态）与风险下限模型。</td>
+              <td data-label="真实状态与诚实边界">
+                <span class="status-pill status-pill--partial">status.bound 强校验已实现（无外部 CMDB 控制器）</span>
+                <code>resolveRefs</code> 启动前与 <code>WaitingApproval</code> 期对 <code>Bound</code> / <code>SharedProvider</code> / <code>ExternalUnowned</code> 三态 fail-closed 强校验 <code>status.bound == true</code>（及 <code>observedGeneration &gt; 0</code> 条件新鲜度，<code>NativeOwned</code> 豁免，ADR-0010），内核对 <code>status</code> 严格只读；但内置 <code>Bound</code> 演示目标由平台脚本模拟外部 binder（<strong>尚无实时云/CMDB 所有权控制器</strong>），无审批路径启动后至 <code>Apply</code> 前的无 Token Executor 不回查 K8s。
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- 7. 页脚：一行复现命令、仓库占位与访客版零写接口说明 -->
+  <footer class="site-footer">
+    <div class="page-wrap site-footer__inner">
+      <div class="footer-repro">
+        <span class="footer-label">本地集群一键复现并刷新证据包：</span>
+        <code class="repro-cmd">./scripts/up.sh &amp;&amp; ./examples/env-kernel-service-binding/run.sh --cluster --bundle-out examples/env-kernel-service-binding/evidence/evidence-bundle.json</code>
+      </div>
+      <div class="footer-meta">
+        <span>仓库：<a href="https://github.com/kevinz/env-kernel" rel="noopener noreferrer">kevinz/env-kernel</a>（占位链接）</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span id="footer-mode-note">说明：<strong>访客版为 CI 真 k3d 证据回放，零写接口</strong>（所有展示数字实时读取静态 JSON 证据包，不暴露任何集群 API 或写操作入口）。</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
