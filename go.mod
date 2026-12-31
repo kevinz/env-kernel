@@ -3,7 +3,7 @@ module envkernel.io/kernel
 go 1.27.0
 
 require (
-	github.com/cedar-policy/cedar-go v1.9.4
+	github.com/cedar-policy/cedar-go v1.9.5
 	go.temporal.io/api v1.64.6
 	go.temporal.io/sdk v1.53.0
 	google.golang.org/protobuf v1.36.12
