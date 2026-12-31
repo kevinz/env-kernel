@@ -19,7 +19,7 @@ flowchart LR
 
 角色分工一目了然：**人**在起点提交意图（第 1 步）并在高风险环节做独立审批（第 4 步）；**Agent** 只在 Project 内产出结构化提案（第 2 步）；确定性 **Gate** 在执行前查策略（第 3 步）、执行后查指标（第 5 步）；无 Token 的 **Executor** 负责幂等落地（第 5 步）并封存 **EvidenceBundle** 引用（第 6 步）。
 
-- **在线证据回放（Demo）：** [https://kevinz.github.io/env-kernel/](https://kevinz.github.io/env-kernel/) —— CI 真 `k3d` 集群运行产出的 `evidence-bundle.json` 静态回放，展示跨 Project 四剧本因果链，**零写接口**（GitHub Pages 预测 URL，发布 push 后首跑验证；本地随时可跑 `./scripts/build-demo-site.sh` 构建预览）。
+- **在线证据回放（Demo）：** [https://kevinz.github.io/env-kernel/](https://kevinz.github.io/env-kernel/) —— CI 真 `k3d` 集群运行产出的 `evidence-bundle.json` 静态回放，展示跨 Project 四剧本因果链，**零写接口**（本地随时可跑 `./scripts/build-demo-site.sh` 构建预览）。
 
 底层实现上，`env-kernel` 是克制的 Kubernetes 原生控制面（`envkernel.io/v1alpha1` 9 个 CRD、Go controller、Temporal 持久化工作流与内嵌 Cedar 策略引擎），具体业务工具与密钥签发全部留在内核外扩展层；哪怕换掉底层模型，治理边界依然不变。本地敲一条 `make demo` 即可跑通五幕端到端验证，已验证范围与未实现限制全部摊开在文末[诚实边界](#诚实边界)。
 
