@@ -11,7 +11,7 @@
 在“独立 `go.mod`”与“并入根 module”二选一中，本组件选择**独立 `go.mod`（仅含 `go 1.27.0`，零 `require` 依赖）**，理由如下：
 
 1. **机械化保证零第三方依赖**：`go.mod` 无任何外部包（甚至无需 `go.sum`），100% 基于 Go 标准库实现，即使在离线或出站代理不可用的主机上编译/测试也零网络下载。
-2. **严守内核/扩展边界（`AGENTS.md` 第 1 节）**：Live 演示封装属于内核外观测与触发薄层，不向根模块或冻结的 9 个核心资源引入任何演示耦合。
+2. **严守内核/扩展边界（`AGENTS.md` 第 1 节）**：Live 演示封装属于内核外观测与触发薄层，不向根模块或冻结的 8 个核心资源引入任何演示耦合。
 3. **自动纳入全仓 CI 门禁（`AGENTS.md` 第 6 节）**：`scripts/ci/run.sh`（`make ci`）会自动递归发现仓库内所有 `go.mod`，对本模块执行 `gofmt -l`、`go vet ./...` 与 `go test -race ./...`，同时也支持在本目录独立一键执行 `go test -race ./...`。
 
 ---
@@ -28,7 +28,7 @@ Tailscale tailnet 浏览器 (tailscale serve HTTPS -> http://127.0.0.1:18087)
    ├─ GET /api/pulse                       ──► 并发有界超时（默认 5s/项）采集集群与磁盘状态，失败项 null + errors[]
    │    ├─ kubectl get --raw /api/v1/namespaces/risk-prod/services/risk-service:8080/proxy/readyz -v=8
    │    ├─ kubectl get deployment env-kernel-service-binding-controller -n envkernel-system -o json
-   │    ├─ kubectl get <9 core .envkernel.io + 2 .collab.envkernel.io> -A -o json
+   │    ├─ kubectl get <8 core .envkernel.io + 2 .collab.envkernel.io> -A -o json
    │    └─ 磁盘 evidence-bundle.json (verdict / generatedAt / commit) + 当前写动作状态
    ├─ GET /api/actions/status              ──► state(idle/running/done/failed), startedAt, finishedAt, exitCode, logTail(<=8KiB)
    └─ POST /api/actions/{rerun,controller-stop,controller-start}
@@ -102,7 +102,7 @@ tailscale serve status
 ### 3. `curl` 脉搏观测与受控触发示例
 
 ```bash
-# 1) 读取实时集群脉搏（readyz 年龄、controller 副本、9+2 CR 计数、当前 bundle 汇总）
+# 1) 读取实时集群脉搏（readyz 年龄、controller 副本、8+2 CR 计数、当前 bundle 汇总）
 # 注：若宿主机 shell 配有 HTTP_PROXY，请附带 --noproxy 127.0.0.1 直连本地回环
 curl --noproxy 127.0.0.1 -fsS http://127.0.0.1:18087/api/pulse | python3 -m json.tool
 
@@ -124,7 +124,7 @@ curl --noproxy 127.0.0.1 -fsS http://127.0.0.1:18087/api/actions/status | python
 ## `/api/pulse` 字段口径说明
 
 - **`ready` / `reason` / `snapshotAgeSeconds`**：来自 `risk-service` `/readyz`；`503 SnapshotStale` 或 `503 SnapshotNotReady` 时原样保留 `ready=false` 及实测秒数；仅当 apiserver / Service 不可达或非 `/readyz` 响应时置 `null` 并写入 `errors[]`。
-- **`resources`（9 核心 + 2 扩展活跃 CR 计数口径）**：分别执行 `kubectl get <plural>.<group> -A -o json`（9 个 `.envkernel.io` 核心资源：`agentdefinitions`、`approvals`、`evidencebundles`、`goldenpaths`、`pathruns`、`resourcebindings`、`tooladapters`、`toolgrants`、`triggers`；2 个 `.collab.envkernel.io` 扩展资源：`servicebindings`、`servicebindingapprovals`），统计全命名空间下 `items[]` 中**未处于删除终结态（即 `metadata.deletionTimestamp` 为空）**的活跃对象数；单个 CRD 查询失败仅将该键置为 `null` 并记入 `errors[]`。
+- **`resources`（8 核心 + 2 扩展活跃 CR 计数口径）**：分别执行 `kubectl get <plural>.<group> -A -o json`（8 个 `.envkernel.io` 核心资源：`agentdefinitions`、`approvals`、`evidencebundles`、`goldenpaths`、`pathruns`、`resourcebindings`、`tooladapters`、`toolgrants`；2 个 `.collab.envkernel.io` 扩展资源：`servicebindings`、`servicebindingapprovals`），统计全命名空间下 `items[]` 中**未处于删除终结态（即 `metadata.deletionTimestamp` 为空）**的活跃对象数；单个 CRD 查询失败仅将该键置为 `null` 并记入 `errors[]`。
 - **`controller`**：读取 `envkernel-system/env-kernel-service-binding-controller` 的 `spec.replicas`（`desired`）与 `status.readyReplicas`（`ready`，遵循 Kubernetes `DeploymentStatus` 零值 `omitempty` 语义）。
 - **`bundle`**：实时读取磁盘 `evidence-bundle.json` 的 `verdict.{passed,passedScripts,totalScripts,totalEvents,summary}`、`generatedAt`、`commit` 与 `source.{mode,clusterName}`。
 

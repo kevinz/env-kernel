@@ -18,7 +18,7 @@ import (
 
 // trackedCRD describes one CRD counted in /api/pulse.resources.
 // Scope matches the Stage 3 brief cluster inventory:
-//   - 9 frozen kernel CRDs (.envkernel.io)
+//   - 8 frozen kernel CRDs (.envkernel.io)
 //   - 2 cross-project binding CRDs (.collab.envkernel.io): servicebindings, servicebindingapprovals
 type trackedCRD struct {
 	Key  string
@@ -34,7 +34,6 @@ var trackedCRDs = []trackedCRD{
 	{Key: "resourcebindings", FQDN: "resourcebindings.envkernel.io"},
 	{Key: "tooladapters", FQDN: "tooladapters.envkernel.io"},
 	{Key: "toolgrants", FQDN: "toolgrants.envkernel.io"},
-	{Key: "triggers", FQDN: "triggers.envkernel.io"},
 	{Key: "servicebindings", FQDN: "servicebindings.collab.envkernel.io"},
 	{Key: "servicebindingapprovals", FQDN: "servicebindingapprovals.collab.envkernel.io"},
 }
@@ -245,7 +244,7 @@ func (p *PulseCollector) collectOnce(parentCtx context.Context) PulseResponse {
 		mu.Unlock()
 	}()
 
-	// 4. Count active CRs across all namespaces (-A) for 9 core + 2 extension CRDs.
+	// 4. Count active CRs across all namespaces (-A) for 8 core + 2 extension CRDs.
 	// Counting rule (口径): number of items in `kubectl get <fqdn> -A -o json` whose
 	// `metadata.deletionTimestamp` is empty (non-terminating live CR objects).
 	// If an individual CRD query fails, only that CRD key is null + recorded in errors[].

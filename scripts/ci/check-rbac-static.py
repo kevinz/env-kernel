@@ -11,9 +11,11 @@ Parses:
 
 Asserts:
   1. Every worker/executor Deployment sets automountServiceAccountToken: false.
-  2. Controller ClusterRole grants no access to secrets (or '*'), no write access
-     to resourcebindings / resourcebindings/status (anti-self-binding), and no
-     write access to pathruns main resource (idempotency goes via pathruns/status).
+  2. Controller ClusterRole grants no access to secrets (or '*'), references only
+     the 8 active envkernel.io resources (no removed CRDs), retains get/list/watch
+     on pathruns (for dedupe checks) with no write access to pathruns main resource
+     (status writes go via pathruns/status), and grants no write access to
+     resourcebindings / resourcebindings/status (anti-self-binding).
   3. Agent Roles grant no access to secrets, no update/patch/'*' on approvals,
      no update/patch/delete/'*' on pathruns or pathruns/status (agents cannot
      trigger cross-run emergency stops), and no write access to
@@ -63,6 +65,16 @@ EXPECTED_PROJECT_NAMESPACES = {
     "payment-metrics-prod",
 }
 WRITE_VERBS = {"create", "update", "patch", "delete", "deletecollection", "*"}
+ALLOWED_KERNEL_RESOURCES = {
+    "agentdefinitions",
+    "goldenpaths",
+    "pathruns",
+    "toolgrants",
+    "tooladapters",
+    "approvals",
+    "evidencebundles",
+    "resourcebindings",
+}
 
 
 def is_secret_resource(res: str) -> bool:
@@ -132,10 +144,19 @@ def main() -> int:
 
             elif kind == "ClusterRole" and "controller" in name.lower():
                 seen_controllers.add(name)
+                controller_pathrun_read_verbs: set[str] = set()
                 for idx, rule in enumerate(doc.get("rules") or []):
+                    api_groups = [str(g) for g in (rule.get("apiGroups") or [])]
                     resources = [str(r) for r in (rule.get("resources") or [])]
                     verbs = [str(v) for v in (rule.get("verbs") or [])]
                     for res in resources:
+                        if "envkernel.io" in api_groups and res.split("/", 1)[0] not in ALLOWED_KERNEL_RESOURCES:
+                            errors.append(
+                                f"{rel}: ClusterRole/{name} rule[{idx}] references non-existent or removed "
+                                f"envkernel.io resource {res!r}"
+                            )
+                        if res == "pathruns" and "envkernel.io" in api_groups:
+                            controller_pathrun_read_verbs.update(verbs)
                         if is_secret_resource(res):
                             errors.append(
                                 f"{rel}: ClusterRole/{name} rule[{idx}] grants disallowed resource {res!r}"
@@ -154,15 +175,26 @@ def main() -> int:
                                     f"{rel}: ClusterRole/{name} rule[{idx}] grants write {bad_verbs} "
                                     f"on {res!r} (controller may write pathruns/status only)"
                                 )
+                missing_read = {"get", "list", "watch"} - controller_pathrun_read_verbs
+                if missing_read:
+                    errors.append(
+                        f"{rel}: ClusterRole/{name} missing required read verbs {sorted(missing_read)} on 'pathruns'"
+                    )
 
             elif kind in ("Role", "ClusterRole") and "agent" in name.lower():
                 agent_role_count += 1
                 if ns:
                     seen_agent_namespaces.add(ns)
                 for idx, rule in enumerate(doc.get("rules") or []):
+                    api_groups = [str(g) for g in (rule.get("apiGroups") or [])]
                     resources = [str(r) for r in (rule.get("resources") or [])]
                     verbs = [str(v) for v in (rule.get("verbs") or [])]
                     for res in resources:
+                        if "envkernel.io" in api_groups and res.split("/", 1)[0] not in ALLOWED_KERNEL_RESOURCES:
+                            errors.append(
+                                f"{rel}: {kind}/{name} (ns={ns}) rule[{idx}] references non-existent or removed "
+                                f"envkernel.io resource {res!r}"
+                            )
                         if is_secret_resource(res):
                             errors.append(
                                 f"{rel}: {kind}/{name} (ns={ns}) rule[{idx}] grants disallowed resource {res!r}"
@@ -197,9 +229,15 @@ def main() -> int:
                 approver_role_count += 1
                 has_pathrun_patch = False
                 for idx, rule in enumerate(doc.get("rules") or []):
+                    api_groups = [str(g) for g in (rule.get("apiGroups") or [])]
                     resources = [str(r) for r in (rule.get("resources") or [])]
                     verbs = [str(v) for v in (rule.get("verbs") or [])]
                     for res in resources:
+                        if "envkernel.io" in api_groups and res.split("/", 1)[0] not in ALLOWED_KERNEL_RESOURCES:
+                            errors.append(
+                                f"{rel}: {kind}/{name} (ns={ns}) rule[{idx}] references non-existent or removed "
+                                f"envkernel.io resource {res!r}"
+                            )
                         if is_secret_resource(res):
                             errors.append(
                                 f"{rel}: {kind}/{name} (ns={ns}) rule[{idx}] grants disallowed resource {res!r}"

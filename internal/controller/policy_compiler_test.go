@@ -139,9 +139,11 @@ func TestToolGrantConditionsChangeLockedPolicyDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	spec2 := validSpec()
+	spec2.DedupeKey = "alert-124:payment-prod:config-rollback"
 	run2 := &v1alpha1.PathRun{
 		ObjectMeta: metav1.ObjectMeta{Name: "run-2", Namespace: "payment-prod", UID: "uid-2"},
-		Spec:       validSpec(),
+		Spec:       spec2,
 	}
 	if err := c.Create(context.Background(), run2); err != nil {
 		t.Fatal(err)

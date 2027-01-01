@@ -214,12 +214,11 @@ say "apply kernel"
 "$KUBECTL" apply -f "$ROOT/config/crd/" >/dev/null
 "$KUBECTL" wait --for=condition=Established --timeout=90s \
   crd/agentdefinitions.envkernel.io crd/goldenpaths.envkernel.io \
-  crd/pathruns.envkernel.io crd/triggers.envkernel.io \
-  crd/toolgrants.envkernel.io crd/approvals.envkernel.io \
-  crd/evidencebundles.envkernel.io crd/resourcebindings.envkernel.io \
-  crd/tooladapters.envkernel.io >/dev/null \
+  crd/pathruns.envkernel.io crd/toolgrants.envkernel.io \
+  crd/approvals.envkernel.io crd/evidencebundles.envkernel.io \
+  crd/resourcebindings.envkernel.io crd/tooladapters.envkernel.io >/dev/null \
   || die "CRDs did not become Established"
-info "9 CRDs Established"
+info "8 CRDs Established"
 "$KUBECTL" apply -f "$ROOT/config/rbac/rbac.yaml" >/dev/null
 "$KUBECTL" apply -f "$ROOT/config/admission/pathrun-policy.yaml" >/dev/null
 "$KUBECTL" apply -f "$ROOT/config/admission/approval-policy.yaml" >/dev/null

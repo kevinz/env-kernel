@@ -81,17 +81,32 @@ func (r *PathRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := ValidatePathRunSpec(run.Spec); err != nil {
 		return r.failPathRun(ctx, &run, "Validation", "InvalidSpec", err.Error())
 	}
-	if run.Spec.Suspended {
-		if run.Status.WorkflowID == "" && run.Status.Pinned != nil && r.Temporal != nil && r.Driver == nil {
-			// Guard against a prior ExecuteWorkflow whose Status().Update lost a 409
-			// Conflict race against the user's spec.suspended=true patch.
-			candidateID := fmt.Sprintf("pathrun-%s", run.UID)
-			if _, err := r.Temporal.DescribeWorkflowExecution(ctx, candidateID, ""); err == nil {
-				run.Status.WorkflowID = candidateID
-			} else if !isTemporalNotFound(err) {
-				return ctrl.Result{}, fmt.Errorf("probe workflow %s on suspended PathRun: %w", candidateID, err)
-			}
+	if run.Spec.Suspended && run.Status.WorkflowID == "" && run.Status.Pinned != nil && r.Temporal != nil && r.Driver == nil {
+		// Guard against a prior ExecuteWorkflow whose Status().Update lost a 409
+		// Conflict race against the user's spec.suspended=true patch.
+		candidateID := fmt.Sprintf("pathrun-%s", run.UID)
+		if _, err := r.Temporal.DescribeWorkflowExecution(ctx, candidateID, ""); err == nil {
+			run.Status.WorkflowID = candidateID
+		} else if !isTemporalNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("probe workflow %s on suspended PathRun: %w", candidateID, err)
 		}
+	}
+	if !isPathRunStarted(&run) {
+		conflict, err := r.findActiveDedupeConflict(ctx, &run)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if conflict != nil {
+			phaseLabel := string(conflict.Status.Phase)
+			if phaseLabel == "" {
+				phaseLabel = string(v1alpha1.PathRunPending)
+			}
+			msg := fmt.Sprintf("active PathRun %q in namespace %q already holds dedupeKey %q (phase=%s)",
+				conflict.Name, run.Namespace, run.Spec.DedupeKey, phaseLabel)
+			return r.failPathRun(ctx, &run, dedupeCheckStep, duplicateDedupeKeyReason, msg)
+		}
+	}
+	if run.Spec.Suspended {
 		if run.Status.WorkflowID == "" &&
 			run.Status.Phase != v1alpha1.PathRunRunning &&
 			run.Status.Phase != v1alpha1.PathRunWaitingApproval {

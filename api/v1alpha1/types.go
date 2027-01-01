@@ -136,7 +136,6 @@ type PathRunSpec struct {
 	GoldenPathRef ResourceRef       `json:"goldenPathRef"`
 	AgentRef      ResourceRef       `json:"agentRef"`
 	TargetRef     ResourceRef       `json:"targetRef"`
-	TriggerRef    *ResourceRef      `json:"triggerRef,omitempty"`
 	DedupeKey     string            `json:"dedupeKey"`
 	Inputs        map[string]string `json:"inputs,omitempty"`
 	// Deprecated: submitter-supplied digests are ignored. The controller
@@ -162,21 +161,6 @@ type PathRunStatus struct {
 	ToolTaskQueue      string       `json:"toolTaskQueue,omitempty"`
 	ObservedGeneration int64        `json:"observedGeneration,omitempty"`
 	Conditions         []Condition  `json:"conditions,omitempty"`
-}
-
-type TriggerSpec struct {
-	Source        string      `json:"source"`
-	GoldenPathRef ResourceRef `json:"goldenPathRef"`
-	AgentRef      ResourceRef `json:"agentRef"`
-	TargetRef     ResourceRef `json:"targetRef"`
-	DedupeWindow  string      `json:"dedupeWindow,omitempty"`
-	Enabled       bool        `json:"enabled"`
-}
-
-type TriggerStatus struct {
-	LastTriggeredAt string       `json:"lastTriggeredAt,omitempty"`
-	LastPathRunRef  *ResourceRef `json:"lastPathRunRef,omitempty"`
-	Conditions      []Condition  `json:"conditions,omitempty"`
 }
 
 // ToolGrantConditions declares optional data-plane tightening rules on a
@@ -232,7 +216,7 @@ type CredentialRequirement struct {
 }
 
 // ToolAdapterSpec is the platform-managed registration contract for one
-// concrete tool executor (ADR-0005 C1, the ninth kernel resource). The
+// concrete tool executor (ADR-0005 C1). The
 // controller resolves a GoldenPath Tool step to a ToolAdapter in the same
 // Project and routes execution to TaskQueue; submitters cannot choose
 // routing through PathRun inputs.
@@ -386,21 +370,6 @@ type PathRunList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []PathRun `json:"items"`
-}
-
-// +kubebuilder:object:root=true
-type Trigger struct {
-	metav1.TypeMeta   `json:",inline"`
-	metav1.ObjectMeta `json:"metadata,omitempty"`
-	Spec              TriggerSpec   `json:"spec,omitempty"`
-	Status            TriggerStatus `json:"status,omitempty"`
-}
-
-// +kubebuilder:object:root=true
-type TriggerList struct {
-	metav1.TypeMeta `json:",inline"`
-	metav1.ListMeta `json:"metadata,omitempty"`
-	Items           []Trigger `json:"items"`
 }
 
 // +kubebuilder:object:root=true

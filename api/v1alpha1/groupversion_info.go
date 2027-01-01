@@ -18,7 +18,6 @@ func init() {
 		&AgentDefinition{}, &AgentDefinitionList{},
 		&GoldenPath{}, &GoldenPathList{},
 		&PathRun{}, &PathRunList{},
-		&Trigger{}, &TriggerList{},
 		&ToolGrant{}, &ToolGrantList{},
 		&ToolAdapter{}, &ToolAdapterList{},
 		&Approval{}, &ApprovalList{},

@@ -64,10 +64,6 @@ _Avoid_: Confirmation, sign-off as resource names
 The **Project**-local declaration that connects a target resource to the ownership graph as bound, shared, or external.
 _Avoid_: ExternalRef as the only category
 
-**Trigger**:
-An authenticated event source declaration that may start a **PathRun** when its conditions match.
-_Avoid_: Webhook as the domain term
-
 **Tool Adapter**:
 A registered execution boundary that exposes one tool capability with schema, risk, idempotency, verification, and compensation contracts.
 _Avoid_: Plugin, connector as synonyms

@@ -215,7 +215,7 @@ func TestPulseParsingHealthy503AndPartialFailures(t *testing.T) {
 	// Stub kubectl supporting 3 modes:
 	//   - "healthy": 200 readyz, 1/1 controller, active CRs (including 1 terminating filtered out)
 	//   - "stale503_klog": real kubectl v1.35.5 -v=8 stderr format on HTTP 503 SnapshotStale + 0/0 controller (omitted readyReplicas)
-	//   - "partial_fail": readyz fails (connection refused), triggers CRD fails, other CRDs succeed
+	//   - "partial_fail": readyz fails (connection refused), toolgrants CRD fails, other CRDs succeed
 	stubScript := fmt.Sprintf(`#!/usr/bin/env bash
 set -euo pipefail
 MODE="$(cat %q)"
@@ -257,8 +257,8 @@ fi
 
 if [ "$1" = "get" ]; then
   RES="$2"
-  if [ "$MODE" = "partial_fail" ] && [ "$RES" = "triggers.envkernel.io" ]; then
-    echo "error: the server doesn't have a resource type \"triggers\"" >&2
+  if [ "$MODE" = "partial_fail" ] && [ "$RES" = "toolgrants.envkernel.io" ]; then
+    echo "error: the server doesn't have a resource type \"toolgrants\"" >&2
     exit 1
   fi
   if [ "$RES" = "servicebindings.collab.envkernel.io" ]; then
@@ -308,8 +308,8 @@ exit 1
 	if p1.Controller == nil || p1.Controller.Desired != 1 || p1.Controller.Ready != 1 {
 		t.Fatalf("healthy controller=%+v, want 1/1", p1.Controller)
 	}
-	if len(p1.Resources) != 11 {
-		t.Fatalf("resources len=%d, want 11", len(p1.Resources))
+	if len(p1.Resources) != 10 {
+		t.Fatalf("resources len=%d, want 10", len(p1.Resources))
 	}
 	if p1.Resources["servicebindings"] == nil || *p1.Resources["servicebindings"] != 1 {
 		t.Fatalf("servicebindings count=%v, want 1 (terminating excluded)", p1.Resources["servicebindings"])
@@ -363,14 +363,14 @@ exit 1
 	if p3.Bundle != nil {
 		t.Fatalf("expected null bundle when file deleted, got %+v", p3.Bundle)
 	}
-	if p3.Resources["triggers"] != nil {
-		t.Fatalf("expected null resources.triggers on individual failure, got %v", *p3.Resources["triggers"])
+	if p3.Resources["toolgrants"] != nil {
+		t.Fatalf("expected null resources.toolgrants on individual failure, got %v", *p3.Resources["toolgrants"])
 	}
 	if p3.Resources["pathruns"] == nil || *p3.Resources["pathruns"] != 2 {
 		t.Fatalf("expected surviving CRD pathruns=2, got %v", p3.Resources["pathruns"])
 	}
 	if len(p3.Errors) != 4 {
-		t.Fatalf("expected 4 errors (bundle, controller, readyz, resources.triggers), got %d: %v", len(p3.Errors), p3.Errors)
+		t.Fatalf("expected 4 errors (bundle, controller, readyz, resources.toolgrants), got %d: %v", len(p3.Errors), p3.Errors)
 	}
 }
 

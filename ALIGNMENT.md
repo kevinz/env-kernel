@@ -5,7 +5,7 @@ Status: Grilling rounds 1–4 accepted and shared understanding confirmed by Ben
 
 ## Thesis
 
-Agents should live inside an environment supplied by the platform. The platform supplies ownership, context, triggers, Golden Paths, permission boundaries, gates, durable execution, and evidence. The agent body is thin and replaceable; differentiation lies in the environment-supply layer.
+Agents should live inside an environment supplied by the platform. The platform supplies ownership, context, Golden Paths, permission boundaries, gates, durable execution, and evidence, while external callers initiate runs under a deduplicated PathRun entry contract. The agent body is thin and replaceable; differentiation lies in the environment-supply layer.
 
 ## Locked decisions
 
@@ -25,9 +25,9 @@ Agents should live inside an environment supplied by the platform. The platform 
 14. High-risk work enforces separation of duties.
 15. Failure handling prefers compensation and escalation over unbounded agent self-repair.
 16. Evidence serves audit and improvement; offline eval is separate from online gates.
-17. Kernel resources: AgentDefinition, GoldenPath, PathRun, Trigger, ToolGrant, Approval, EvidenceBundle, ResourceBinding.
+17. Kernel resources (8 CRDs, ADR-0005, ADR-0012): AgentDefinition, GoldenPath, PathRun, ToolGrant, ToolAdapter, Approval, EvidenceBundle, ResourceBinding. Event-source hosting lives outside the kernel in external callers.
 18. Platform governs Projects; teams work autonomously inside them.
-19. Trigger deduplication and single active PathRun per target + Golden Path by default.
+19. Best-effort same-Project PathRun.spec.dedupeKey deduplication across active PathRuns (ADR-0012); single active PathRun per target + Golden Path remains future work.
 20. Terminal PathRuns are immutable; corrections supersede.
 21. Tools must be registered Tool Adapters; no ad-hoc CLI/MCP tools.
 22. Mock agent first, local Qwen second; structured proposals only.

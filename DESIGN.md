@@ -477,6 +477,8 @@ Cancelled
 
 ### 6.4 Trigger
 
+> **Superseded by [ADR-0012](docs/adr/0012-remove-trigger-crd-and-pathrun-dedupe.md) (2027-01-01)：** `Trigger` CRD 与 `PathRun.spec.triggerRef` 已从内核删除（核心资源由 9 个收敛为 8 个 CRD）；告警、定时与 CI 事件源归外部接入方（Alertmanager / CI / CronJob），内核仅在 `PathRun` 层执行同命名空间活跃 `spec.dedupeKey` best-effort 去重。本节及文中涉及 `Trigger` 的段落仅作 v0.2 历史设计草稿保留，不改写原文。
+
 Trigger 是资源，不是散落在各系统里的 Webhook 配置。
 
 ```yaml

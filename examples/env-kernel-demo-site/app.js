@@ -1449,8 +1449,7 @@
     "pathruns",
     "resourcebindings",
     "tooladapters",
-    "toolgrants",
-    "triggers"
+    "toolgrants"
   ];
   var EXT_CRD_KEYS = ["servicebindings", "servicebindingapprovals"];
 
@@ -1586,7 +1585,7 @@
       '<dd id="live-val-ctrl">—</dd>' +
       "</div>" +
       '<div class="live-metric">' +
-      "<dt>活跃 CR 摘要 (9 核心 + 2 扩展)</dt>" +
+      "<dt>活跃 CR 摘要 (8 核心 + 2 扩展)</dt>" +
       '<dd id="live-val-crs">—</dd>' +
       "</div>" +
       '<div class="live-metric">' +
@@ -1600,7 +1599,7 @@
       "</dl>" +
 
       '<details class="live-cr-details" id="live-cr-details">' +
-      '<summary id="live-cr-summary">展开查看 9 核心 (.envkernel.io) + 2 扩展 (.collab.envkernel.io) CR 逐项实时计数</summary>' +
+      '<summary id="live-cr-summary">展开查看 8 核心 (.envkernel.io) + 2 扩展 (.collab.envkernel.io) CR 逐项实时计数</summary>' +
       '<div class="live-cr-chips" id="live-cr-chips"></div>' +
       "</details>" +
 
@@ -1800,7 +1799,7 @@
         "</span>";
     }
 
-    // 9 Core + 2 Extension CR active counts
+    // 8 Core + 2 Extension CR active counts
     var pRes = pulseDoc.resources || {};
     var coreTotal = 0;
     var coreValid = 0;
@@ -1823,7 +1822,7 @@
     byId("live-val-crs").innerHTML =
       "核心 " + (coreValid > 0 ? escapeHtml(String(coreTotal)) : "null") +
       " · 扩展 " + (extValid > 0 ? escapeHtml(String(extTotal)) : "null") +
-      '<span class="live-metric__sub">9 核心(' + escapeHtml(String(coreValid)) + "/9 可读) · SB=" +
+      '<span class="live-metric__sub">8 核心(' + escapeHtml(String(coreValid)) + "/8 可读) · SB=" +
       escapeHtml(sbCount) + " SBA=" + escapeHtml(sbaCount) + "</span>";
 
     var allKeys = CORE_CRD_KEYS.concat(EXT_CRD_KEYS);

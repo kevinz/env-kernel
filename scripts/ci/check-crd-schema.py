@@ -2,7 +2,7 @@
 """Check drift between Go API types (api/v1alpha1/types.go) and CRD schemas (config/crd/*.yaml).
 
 Validates:
-- All 9 CRD root types match config/crd/*.yaml 1-to-1.
+- All 8 CRD root types match config/crd/*.yaml 1-to-1.
 - No x-kubernetes-preserve-unknown-fields: true anywhere.
 - No additionalProperties: false anywhere (incompatible with structural schemas + properties).
 - Spec and status properties recursively match Go struct json tags, types, and enum values.

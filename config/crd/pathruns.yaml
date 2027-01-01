@@ -131,27 +131,6 @@
                       "name"
                     ]
                   },
-                  "triggerRef": {
-                    "type": "object",
-                    "properties": {
-                      "kind": {
-                        "type": "string"
-                      },
-                      "name": {
-                        "type": "string"
-                      },
-                      "namespace": {
-                        "type": "string"
-                      },
-                      "uid": {
-                        "type": "string"
-                      }
-                    },
-                    "required": [
-                      "kind",
-                      "name"
-                    ]
-                  },
                   "dedupeKey": {
                     "type": "string"
                   },

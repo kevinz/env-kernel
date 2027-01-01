@@ -13,7 +13,7 @@ Agent 行为如何变、证据落在哪。页面所有数字实时取自 bundle�
 4. **环境环抱图（空间视图）**：与上方六站时间视图互补——时间视图看一次动作在哪一站放行或截停，空间视图看同一时刻哪些环境实体围住中心 Agent、权责归谁管；切换剧本时自动高亮 `changeInScript` 发生变化的抽象实体。
 5. **4 剧本因果时间轴（`Observe → Decide → Act → Verdict`）**：与六站总线共用 `selectScript` 切换状态，逐事件展示配置变更、状态跃迁、Gate 确定性裁决、Agent 外部行为变化与双边隔离证据引用。
 6. **辅助安全探针与原始报文检视抽屉**：展示 `securityProbes` 并支持按剧本/单事件/全量检视原始 JSON。
-7. **9 个核心资源（CRD）职责与诚实边界表**：严格对齐仓库根 `README.md` 现文（含双阶段 `spec.suspended` 急停与 `ResourceBinding.status.bound` 强校验边界），未实现项原样标注。
+7. **8 个核心资源（CRD）职责与诚实边界表**：严格对齐仓库根 `README.md` 现文（含双阶段 `spec.suspended` 急停、`ResourceBinding.status.bound` 强校验及 `PathRun.spec.dedupeKey` B1-lite 去重与竞态/单活跃边界），未实现项原样标注。
 
 ## 本地构建与预览
 

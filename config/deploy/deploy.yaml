@@ -45,7 +45,6 @@ rules:
       - agentdefinitions
       - goldenpaths
       - pathruns
-      - triggers
       - toolgrants
       - tooladapters
       - approvals
