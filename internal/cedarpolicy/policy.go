@@ -16,8 +16,16 @@ import (
 var policyText string
 
 // BaselineMaxFilesChanged is the immutable platform baseline limit enforced by
-// permit-apply in policy.cedar. A unit test asserts this matches policy.cedar.
+// permit-apply and permit-propose in policy.cedar. A unit test asserts this
+// matches policy.cedar.
 const BaselineMaxFilesChanged int64 = 10
+
+const (
+	ActionApply         = "apply"
+	ActionPropose       = "propose"
+	BaselinePermitCount = 2
+	BaselineForbidCount = 1
+)
 
 type Decision string
 
@@ -38,6 +46,7 @@ type MatchedPolicy struct {
 
 type Input struct {
 	Principal        string // e.g. project-prod/agent (required)
+	Action           string // apply (default) | propose
 	Resource         string // e.g. app-config (required)
 	ResourceKind     string // e.g. ResourceBinding | GitRepository (required)
 	Environment      string
@@ -186,6 +195,14 @@ func (e *Evaluator) Evaluate(in Input) (Result, error) {
 	if strings.TrimSpace(in.ResourceKind) == "" {
 		return Result{}, fmt.Errorf("cedarpolicy: ResourceKind is required")
 	}
+	action := strings.TrimSpace(in.Action)
+	if action == "" {
+		action = ActionApply
+	}
+	if action != ActionApply && action != ActionPropose {
+		return Result{}, fmt.Errorf("cedarpolicy: unsupported action %q", action)
+	}
+	in.Action = action
 
 	start := time.Now()
 	finish := func(res Result) Result {
@@ -338,9 +355,13 @@ func (e *Evaluator) evalAllPaths(in Input, paths []string, secrets, approved, co
 }
 
 func buildRequest(in Input, normPath string, secrets, approved, complete bool, filesChanged int) cedar.Request {
+	action := in.Action
+	if action == "" {
+		action = ActionApply
+	}
 	return cedar.Request{
 		Principal: cedar.NewEntityUID("Agent", cedar.String(in.Principal)),
-		Action:    cedar.NewEntityUID("Action", "apply"),
+		Action:    cedar.NewEntityUID("Action", cedar.String(action)),
 		Resource:  cedar.NewEntityUID(cedar.EntityType(in.ResourceKind), cedar.String(in.Resource)),
 		Context: cedar.NewRecord(cedar.RecordMap{
 			"environment":      cedar.String(in.Environment),

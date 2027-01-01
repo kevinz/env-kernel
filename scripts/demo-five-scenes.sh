@@ -179,6 +179,7 @@ spec:
   agentRef: {kind: AgentDefinition, name: sre-agent}
   targetRef: {kind: ResourceBinding, name: payment-config}
   dedupeKey: "demo:$name"
+  inputs: {incidentID: "INC-$name"}
 EOF
 }
 
@@ -648,6 +649,10 @@ assert_evidence() {
   digest="$(k -n "$NS" get evidencebundle "$ev" -o 'jsonpath={.status.digest}' 2>/dev/null || true)"
   info "EvidenceBundle/$ev sealed=$sealed digest=$digest"
   if [ "$sealed" != true ] || [ -z "$digest" ]; then err "evidence not sealed"; return 1; fi
+  if ! evidence_grep "$1" '"readResults"' >/dev/null; then
+    err "evidence missing readResults metadata"
+    return 1
+  fi
 }
 
 evidence_grep() { # <pathrun> <pattern>

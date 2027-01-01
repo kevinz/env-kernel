@@ -8,9 +8,70 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"envkernel.io/kernel/pkg/contract"
 )
+
+const (
+	maxReadParamKeys       = 8
+	maxReadParamValueBytes = 128
+)
+
+func sanitizeReadParamToken(raw string, maxBytes int) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c < 0x20 || c == 0x7f || c == '<' || c == '>':
+			continue
+		default:
+			b.WriteByte(c)
+		}
+	}
+	s := strings.TrimSpace(b.String())
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// formatSanitizedReadParams renders allowlisted ReadTool parameters purely as
+// bounded, sanitized query metadata. Params are NEVER used to construct or
+// select filesystem paths.
+func formatSanitizedReadParams(params map[string]string) (string, string) {
+	if len(params) == 0 {
+		return "", ""
+	}
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var dataLines []string
+	var sumParts []string
+	for _, k := range keys {
+		if len(dataLines) >= maxReadParamKeys {
+			break
+		}
+		sk := sanitizeReadParamToken(k, 64)
+		sv := sanitizeReadParamToken(params[k], maxReadParamValueBytes)
+		if sk == "" || sv == "" {
+			continue
+		}
+		dataLines = append(dataLines, fmt.Sprintf("%s=%s", sk, sv))
+		sumParts = append(sumParts, fmt.Sprintf("%s=%s", sk, sv))
+	}
+	if len(dataLines) == 0 {
+		return "", ""
+	}
+	return "--- query params ---\n" + strings.Join(dataLines, "\n") + "\n\n", " params=[" + strings.Join(sumParts, ",") + "]"
+}
 
 var _ contract.ReadToolAdapter = Activities{}
 
@@ -179,6 +240,10 @@ func (Activities) Read(_ context.Context, in contract.Input, step contract.StepS
 	sort.Slice(entries, func(i, j int) bool { return entries[i].rel < entries[j].rel })
 
 	var b strings.Builder
+	paramHeader, paramSummary := formatSanitizedReadParams(in.Params)
+	if paramHeader != "" {
+		b.WriteString(paramHeader)
+	}
 	relPaths := make([]string, 0, len(entries))
 	for i, e := range entries {
 		data, err := os.ReadFile(e.path)
@@ -197,7 +262,7 @@ func (Activities) Read(_ context.Context, in contract.Input, step contract.StepS
 	}
 	payload := b.String()
 	return contract.ReadResult{
-		Summary:   fmt.Sprintf("read %s group (%d files, %d bytes): %s", groupLabel, len(relPaths), len(payload), strings.Join(relPaths, ", ")),
+		Summary:   fmt.Sprintf("read %s group (%d files, %d bytes): %s%s", groupLabel, len(relPaths), len(payload), strings.Join(relPaths, ", "), paramSummary),
 		Data:      payload,
 		Digest:    contract.BytesDigest([]byte(payload)),
 		SourceURI: fmt.Sprintf("file://%s/%s", filepath.Base(absRoot), groupLabel),

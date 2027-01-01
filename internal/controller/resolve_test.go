@@ -791,3 +791,143 @@ func TestCredentialSpecPropagatedAndSubmitterOverridesScrubbed(t *testing.T) {
 		}
 	}
 }
+
+func TestShippedDemoManifestsUseReadToolAndSyncAdapter(t *testing.T) {
+	loadObjs := func(path string) []client.Object {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		var out []client.Object
+		dec := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+		for {
+			var obj map[string]any
+			if err := dec.Decode(&obj); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				t.Fatalf("decode %s: %v", path, err)
+			}
+			if len(obj) == 0 {
+				continue
+			}
+			docBytes, err := json.Marshal(obj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var meta metav1.TypeMeta
+			if err := yaml.Unmarshal(docBytes, &meta); err != nil {
+				t.Fatal(err)
+			}
+			if meta.APIVersion != v1alpha1.GroupVersion.String() {
+				continue
+			}
+			var kobj client.Object
+			switch meta.Kind {
+			case "GoldenPath":
+				kobj = &v1alpha1.GoldenPath{}
+			case "AgentDefinition":
+				kobj = &v1alpha1.AgentDefinition{}
+			case "ResourceBinding":
+				kobj = &v1alpha1.ResourceBinding{}
+			case "ToolAdapter":
+				kobj = &v1alpha1.ToolAdapter{}
+			case "ToolGrant":
+				kobj = &v1alpha1.ToolGrant{}
+			default:
+				continue
+			}
+			if err := yaml.Unmarshal(docBytes, kobj); err != nil {
+				t.Fatalf("unmarshal %s: %v", meta.Kind, err)
+			}
+			out = append(out, kobj)
+		}
+		return out
+	}
+
+	samplePath := filepath.Join("..", "..", "config", "samples", "payment-prod.yaml")
+	adapterPath := filepath.Join("..", "..", "examples", "env-kernel-sre", "manifests", "tooladapter.yaml")
+	sampleObjs := loadObjs(samplePath)
+	sreAdapterObjs := loadObjs(adapterPath)
+	if len(sreAdapterObjs) != 1 {
+		t.Fatalf("expected 1 ToolAdapter in %s, got %d", adapterPath, len(sreAdapterObjs))
+	}
+	sreAdapter := sreAdapterObjs[0].(*v1alpha1.ToolAdapter)
+
+	scheme := newTestScheme(t)
+	c := newMemClient(scheme)
+	var sampleAdapter *v1alpha1.ToolAdapter
+	var rollbackGP, diagGP *v1alpha1.GoldenPath
+	for _, obj := range sampleObjs {
+		if rb, ok := obj.(*v1alpha1.ResourceBinding); ok {
+			rb.Status.Bound = true
+		}
+		switch v := obj.(type) {
+		case *v1alpha1.ToolAdapter:
+			sampleAdapter = v
+		case *v1alpha1.GoldenPath:
+			if v.Name == "config-rollback" {
+				rollbackGP = v
+			} else if v.Name == "config-diagnose" {
+				diagGP = v
+			}
+		}
+		if err := c.Create(context.Background(), obj); err != nil {
+			t.Fatalf("create %s: %v", obj.GetName(), err)
+		}
+	}
+	if sampleAdapter == nil || rollbackGP == nil || diagGP == nil {
+		t.Fatalf("missing expected sample objects: adapter=%v rollback=%v diagnose=%v", sampleAdapter != nil, rollbackGP != nil, diagGP != nil)
+	}
+	for _, a := range []*v1alpha1.ToolAdapter{sampleAdapter, sreAdapter} {
+		if a.Spec.Read == nil || !a.Spec.Read.Supported || a.Spec.Read.Activity != "Read" {
+			t.Fatalf("ToolAdapter %s missing spec.read.supported=true: %+v", a.Name, a.Spec.Read)
+		}
+		if a.Spec.Config["readRoot"] != "/data/payment-config" || a.Spec.Config["readGroup"] != "config" {
+			t.Fatalf("ToolAdapter %s readRoot/readGroup mismatch: %+v", a.Name, a.Spec.Config)
+		}
+	}
+	for _, gp := range []*v1alpha1.GoldenPath{rollbackGP, diagGP} {
+		if len(gp.Spec.Steps) == 0 || gp.Spec.Steps[0].Type != v1alpha1.StepReadTool {
+			t.Fatalf("GoldenPath %s must start with ReadTool step: %+v", gp.Name, gp.Spec.Steps)
+		}
+		if len(gp.Spec.AllowedInputs) != 1 || gp.Spec.AllowedInputs[0] != "incidentID" {
+			t.Fatalf("GoldenPath %s must declare allowedInputs=[incidentID]: %+v", gp.Name, gp.Spec.AllowedInputs)
+		}
+	}
+
+	// Reconcile config-diagnose (prod+High ReadOnlyPath) to Succeeded via mockDriver.
+	run := &v1alpha1.PathRun{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "diag-demo", Namespace: "payment-prod", UID: "uid-diag-demo",
+			Annotations: map[string]string{submittedByAnnotation: "alice"},
+		},
+		Spec: v1alpha1.PathRunSpec{
+			GoldenPathRef: v1alpha1.ResourceRef{Kind: "GoldenPath", Name: "config-diagnose"},
+			AgentRef:      v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
+			TargetRef:     v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
+			DedupeKey:     "demo:diagnose",
+			Inputs:        map[string]string{"incidentID": "INC-2027-0001"},
+		},
+	}
+	if err := c.Create(context.Background(), run); err != nil {
+		t.Fatal(err)
+	}
+	r := &PathRunReconciler{Client: c, Scheme: scheme}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "diag-demo"}}
+	for i := 0; i < 3; i++ {
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatalf("reconcile %d: %v", i, err)
+		}
+	}
+	var got v1alpha1.PathRun
+	if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != v1alpha1.PathRunSucceeded || got.Status.ApprovalRef != nil {
+		t.Fatalf("expected config-diagnose Succeeded without Approval, got %+v", got.Status)
+	}
+	if len(got.Status.Pinned.ReadToolGrants) != 1 || !strings.Contains(got.Status.Pinned.ReadToolGrants[0], "git-config-rollback-payment-config-read") {
+		t.Fatalf("expected read grant pinned, got %+v", got.Status.Pinned.ReadToolGrants)
+	}
+}

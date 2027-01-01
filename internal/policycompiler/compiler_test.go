@@ -479,19 +479,27 @@ func TestMonotonicityProperty1000(t *testing.T) {
 		if err != nil {
 			t.Fatalf("trial %d compile failed unexpectedly: %v (cond=%+v)", i, err, cond)
 		}
-		// AST check: exactly 1 permit statement in compiled PolicySet.
+		// AST check: exact 2 baseline permits (permit-apply, permit-propose).
 		ps, err := cedar.NewPolicySetFromBytes("prop", []byte(compiled.CedarText))
 		if err != nil {
 			t.Fatalf("trial %d parse failed: %v", i, err)
 		}
+		idKey, err := cedar.NewAnnotationKey("id")
+		if err != nil {
+			t.Fatalf("trial %d annotation key failed: %v", i, err)
+		}
+		permitIDs := map[string]struct{}{}
 		permits := 0
 		for _, p := range ps.All() {
 			if p.Effect() == cedar.Permit {
 				permits++
+				permitIDs[string(p.Annotations()[idKey])] = struct{}{}
 			}
 		}
-		if permits != 1 {
-			t.Fatalf("trial %d violated permit==1 invariant: got %d", i, permits)
+		_, hasApply := permitIDs["permit-apply"]
+		_, hasPropose := permitIDs["permit-propose"]
+		if permits != cedarpolicy.BaselinePermitCount || len(permitIDs) != cedarpolicy.BaselinePermitCount || !hasApply || !hasPropose {
+			t.Fatalf("trial %d violated baseline permit invariant: got %d (%v)", i, permits, permitIDs)
 		}
 
 		ev, err := cedarpolicy.NewEvaluator(fmt.Sprintf("prop-%d", i), compiled.CedarText)
@@ -499,39 +507,43 @@ func TestMonotonicityProperty1000(t *testing.T) {
 			t.Fatalf("trial %d evaluator failed: %v", i, err)
 		}
 
-		// Evaluate against identical effective environment & risk on both baseline and compiled.
+		// Evaluate against identical effective environment & risk on both baseline and compiled
+		// for both apply (write) and propose (read-only) actions.
 		numPaths := 1 + rng.Intn(4)
 		paths := make([]string, numPaths)
 		for j := 0; j < numPaths; j++ {
 			paths[j] = safePaths[rng.Intn(len(safePaths))]
 		}
-		req := cedarpolicy.Input{
-			Principal:        compiled.Principal,
-			Resource:         compiled.Resource,
-			ResourceKind:     compiled.ResourceKind,
-			Environment:      compiled.EffectiveEnvironment,
-			Risk:             string(compiled.EffectiveRisk),
-			Approved:         rng.Intn(2) == 0,
-			ProposalComplete: rng.Intn(2) == 0,
-			FilesChanged:     1 + rng.Intn(15),
-			ChangedPaths:     paths,
-		}
-		baseRes, err := cedarpolicy.Evaluate(req)
-		if err != nil {
-			t.Fatalf("trial %d baseline eval error: %v", i, err)
-		}
-		compRes, err := ev.Evaluate(req)
-		if err != nil {
-			t.Fatalf("trial %d compiled eval error: %v", i, err)
-		}
-		// Monotonicity invariants:
-		// 1. If baseline != Allow, compiled must NEVER be Allow.
-		if baseRes.Decision != cedarpolicy.Allow && compRes.Decision == cedarpolicy.Allow {
-			t.Fatalf("trial %d RELAXATION: baseline=%s compiled=Allow req=%+v cond=%+v", i, baseRes.Decision, req, cond)
-		}
-		// 2. If baseline == Deny, compiled MUST remain Deny.
-		if baseRes.Decision == cedarpolicy.Deny && compRes.Decision != cedarpolicy.Deny {
-			t.Fatalf("trial %d RELAXATION: baseline=Deny compiled=%s req=%+v cond=%+v", i, compRes.Decision, req, cond)
+		for _, act := range []string{cedarpolicy.ActionApply, cedarpolicy.ActionPropose} {
+			req := cedarpolicy.Input{
+				Principal:        compiled.Principal,
+				Action:           act,
+				Resource:         compiled.Resource,
+				ResourceKind:     compiled.ResourceKind,
+				Environment:      compiled.EffectiveEnvironment,
+				Risk:             string(compiled.EffectiveRisk),
+				Approved:         rng.Intn(2) == 0,
+				ProposalComplete: rng.Intn(2) == 0,
+				FilesChanged:     1 + rng.Intn(15),
+				ChangedPaths:     paths,
+			}
+			baseRes, err := cedarpolicy.Evaluate(req)
+			if err != nil {
+				t.Fatalf("trial %d (%s) baseline eval error: %v", i, act, err)
+			}
+			compRes, err := ev.Evaluate(req)
+			if err != nil {
+				t.Fatalf("trial %d (%s) compiled eval error: %v", i, act, err)
+			}
+			// Monotonicity invariants:
+			// 1. If baseline != Allow, compiled must NEVER be Allow.
+			if baseRes.Decision != cedarpolicy.Allow && compRes.Decision == cedarpolicy.Allow {
+				t.Fatalf("trial %d (%s) RELAXATION: baseline=%s compiled=Allow req=%+v cond=%+v", i, act, baseRes.Decision, req, cond)
+			}
+			// 2. If baseline == Deny, compiled MUST remain Deny.
+			if baseRes.Decision == cedarpolicy.Deny && compRes.Decision != cedarpolicy.Deny {
+				t.Fatalf("trial %d (%s) RELAXATION: baseline=Deny compiled=%s req=%+v cond=%+v", i, act, compRes.Decision, req, cond)
+			}
 		}
 	}
 	t.Logf("TestMonotonicityProperty1000 PASS (seed=%d, trials=%d, 0 relaxations)", seed, trials)
@@ -779,4 +791,166 @@ func TestResourceBindingFormInvalidOrMissingFailsClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReadOnlyPathMutualExclusionAndOwnershipForms(t *testing.T) {
+	forms := []struct {
+		name string
+		form v1alpha1.OwnershipForm
+		prov *v1alpha1.ResourceRef
+		ext  string
+	}{
+		{"prod+High Bound", v1alpha1.OwnershipBound, nil, ""},
+		{"prod+High SharedProvider", v1alpha1.OwnershipSharedProvider, &v1alpha1.ResourceRef{Kind: "ServiceBinding", Name: "risk-svc"}, ""},
+		{"prod+High ExternalUnowned", v1alpha1.OwnershipExternalUnowned, nil, "ext:gw-1"},
+	}
+	for _, tc := range forms {
+		t.Run(tc.name, func(t *testing.T) {
+			in := sampleCompileInput()
+			in.ReadOnly = true
+			in.ToolAdapter = nil
+			in.ToolGrant = nil
+			in.ResourceBinding.Spec.Form = tc.form
+			in.ResourceBinding.Spec.ProviderRef = tc.prov
+			in.ResourceBinding.Spec.ExternalID = tc.ext
+			in.ReadToolGrants = []*v1alpha1.ToolGrant{{
+				ObjectMeta: metav1.ObjectMeta{Name: "read-grant", Namespace: in.Namespace, Generation: 2},
+				Spec: v1alpha1.ToolGrantSpec{
+					SubjectRef: v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
+					Tool:       "read-tool",
+					TargetRef:  v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
+					Actions:    []string{"read"},
+					MaxRisk:    v1alpha1.RiskHigh,
+				},
+			}}
+
+			compiled, err := Compile(in)
+			if err != nil {
+				t.Fatalf("Compile(ReadOnly) failed: %v", err)
+			}
+			// propose -> Allow without approval.
+			propReq := cedarInputFor(in)
+			propReq.Action = cedarpolicy.ActionPropose
+			propReq.Approved = false
+			propRes, err := cedarpolicy.EvaluateCompiled(compiled.Digest, compiled.CedarText, propReq)
+			if err != nil || propRes.Decision != cedarpolicy.Allow {
+				t.Fatalf("expected Allow for ReadOnly propose, got %+v err=%v", propRes, err)
+			}
+			// apply -> hard Deny even when approved=true.
+			applyReq := propReq
+			applyReq.Action = cedarpolicy.ActionApply
+			applyReq.Approved = true
+			applyRes, err := cedarpolicy.EvaluateCompiled(compiled.Digest, compiled.CedarText, applyReq)
+			if err != nil || applyRes.Decision != cedarpolicy.Deny {
+				t.Fatalf("expected Deny for apply on ReadOnly policy, got %+v err=%v", applyRes, err)
+			}
+			if !strings.Contains(strings.Join(applyRes.Reasons, "; "), "compiled:forbid-apply-on-readonly-path") {
+				t.Fatalf("expected mutual exclusion forbid reason, got %v", applyRes.Reasons)
+			}
+		})
+	}
+
+	t.Run("WritePath forbids propose and keeps apply RequireApproval", func(t *testing.T) {
+		in := sampleCompileInput()
+		compiled, err := Compile(in)
+		if err != nil {
+			t.Fatalf("Compile(WritePath) failed: %v", err)
+		}
+		propReq := cedarInputFor(in)
+		propReq.Action = cedarpolicy.ActionPropose
+		propReq.Approved = false
+		propRes, err := cedarpolicy.EvaluateCompiled(compiled.Digest, compiled.CedarText, propReq)
+		if err != nil || propRes.Decision != cedarpolicy.Deny {
+			t.Fatalf("expected Deny for propose on WritePath, got %+v err=%v", propRes, err)
+		}
+		if !strings.Contains(strings.Join(propRes.Reasons, "; "), "compiled:forbid-propose-on-write-path") {
+			t.Fatalf("expected write-path mutual exclusion reason, got %v", propRes.Reasons)
+		}
+		applyReq := propReq
+		applyReq.Action = cedarpolicy.ActionApply
+		applyRes, err := cedarpolicy.EvaluateCompiled(compiled.Digest, compiled.CedarText, applyReq)
+		if err != nil || applyRes.Decision != cedarpolicy.RequireApproval {
+			t.Fatalf("expected RequireApproval for WritePath apply, got %+v err=%v", applyRes, err)
+		}
+	})
+}
+
+func TestReadToolGrantConditionsFieldByField(t *testing.T) {
+	makeReadGrant := func(actions []string, cond *v1alpha1.ToolGrantConditions) *v1alpha1.ToolGrant {
+		return &v1alpha1.ToolGrant{
+			ObjectMeta: metav1.ObjectMeta{Name: "rg-cond", Namespace: "payment-prod", Generation: 1},
+			Spec: v1alpha1.ToolGrantSpec{
+				SubjectRef: v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
+				Tool:       "git-config-rollback",
+				TargetRef:  v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
+				Actions:    actions,
+				MaxRisk:    v1alpha1.RiskHigh,
+				Conditions: cond,
+			},
+		}
+	}
+	baseRead := func(g *v1alpha1.ToolGrant) CompileInput {
+		in := sampleCompileInput()
+		in.ReadOnly = true
+		in.ToolAdapter = nil
+		in.ToolGrant = nil
+		in.ReadToolGrants = []*v1alpha1.ToolGrant{g}
+		return in
+	}
+
+	t.Run("environments match compiles rule and records provenance", func(t *testing.T) {
+		in := baseRead(makeReadGrant([]string{"read"}, &v1alpha1.ToolGrantConditions{Environments: []string{"prod"}}))
+		compiled, err := Compile(in)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(compiled.CedarText, "read-grant:rg-cond:environments") {
+			t.Fatalf("expected compiled read-grant environments forbid, got:\n%s", compiled.CedarText)
+		}
+		if len(compiled.Sources.ReadToolGrants) != 1 ||
+			compiled.Sources.ReadToolGrants[0].Conditions == nil ||
+			len(compiled.Sources.ReadToolGrants[0].Conditions.Environments) != 1 ||
+			compiled.Sources.ReadToolGrants[0].Conditions.Environments[0] != "prod" {
+			t.Fatalf("unexpected ReadToolGrants provenance: %+v", compiled.Sources.ReadToolGrants)
+		}
+	})
+
+	errCases := []struct {
+		name       string
+		actions    []string
+		cond       *v1alpha1.ToolGrantConditions
+		wantReason string
+	}{
+		{"environments mismatch", []string{"read"}, &v1alpha1.ToolGrantConditions{Environments: []string{"staging"}}, ReasonReadGrantEnvironmentDenied},
+		{"requireApproval true", []string{"read"}, &v1alpha1.ToolGrantConditions{RequireApproval: boolPtr(true)}, ReasonReadGrantConditionUnsupported},
+		{"requireApproval false", []string{"read"}, &v1alpha1.ToolGrantConditions{RequireApproval: boolPtr(false)}, ReasonRelaxationRejected},
+		{"maxFilesChanged 3", []string{"read"}, &v1alpha1.ToolGrantConditions{MaxFilesChanged: int64Ptr(3)}, ReasonReadGrantConditionUnsupported},
+		{"maxFilesChanged 50", []string{"read"}, &v1alpha1.ToolGrantConditions{MaxFilesChanged: int64Ptr(50)}, ReasonRelaxationRejected},
+		{"forbidPaths", []string{"read"}, &v1alpha1.ToolGrantConditions{ForbidPaths: []string{"config/critical/"}}, ReasonReadGrantConditionUnsupported},
+		{"allowedPaths safe", []string{"read"}, &v1alpha1.ToolGrantConditions{AllowedPaths: []string{"config/"}}, ReasonReadGrantConditionUnsupported},
+		{"allowedPaths secrets", []string{"read"}, &v1alpha1.ToolGrantConditions{AllowedPaths: []string{"secrets/"}}, ReasonRelaxationRejected},
+		{"shared read+apply with maxFilesChanged", []string{"read", "apply"}, &v1alpha1.ToolGrantConditions{MaxFilesChanged: int64Ptr(3)}, ReasonReadGrantConditionUnsupported},
+		{"shared read+apply with forbidPaths", []string{"read", "apply"}, &v1alpha1.ToolGrantConditions{ForbidPaths: []string{"config/critical/"}}, ReasonReadGrantConditionUnsupported},
+	}
+	for _, tc := range errCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Compile(baseRead(makeReadGrant(tc.actions, tc.cond)))
+			var ce *CompileError
+			if !errors.As(err, &ce) || ce.Reason != tc.wantReason {
+				t.Fatalf("got err=%v, want %s", err, tc.wantReason)
+			}
+		})
+	}
+
+	t.Run("shared read+apply grant with nil or matching environments succeeds", func(t *testing.T) {
+		for _, cond := range []*v1alpha1.ToolGrantConditions{nil, {Environments: []string{"prod"}}} {
+			shared := makeReadGrant([]string{"read", "apply"}, cond)
+			in := sampleCompileInput()
+			in.ToolGrant = shared
+			in.ReadToolGrants = []*v1alpha1.ToolGrant{shared}
+			if _, err := Compile(in); err != nil {
+				t.Fatalf("shared grant cond=%+v failed: %v", cond, err)
+			}
+		}
+	})
 }

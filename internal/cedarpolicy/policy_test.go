@@ -410,3 +410,65 @@ func TestEvaluatorCacheHitEvictionAndTamperFailClosed(t *testing.T) {
 		t.Fatalf("expected bounded cache size 2, got %d", cache.Len())
 	}
 }
+
+func TestProposeActionSemanticsAndIsolation(t *testing.T) {
+	// 1. Read-only propose on prod+High is Allowed without human approval.
+	propIn := baseInput()
+	propIn.Action = ActionPropose
+	propIn.Approved = false
+	r, err := Evaluate(propIn)
+	if err != nil {
+		t.Fatalf("propose eval failed: %v", err)
+	}
+	if r.Decision != Allow {
+		t.Fatalf("expected Allow for prod+High propose, got %s (%v)", r.Decision, r.Reasons)
+	}
+	if !strings.Contains(strings.Join(r.Reasons, "; "), "permit-propose") {
+		t.Fatalf("expected permit-propose diagnostic reason, got %v", r.Reasons)
+	}
+
+	// 2. Write apply on prod+High still requires approval.
+	applyIn := baseInput()
+	applyIn.Action = ActionApply
+	applyIn.Approved = false
+	rApply, err := Evaluate(applyIn)
+	if err != nil {
+		t.Fatalf("apply eval failed: %v", err)
+	}
+	if rApply.Decision != RequireApproval {
+		t.Fatalf("expected RequireApproval for prod+High apply, got %s (%v)", rApply.Decision, rApply.Reasons)
+	}
+
+	// 3. secrets/** stays hard Deny for propose.
+	secIn := baseInput()
+	secIn.Action = ActionPropose
+	secIn.ChangedPaths = []string{"secrets/api-key.yaml"}
+	rSec, err := Evaluate(secIn)
+	if err != nil {
+		t.Fatalf("propose secrets eval failed: %v", err)
+	}
+	if rSec.Decision != Deny || !strings.Contains(strings.Join(rSec.Reasons, "; "), "forbid-secrets") {
+		t.Fatalf("expected Deny/forbid-secrets for propose on secrets, got %s (%v)", rSec.Decision, rSec.Reasons)
+	}
+
+	// 4. Incomplete or oversized proposal still yields RejectWithFeedback for propose.
+	incIn := baseInput()
+	incIn.Action = ActionPropose
+	incIn.ProposalComplete = false
+	if rInc, err := Evaluate(incIn); err != nil || rInc.Decision != RejectWithFeedback {
+		t.Fatalf("expected RejectWithFeedback for incomplete propose, got %+v err=%v", rInc, err)
+	}
+	bigIn := baseInput()
+	bigIn.Action = ActionPropose
+	bigIn.FilesChanged = 11
+	if rBig, err := Evaluate(bigIn); err != nil || rBig.Decision != RejectWithFeedback {
+		t.Fatalf("expected RejectWithFeedback for >10 files propose, got %+v err=%v", rBig, err)
+	}
+
+	// 5. Unsupported action fails closed with error.
+	badIn := baseInput()
+	badIn.Action = "delete"
+	if _, err := Evaluate(badIn); err == nil {
+		t.Fatal("expected error for unsupported Cedar action")
+	}
+}

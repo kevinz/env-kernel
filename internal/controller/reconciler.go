@@ -359,8 +359,16 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 	if risk == "" {
 		risk = string(path.Spec.Risk)
 	}
+	evalAction := cedarpolicy.ActionPropose
+	for _, s := range path.Spec.Steps {
+		if s.Type == v1alpha1.StepTool {
+			evalAction = cedarpolicy.ActionApply
+			break
+		}
+	}
 	evalIn := cedarpolicy.Input{
 		Principal:        principal,
+		Action:           evalAction,
 		Resource:         resource,
 		ResourceKind:     resourceKind,
 		Risk:             risk,

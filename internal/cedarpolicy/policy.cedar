@@ -6,7 +6,7 @@
 @reason("proposal touches secrets/**")
 forbid (
     principal,
-    action == Action::"apply",
+    action in [Action::"apply", Action::"propose"],
     resource
 ) when {
     context.touchesSecrets == true ||
@@ -36,4 +36,20 @@ permit (
         context.risk == "Medium" ||
         context.approved == true
     )
+};
+
+// Read-only proposal permit: allows diagnosis paths (no Tool step) on any
+// environment and risk tier when deterministic proposal and secrets checks
+// pass. Mutual-exclusion forbids emitted by policycompiler ensure this action
+// can never authorize a write-path apply.
+@id("permit-propose")
+@reason("read-only proposal permitted by baseline policy")
+permit (
+    principal,
+    action == Action::"propose",
+    resource
+) when {
+    context.touchesSecrets == false &&
+    context.proposalComplete == true &&
+    context.filesChanged <= 10
 };

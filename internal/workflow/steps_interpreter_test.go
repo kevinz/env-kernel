@@ -13,7 +13,11 @@ import (
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"envkernel.io/kernel/api/v1alpha1"
+	"envkernel.io/kernel/internal/cedarpolicy"
+	"envkernel.io/kernel/internal/policycompiler"
 	"envkernel.io/kernel/pkg/contract"
 )
 
@@ -429,5 +433,327 @@ func TestCompensateFourQuadrants(t *testing.T) {
 				t.Fatalf("got phase=%s compCalls=%d, want Failed wantCompCalled=%v", out.Phase, compCalls, tc.wantCompCalled)
 			}
 		})
+	}
+}
+
+func compileReadOnlyForWorkflow(t *testing.T, form v1alpha1.OwnershipForm, prov *v1alpha1.ResourceRef, extID string) policycompiler.CompiledPolicy {
+	t.Helper()
+	compiled, err := policycompiler.Compile(policycompiler.CompileInput{
+		Namespace:     "payment-prod",
+		ProjectLabel:  "payment",
+		Environment:   "prod",
+		NamespaceRisk: "high",
+		GoldenPath: &v1alpha1.GoldenPath{
+			ObjectMeta: metav1.ObjectMeta{Name: "config-diagnose", Namespace: "payment-prod", Generation: 1},
+			Spec:       v1alpha1.GoldenPathSpec{Risk: v1alpha1.RiskHigh, AllowedInputs: []string{"incidentID"}},
+		},
+		Agent: &v1alpha1.AgentDefinition{
+			ObjectMeta: metav1.ObjectMeta{Name: "sre-agent", Namespace: "payment-prod", Generation: 1},
+			Spec:       v1alpha1.AgentDefinitionSpec{ServiceAccount: "sre-agent", MaxRisk: v1alpha1.RiskHigh},
+		},
+		ResourceBinding: &v1alpha1.ResourceBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "payment-prod", Generation: 1},
+			Spec: v1alpha1.ResourceBindingSpec{
+				Form:        form,
+				TargetRef:   v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
+				ProviderRef: prov,
+				ExternalID:  extID,
+				Risk:        v1alpha1.RiskHigh,
+			},
+		},
+		ReadOnly: true,
+		ReadToolGrants: []*v1alpha1.ToolGrant{{
+			ObjectMeta: metav1.ObjectMeta{Name: "read-grant", Namespace: "payment-prod", Generation: 1},
+			Spec: v1alpha1.ToolGrantSpec{
+				SubjectRef: v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
+				Tool:       "sre-read",
+				TargetRef:  v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
+				Actions:    []string{"read"},
+				MaxRisk:    v1alpha1.RiskHigh,
+				Conditions: &v1alpha1.ToolGrantConditions{Environments: []string{"prod"}},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("compileReadOnlyForWorkflow(%s): %v", form, err)
+	}
+	return compiled
+}
+
+func TestReadOnlyPathProdHighAndOwnershipFormsWorkflow(t *testing.T) {
+	forms := []struct {
+		name string
+		form v1alpha1.OwnershipForm
+		prov *v1alpha1.ResourceRef
+		ext  string
+	}{
+		{"prod+High Bound", v1alpha1.OwnershipBound, nil, ""},
+		{"prod+High SharedProvider", v1alpha1.OwnershipSharedProvider, &v1alpha1.ResourceRef{Kind: "ServiceBinding", Name: "risk-svc"}, ""},
+		{"prod+High ExternalUnowned", v1alpha1.OwnershipExternalUnowned, nil, "ext:gw-1"},
+	}
+	for _, tc := range forms {
+		t.Run(tc.name, func(t *testing.T) {
+			compiled := compileReadOnlyForWorkflow(t, tc.form, tc.prov, tc.ext)
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestWorkflowEnvironment()
+			env.RegisterWorkflow(PathRunWorkflow)
+			act := &Activities{}
+			env.RegisterActivity(act.AgentProposal)
+			env.RegisterActivity(act.CedarEvaluate)
+			env.RegisterActivity(act.WriteEvidence)
+			readCalls, applyCalls := 0, 0
+			env.RegisterActivityWithOptions(func(_ context.Context, _ contract.Input, _ contract.StepSpec) (contract.ReadResult, error) {
+				readCalls++
+				data := "diag-snapshot"
+				return contract.ReadResult{Summary: "diag", Data: data, Digest: contract.BytesDigest([]byte(data))}, nil
+			}, activity.RegisterOptions{Name: contract.ActivityRead})
+			env.RegisterActivityWithOptions(func(_ context.Context, _ contract.Input, _ contract.Proposal) (contract.ApplyResult, error) {
+				applyCalls++
+				return contract.ApplyResult{Revision: "must-not-run"}, nil
+			}, activity.RegisterOptions{Name: contract.ActivityApply})
+
+			in := contract.Input{
+				PathRunID:            "wf-ro-" + string(tc.form),
+				EvidenceDir:          t.TempDir(),
+				Environment:          compiled.EffectiveEnvironment,
+				Risk:                 string(compiled.EffectiveRisk),
+				AgentProvider:        "mock",
+				Principal:            compiled.Principal,
+				Resource:             compiled.Resource,
+				ResourceKind:         compiled.ResourceKind,
+				CompiledPolicy:       compiled.CedarText,
+				LockedPolicyDigest:   compiled.Digest,
+				BaselinePolicyDigest: compiled.BaselineDigest,
+				PolicySources:        compiled.Sources,
+				ProposalTarget:       "config/payment.yaml",
+				ProposalContent:      "diagnosis: ok\n",
+				ProposalSummary:      "read-only diagnosis",
+				Steps: []contract.StepSpec{
+					{Name: "read-cfg", Type: contract.StepTypeReadTool, Ref: "sre-read", ToolGrant: "read-grant", AllowedInputs: []string{"incidentID"}},
+					{Name: "propose", Type: contract.StepTypeAgent},
+					{Name: "gate", Type: contract.StepTypeGate},
+				},
+			}
+			env.ExecuteWorkflow(PathRunWorkflow, in)
+			if err := env.GetWorkflowError(); err != nil {
+				t.Fatalf("workflow error: %v", err)
+			}
+			var out contract.Output
+			if err := env.GetWorkflowResult(&out); err != nil {
+				t.Fatal(err)
+			}
+			if out.Phase != "Succeeded" || readCalls != 1 || applyCalls != 0 {
+				t.Fatalf("got phase=%s read=%d apply=%d history=%v", out.Phase, readCalls, applyCalls, out.History)
+			}
+			if len(out.PolicyDecisions) != 1 || out.PolicyDecisions[0].Request.Action != contract.GateActionPropose {
+				t.Fatalf("expected single propose PolicyDecision, got %+v", out.PolicyDecisions)
+			}
+			// Offline replay reproduces Allow using recorded action.
+			rec := out.PolicyDecisions[0]
+			got, err := cedarpolicy.EvaluateCompiled(compiled.Digest, compiled.CedarText, cedarpolicy.Input{
+				Principal:        rec.Request.Principal,
+				Action:           rec.Request.Action,
+				Resource:         rec.Request.Resource,
+				ResourceKind:     rec.Request.ResourceKind,
+				Environment:      rec.Request.Environment,
+				Risk:             rec.Request.Risk,
+				Approved:         rec.Request.Approved,
+				ProposalComplete: rec.Request.ProposalComplete,
+				FilesChanged:     rec.Request.FilesChanged,
+				ChangedPaths:     rec.Request.ChangedPaths,
+			})
+			if err != nil || got.Decision != cedarpolicy.Allow {
+				t.Fatalf("offline replay failed: got %+v err=%v", got, err)
+			}
+		})
+	}
+
+	t.Run("secrets proposal on ReadOnlyPath still Denied", func(t *testing.T) {
+		compiled := compileReadOnlyForWorkflow(t, v1alpha1.OwnershipBound, nil, "")
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+		env.RegisterWorkflow(PathRunWorkflow)
+		act := &Activities{}
+		env.RegisterActivity(act.AgentProposal)
+		env.RegisterActivity(act.CedarEvaluate)
+		env.RegisterActivity(act.WriteEvidence)
+		applyCalls := 0
+		env.RegisterActivityWithOptions(func(_ context.Context, _ contract.Input, _ contract.Proposal) (contract.ApplyResult, error) {
+			applyCalls++
+			return contract.ApplyResult{}, nil
+		}, activity.RegisterOptions{Name: contract.ActivityApply})
+		in := contract.Input{
+			PathRunID:          "wf-ro-secrets",
+			EvidenceDir:        t.TempDir(),
+			Environment:        compiled.EffectiveEnvironment,
+			Risk:               string(compiled.EffectiveRisk),
+			AgentProvider:      "mock",
+			Principal:          compiled.Principal,
+			Resource:           compiled.Resource,
+			ResourceKind:       compiled.ResourceKind,
+			CompiledPolicy:     compiled.CedarText,
+			LockedPolicyDigest: compiled.Digest,
+			ProposalTarget:     "secrets/api-key.yaml",
+			ProposalFiles:      []string{"secrets/api-key.yaml"},
+			ProposalContent:    "secret: nope\n",
+			ProposalSummary:    "bad",
+			Steps: []contract.StepSpec{
+				{Name: "propose", Type: contract.StepTypeAgent},
+				{Name: "gate", Type: contract.StepTypeGate},
+			},
+		}
+		env.ExecuteWorkflow(PathRunWorkflow, in)
+		var out contract.Output
+		_ = env.GetWorkflowResult(&out)
+		if out.Phase != "Denied" || applyCalls != 0 {
+			t.Fatalf("expected Denied with apply=0, got phase=%s apply=%d", out.Phase, applyCalls)
+		}
+	})
+}
+
+func TestReadOnlyToApplyBypassNegatives(t *testing.T) {
+	t.Run("forged Tool step appended to ReadOnly compiled policy Denied", func(t *testing.T) {
+		compiled := compileReadOnlyForWorkflow(t, v1alpha1.OwnershipBound, nil, "")
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+		env.RegisterWorkflow(PathRunWorkflow)
+		act := &Activities{}
+		env.RegisterActivity(act.AgentProposal)
+		env.RegisterActivity(act.CedarEvaluate)
+		env.RegisterActivity(act.WriteEvidence)
+		applyCalls := 0
+		env.RegisterActivityWithOptions(func(_ context.Context, _ contract.Input, _ contract.Proposal) (contract.ApplyResult, error) {
+			applyCalls++
+			return contract.ApplyResult{}, nil
+		}, activity.RegisterOptions{Name: contract.ActivityApply})
+
+		in := contract.Input{
+			PathRunID:          "wf-bypass-forged-tool",
+			EvidenceDir:        t.TempDir(),
+			Environment:        compiled.EffectiveEnvironment,
+			Risk:               string(compiled.EffectiveRisk),
+			AgentProvider:      "mock",
+			Principal:          compiled.Principal,
+			Resource:           compiled.Resource,
+			ResourceKind:       compiled.ResourceKind,
+			CompiledPolicy:     compiled.CedarText,
+			LockedPolicyDigest: compiled.Digest,
+			ProposalTarget:     "config/payment.yaml",
+			ProposalContent:    "timeout_ms: 3000\n",
+			ProposalSummary:    "forged apply",
+			Steps: []contract.StepSpec{
+				{Name: "propose", Type: contract.StepTypeAgent},
+				{Name: "gate", Type: contract.StepTypeGate},
+				{Name: "apply", Type: contract.StepTypeTool, Ref: "evil-tool"},
+			},
+		}
+		env.ExecuteWorkflow(PathRunWorkflow, in)
+		var out contract.Output
+		_ = env.GetWorkflowResult(&out)
+		if out.Phase != "Denied" || applyCalls != 0 {
+			t.Fatalf("expected Denied apply=0, got phase=%s apply=%d history=%v", out.Phase, applyCalls, out.History)
+		}
+		if !strings.Contains(strings.Join(out.History, "\n"), "compiled:forbid-apply-on-readonly-path") {
+			t.Fatalf("expected mutual-exclusion forbid in history, got %v", out.History)
+		}
+	})
+
+	t.Run("forged Tool step before Gate Denied", func(t *testing.T) {
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+		env.RegisterWorkflow(PathRunWorkflow)
+		act := &Activities{}
+		env.RegisterActivity(act.AgentProposal)
+		env.RegisterActivity(act.CedarEvaluate)
+		env.RegisterActivity(act.WriteEvidence)
+		applyCalls := 0
+		env.RegisterActivityWithOptions(func(_ context.Context, _ contract.Input, _ contract.Proposal) (contract.ApplyResult, error) {
+			applyCalls++
+			return contract.ApplyResult{}, nil
+		}, activity.RegisterOptions{Name: contract.ActivityApply})
+
+		in := contract.Input{
+			PathRunID:       "wf-bypass-early-tool",
+			EvidenceDir:     t.TempDir(),
+			Environment:     "dev",
+			Risk:            "Low",
+			AgentProvider:   "mock",
+			Principal:       "ns/agent",
+			Resource:        "cfg",
+			ResourceKind:    "GitRepository",
+			ProposalTarget:  "config/app.yaml",
+			ProposalContent: "k: v\n",
+			Steps: []contract.StepSpec{
+				{Name: "apply", Type: contract.StepTypeTool, Ref: "evil-tool"},
+				{Name: "propose", Type: contract.StepTypeAgent},
+				{Name: "gate", Type: contract.StepTypeGate},
+			},
+		}
+		env.ExecuteWorkflow(PathRunWorkflow, in)
+		var out contract.Output
+		_ = env.GetWorkflowResult(&out)
+		if out.Phase != "Denied" || applyCalls != 0 || !strings.Contains(strings.Join(out.History, "\n"), "without apply gate Allow") {
+			t.Fatalf("expected Denied without apply gate Allow, got phase=%s apply=%d history=%v", out.Phase, applyCalls, out.History)
+		}
+	})
+}
+
+func TestReadToolAllowedInputsFiltering(t *testing.T) {
+	if got := filterReadParams(map[string]string{"incidentID": "INC-1"}, nil); got != nil {
+		t.Fatalf("empty allowedInputs must return nil, got %+v", got)
+	}
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(PathRunWorkflow)
+	act := &Activities{}
+	env.RegisterActivity(act.AgentProposal)
+	env.RegisterActivity(act.CedarEvaluate)
+	env.RegisterActivity(act.WriteEvidence)
+
+	var gotParams map[string]string
+	env.RegisterActivityWithOptions(func(_ context.Context, in contract.Input, _ contract.StepSpec) (contract.ReadResult, error) {
+		gotParams = in.Params
+		data := "ok"
+		return contract.ReadResult{Summary: "ok", Data: data, Digest: contract.BytesDigest([]byte(data))}, nil
+	}, activity.RegisterOptions{Name: contract.ActivityRead})
+
+	in := contract.Input{
+		PathRunID:       "wf-read-params",
+		EvidenceDir:     t.TempDir(),
+		Environment:     "dev",
+		Risk:            "Low",
+		AgentProvider:   "mock",
+		Principal:       "ns/agent",
+		Resource:        "cfg",
+		ResourceKind:    "GitRepository",
+		ProposalTarget:  "config/app.yaml",
+		ProposalContent: "k: v\n",
+		Params: map[string]string{
+			"incidentID":      "INC-42",
+			"extra":           "dropped",
+			"readRoot":        "/etc",
+			"readGroup":       "secrets",
+			"readFiles":       "../outside",
+			"targetDir":       "/etc",
+			"verifyThreshold": "999",
+			"verify.x":        "1",
+		},
+		Steps: []contract.StepSpec{
+			{
+				Name:          "read-cfg",
+				Type:          contract.StepTypeReadTool,
+				Ref:           "sre-read",
+				AllowedInputs: []string{"incidentID", "readRoot", "targetDir", "verifyThreshold"},
+			},
+			{Name: "propose", Type: contract.StepTypeAgent},
+			{Name: "gate", Type: contract.StepTypeGate},
+		},
+	}
+	env.ExecuteWorkflow(PathRunWorkflow, in)
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	if len(gotParams) != 1 || gotParams["incidentID"] != "INC-42" {
+		t.Fatalf("expected only allowlisted incidentID=INC-42 at ReadTool, got %#v", gotParams)
 	}
 }

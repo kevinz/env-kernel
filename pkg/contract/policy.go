@@ -1,5 +1,14 @@
 package contract
 
+const (
+	// GateActionApply is the Cedar data-plane action evaluated for write paths
+	// containing a Tool step.
+	GateActionApply = "apply"
+	// GateActionPropose is the Cedar data-plane action evaluated for read-only
+	// paths without a Tool step.
+	GateActionPropose = "propose"
+)
+
 // PolicyProjectSource captures Project (Namespace) provenance for policy compilation.
 type PolicyProjectSource struct {
 	Namespace    string `json:"namespace"`
@@ -55,6 +64,7 @@ type PolicySources struct {
 	Agent                PolicyObjectSource  `json:"agent"`
 	ToolAdapter          *PolicyObjectSource `json:"toolAdapter,omitempty"`
 	ToolGrant            *PolicyGrantSource  `json:"toolGrant,omitempty"`
+	ReadToolGrants       []PolicyGrantSource `json:"readToolGrants,omitempty"`
 }
 
 // MatchedPolicy identifies a Cedar policy statement that contributed to a Gate decision.

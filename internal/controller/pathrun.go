@@ -61,6 +61,9 @@ var platformReservedInputKeys = []string{
 	"approvalExpiresAt",
 	"requestedBy",
 	"previewDigest",
+	"readRoot",
+	"readGroup",
+	"readFiles",
 }
 
 var platformReservedInputKeySet = func() map[string]struct{} {

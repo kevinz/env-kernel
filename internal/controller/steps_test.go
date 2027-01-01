@@ -7,9 +7,12 @@ import (
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"envkernel.io/kernel/api/v1alpha1"
+	"envkernel.io/kernel/internal/policycompiler"
 )
 
 func TestValidateGoldenPathStepsNegativeRules(t *testing.T) {
@@ -267,4 +270,120 @@ func TestReadToolAdapterAndGrantIsolation(t *testing.T) {
 			t.Fatalf("unexpected resolved Tool step: %+v", in.Steps[4])
 		}
 	})
+}
+
+func TestReadOnlyPathSucceedsOnProdHighAndOwnershipForms(t *testing.T) {
+	cases := []struct {
+		name string
+		form v1alpha1.OwnershipForm
+		prov *v1alpha1.ResourceRef
+		ext  string
+	}{
+		{"prod+High Bound", v1alpha1.OwnershipBound, nil, ""},
+		{"prod+High SharedProvider", v1alpha1.OwnershipSharedProvider, &v1alpha1.ResourceRef{Kind: "ServiceBinding", Name: "risk-svc"}, ""},
+		{"prod+High ExternalUnowned", v1alpha1.OwnershipExternalUnowned, nil, "ext:gw-1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newTestScheme(t)
+			objs := baseToolGrantTestObjects()
+			gp := objs[0].(*v1alpha1.GoldenPath)
+			gp.Spec.AllowedInputs = []string{"incidentID"}
+			gp.Spec.Steps = []v1alpha1.GoldenPathStep{
+				{Name: "read-cfg", Type: v1alpha1.StepReadTool, Ref: "sre-read"},
+				{Name: "propose", Type: v1alpha1.StepAgent},
+				{Name: "gate", Type: v1alpha1.StepGate},
+			}
+			rb := objs[2].(*v1alpha1.ResourceBinding)
+			rb.Spec.Form = tc.form
+			rb.Spec.ProviderRef = tc.prov
+			rb.Spec.ExternalID = tc.ext
+			rb.Spec.Risk = v1alpha1.RiskHigh
+			objs[1].(*v1alpha1.AgentDefinition).Spec.MaxRisk = v1alpha1.RiskHigh
+
+			readAdapter := &v1alpha1.ToolAdapter{
+				ObjectMeta: metav1.ObjectMeta{Name: "sre-read-adapter", Namespace: "payment-prod"},
+				Spec: v1alpha1.ToolAdapterSpec{
+					Tool:      "sre-read",
+					TaskQueue: "env-kernel-tools-read",
+					Risk:      v1alpha1.RiskLow,
+					Config:    map[string]string{"readRoot": "/data/payment-config", "readGroup": "config"},
+					Read:      &v1alpha1.CapabilityDeclaration{Supported: true, Activity: "Read"},
+				},
+			}
+			readGrant := &v1alpha1.ToolGrant{
+				ObjectMeta: metav1.ObjectMeta{Name: "grant-read", Namespace: "payment-prod", Generation: 1},
+				Spec: v1alpha1.ToolGrantSpec{
+					SubjectRef: v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
+					Tool:       "sre-read",
+					TargetRef:  v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
+					Actions:    []string{"read"},
+					MaxRisk:    v1alpha1.RiskHigh,
+					Conditions: &v1alpha1.ToolGrantConditions{Environments: []string{"prod"}},
+				},
+			}
+			spec := validSpec()
+			spec.Inputs = map[string]string{"incidentID": "INC-99"}
+			run := &v1alpha1.PathRun{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "run-ro", Namespace: "payment-prod", UID: "uid-ro",
+					Annotations: map[string]string{submittedByAnnotation: "alice"},
+				},
+				Spec: spec,
+			}
+			c := newMemClient(scheme, append(objs, readAdapter, readGrant, run)...)
+			r := &PathRunReconciler{Client: c, Scheme: scheme}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "run-ro"}}
+			for i := 0; i < 3; i++ {
+				if _, err := r.Reconcile(context.Background(), req); err != nil {
+					t.Fatalf("reconcile %d failed: %v", i, err)
+				}
+			}
+			var got v1alpha1.PathRun
+			if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Status.Phase != v1alpha1.PathRunSucceeded || got.Status.CurrentStep != "EvidenceSealed" {
+				t.Fatalf("expected Succeeded/EvidenceSealed, got %s/%s (%+v)", got.Status.Phase, got.Status.CurrentStep, got.Status.Conditions)
+			}
+			if got.Status.ApprovalRef != nil {
+				t.Fatalf("ReadOnlyPath must not create Approval, got %+v", got.Status.ApprovalRef)
+			}
+		})
+	}
+}
+
+func TestReadToolGrantConditionsFailClosedInController(t *testing.T) {
+	bTrue := true
+	max3 := int64(3)
+	cases := []struct {
+		name       string
+		cond       *v1alpha1.ToolGrantConditions
+		wantReason string
+	}{
+		{"environments mismatch", &v1alpha1.ToolGrantConditions{Environments: []string{"staging"}}, policycompiler.ReasonReadGrantEnvironmentDenied},
+		{"requireApproval true", &v1alpha1.ToolGrantConditions{RequireApproval: &bTrue}, policycompiler.ReasonReadGrantConditionUnsupported},
+		{"maxFilesChanged 3", &v1alpha1.ToolGrantConditions{MaxFilesChanged: &max3}, policycompiler.ReasonReadGrantConditionUnsupported},
+		{"forbidPaths", &v1alpha1.ToolGrantConditions{ForbidPaths: []string{"config/critical/"}}, policycompiler.ReasonReadGrantConditionUnsupported},
+		{"allowedPaths", &v1alpha1.ToolGrantConditions{AllowedPaths: []string{"config/"}}, policycompiler.ReasonReadGrantConditionUnsupported},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newTestScheme(t)
+			objs, run := readCapObjects(true, false, []string{"read"}, []string{"apply"})
+			for _, obj := range objs {
+				if g, ok := obj.(*v1alpha1.ToolGrant); ok && g.Name == "grant-read" {
+					g.Spec.Conditions = tc.cond
+				}
+			}
+			c := newMemClient(scheme, objs...)
+			assertReconcileFailsWithReason(t, &PathRunReconciler{Client: c, Scheme: scheme}, c, run,
+				"PolicyCompile", tc.wantReason)
+			var got v1alpha1.PathRun
+			_ = c.Get(context.Background(), types.NamespacedName{Namespace: run.Namespace, Name: run.Name}, &got)
+			if got.Status.WorkflowID != "" {
+				t.Fatalf("expected empty WorkflowID on read condition rejection, got %q", got.Status.WorkflowID)
+			}
+		})
+	}
 }

@@ -223,11 +223,11 @@ info "9 CRDs Established"
 "$KUBECTL" apply -f "$ROOT/config/rbac/rbac.yaml" >/dev/null
 "$KUBECTL" apply -f "$ROOT/config/admission/pathrun-policy.yaml" >/dev/null
 "$KUBECTL" apply -f "$ROOT/config/admission/approval-policy.yaml" >/dev/null
-# Samples: AgentDefinition + ResourceBinding + GoldenPath + ToolAdapter +
-# ToolGrant (not the demo PathRun, which is the last document).
-awk 'BEGIN{RS="\n---\n"} NR<=5{printf "%s", $0; if(NR<5) printf "\n---\n"}' \
+# Samples: all non-PathRun resources (AgentDefinition, ResourceBinding,
+# GoldenPath x2, ToolAdapter, ToolGrant x2 — skipping sample PathRuns).
+awk 'BEGIN{RS="\n---\n"; first=1} $0 !~ /"kind"[[:space:]]*:[[:space:]]*"PathRun"/{if(!first) printf "\n---\n"; printf "%s", $0; first=0}' \
   "$ROOT/config/samples/payment-prod.yaml" | "$KUBECTL" apply -f - >/dev/null
-info "Project payment-prod + AgentDefinition/GoldenPath/ResourceBinding/ToolAdapter/ToolGrant applied"
+info "Project payment-prod + AgentDefinition/GoldenPath(x2)/ResourceBinding/ToolAdapter/ToolGrant(x2) applied"
 # Built-in Bound target has no external Git/CMDB binder controller in the local
 # demo; patch status.bound=true + observedGeneration via platform identity while
 # controller/agent/approver remain strictly read-only on ResourceBinding.status.

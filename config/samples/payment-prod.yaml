@@ -68,7 +68,15 @@
       "revision": "main",
       "path": "policies/payment-prod.yaml"
     },
+    "allowedInputs": [
+      "incidentID"
+    ],
     "steps": [
+      {
+        "name": "read-config",
+        "type": "ReadTool",
+        "ref": "git-config-rollback"
+      },
       {
         "name": "propose",
         "type": "Agent"
@@ -100,6 +108,56 @@
 ---
 {
   "apiVersion": "envkernel.io/v1alpha1",
+  "kind": "GoldenPath",
+  "metadata": {
+    "name": "config-diagnose",
+    "namespace": "payment-prod",
+    "annotations": {
+      "envkernel.io/prompt-system": "You are an SRE diagnostic agent inside a governed read-only Golden Path. You only summarize findings and propose structured JSON; you never execute. Output JSON only.",
+      "envkernel.io/prompt-user": "Diagnose the payment-prod latency incident using only the read-only snapshot below. Return ONLY a JSON object with fields: {\"complete\":true,\"files\":[\"config/payment.yaml\"],\"target\":\"config/payment.yaml\",\"content\":\"<diagnostic summary>\",\"summary\":\"<one line>\"}",
+      "envkernel.io/mock-proposal-target": "config/payment.yaml",
+      "envkernel.io/mock-proposal-files": "config/payment.yaml",
+      "envkernel.io/mock-proposal-content": "diagnosis: read-only snapshot inspected; recommend reviewing config/payment.yaml\n",
+      "envkernel.io/mock-proposal-summary": "read-only diagnosis for payment-prod config"
+    }
+  },
+  "spec": {
+    "displayName": "Production config read-only diagnosis",
+    "owner": "payment-sre",
+    "risk": "High",
+    "definition": {
+      "repository": "git:envkernel-paths",
+      "revision": "main",
+      "path": "paths/config-diagnose.yaml"
+    },
+    "policyRef": {
+      "repository": "git:envkernel-policies",
+      "revision": "main",
+      "path": "policies/payment-prod.yaml"
+    },
+    "allowedInputs": [
+      "incidentID"
+    ],
+    "steps": [
+      {
+        "name": "read-config",
+        "type": "ReadTool",
+        "ref": "git-config-rollback"
+      },
+      {
+        "name": "propose",
+        "type": "Agent"
+      },
+      {
+        "name": "gate",
+        "type": "Gate"
+      }
+    ]
+  }
+}
+---
+{
+  "apiVersion": "envkernel.io/v1alpha1",
   "kind": "ToolAdapter",
   "metadata": {
     "name": "git-config-rollback",
@@ -109,7 +167,9 @@
     "tool": "git-config-rollback",
     "taskQueue": "env-kernel-tools-sre",
     "config": {
-      "targetDir": "/data/payment-config"
+      "targetDir": "/data/payment-config",
+      "readRoot": "/data/payment-config",
+      "readGroup": "config"
     },
     "inputSchemaRef": {
       "repository": "git:envkernel-paths",
@@ -137,6 +197,11 @@
     "compensate": {
       "supported": false,
       "notes": "compensation not implemented; verify failure marks PathRun Failed"
+    },
+    "read": {
+      "supported": true,
+      "activity": "Read",
+      "notes": "reads restricted config group beneath readRoot without modifying files"
     }
   }
 }
@@ -172,6 +237,39 @@
 ---
 {
   "apiVersion": "envkernel.io/v1alpha1",
+  "kind": "ToolGrant",
+  "metadata": {
+    "name": "git-config-rollback-payment-config-read",
+    "namespace": "payment-prod"
+  },
+  "spec": {
+    "subjectRef": {
+      "kind": "AgentDefinition",
+      "name": "sre-agent"
+    },
+    "tool": "git-config-rollback",
+    "toolAdapterRef": {
+      "kind": "ToolAdapter",
+      "name": "git-config-rollback"
+    },
+    "targetRef": {
+      "kind": "ResourceBinding",
+      "name": "payment-config"
+    },
+    "actions": [
+      "read"
+    ],
+    "maxRisk": "High",
+    "conditions": {
+      "environments": [
+        "prod"
+      ]
+    }
+  }
+}
+---
+{
+  "apiVersion": "envkernel.io/v1alpha1",
   "kind": "PathRun",
   "metadata": {
     "name": "config-rollback-demo",
@@ -193,6 +291,9 @@
       "kind": "ResourceBinding",
       "name": "payment-config"
     },
-    "dedupeKey": "demo:payment-prod:config-rollback"
+    "dedupeKey": "demo:payment-prod:config-rollback",
+    "inputs": {
+      "incidentID": "INC-2027-0001"
+    }
   }
 }

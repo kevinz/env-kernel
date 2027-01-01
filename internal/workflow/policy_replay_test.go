@@ -156,6 +156,7 @@ when { context.filesChanged > 3 };
 		}
 		got, err := replayEval.Evaluate(cedarpolicy.Input{
 			Principal:        rec.Request.Principal,
+			Action:           rec.Request.Action,
 			Resource:         rec.Request.Resource,
 			ResourceKind:     rec.Request.ResourceKind,
 			Environment:      rec.Request.Environment,

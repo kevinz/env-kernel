@@ -38,6 +38,7 @@ type StepSpec struct {
 	ToolTaskQueue string            `json:"toolTaskQueue,omitempty"`
 	ToolGrant     string            `json:"toolGrant,omitempty"`
 	ToolConfig    map[string]string `json:"toolConfig,omitempty"`
+	AllowedInputs []string          `json:"allowedInputs,omitempty"`
 }
 
 // ReadResult is returned by an adapter's Read activity.

@@ -13,6 +13,8 @@ spec:
   taskQueue: env-kernel-tools-sre
   config:
     targetDir: "/data/payment-config"
+    readRoot: "/data/payment-config"
+    readGroup: "config"
   inputSchemaRef:
     repository: "git:envkernel-paths"
     revision: main
@@ -28,3 +30,4 @@ spec:
   dryRun: {supported: false, notes: "no dry-run activity yet; gate + approval precede apply"}
   verify: {supported: true, activity: Verify, notes: "re-reads target file and asserts exactly one operation commit"}
   compensate: {supported: false, notes: "compensation not implemented; verify failure marks PathRun Failed"}
+  read: {supported: true, activity: Read, notes: "reads restricted config group beneath readRoot without modifying files"}

@@ -336,6 +336,13 @@ func (r *PathRunReconciler) resolveRefs(ctx context.Context, run *v1alpha1.PathR
 		resolved.Credential = cred
 	}
 
+	readGrants := make([]*v1alpha1.ToolGrant, 0, len(resolved.ReadSteps))
+	for _, rs := range resolved.ReadSteps {
+		if rs.Grant != nil {
+			readGrants = append(readGrants, rs.Grant)
+		}
+	}
+
 	compiled, err := policycompiler.Compile(policycompiler.CompileInput{
 		Namespace:       run.Namespace,
 		ProjectLabel:    nsMeta.ProjectLabel,
@@ -345,8 +352,10 @@ func (r *PathRunReconciler) resolveRefs(ctx context.Context, run *v1alpha1.PathR
 		Agent:           resolved.Agent,
 		ResourceBinding: resolved.Binding,
 		ResourceKind:    run.Spec.TargetRef.Kind,
+		ReadOnly:        !hasToolStep,
 		ToolAdapter:     resolved.Adapter,
 		ToolGrant:       resolved.Grant,
+		ReadToolGrants:  readGrants,
 	})
 	if err != nil {
 		var ce *policycompiler.CompileError

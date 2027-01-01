@@ -70,15 +70,16 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 	}
 
 	var (
-		readContexts                                             []contract.ReadContext
-		totalReadBytes, attempt                                  int
-		agentIdx                                                 = -1
-		proposal                                                 contract.Proposal
-		applyRes                                                 contract.ApplyResult
-		verifyRes                                                contract.VerifyResult
-		toolCtx                                                  workflow.Context
-		feedback                                                 string
-		approved, gateAllowed, needsApproval, applied, verFailed bool
+		readContexts                                []contract.ReadContext
+		totalReadBytes, attempt                     int
+		agentIdx                                    = -1
+		proposal                                    contract.Proposal
+		applyRes                                    contract.ApplyResult
+		verifyRes                                   contract.VerifyResult
+		toolCtx                                     workflow.Context
+		feedback, gateAllowedAction                 string
+		gateAction                                  = gateActionForSteps(in.Steps)
+		approved, needsApproval, applied, verFailed bool
 	)
 
 	for idx := 0; idx < len(in.Steps); idx++ {
@@ -89,9 +90,9 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 				return fail("Failed", "StepValidation", "read tool step count exceeds max")
 			}
 			state.Step = step.Name
-			// ReadTool must never see submitter Params; only platform ToolConfig + step metadata.
+			// ReadTool receives only allowlisted, scrubbed Params + platform ToolConfig.
 			readIn := in
-			readIn.Params = nil
+			readIn.Params = filterReadParams(in.Params, step.AllowedInputs)
 			readIn.Tool, readIn.ToolAdapter, readIn.ToolTaskQueue = step.Ref, step.ToolAdapter, step.ToolTaskQueue
 			readIn.ToolGrant, readIn.ToolConfig = step.ToolGrant, step.ToolConfig
 			var res contract.ReadResult
@@ -130,10 +131,10 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 				return stop.finishPreApply(ctx, in, out, &state, "Gate")
 			}
 			record(formatGateRecord("gate", gate))
-			out.PolicyDecisions = append(out.PolicyDecisions, newPolicyDecisionRecord(attempt, "pre-approval", in, proposal, approved, gate))
+			out.PolicyDecisions = append(out.PolicyDecisions, newPolicyDecisionRecord(attempt, "pre-approval", gateAction, in, proposal, approved, gate))
 			switch gate.Decision {
 			case "Allow":
-				gateAllowed = true
+				gateAllowedAction = gateAction
 			case "Deny":
 				return fail("Denied", "Gate", "")
 			case "RejectWithFeedback":
@@ -174,15 +175,15 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 				return stop.finishPreApply(ctx, in, out, &state, "Gate")
 			}
 			record(formatGateRecord("gate after approval", gate2))
-			out.PolicyDecisions = append(out.PolicyDecisions, newPolicyDecisionRecord(attempt, "post-approval", in, proposal, approved, gate2))
+			out.PolicyDecisions = append(out.PolicyDecisions, newPolicyDecisionRecord(attempt, "post-approval", gateAction, in, proposal, approved, gate2))
 			if gate2.Decision != "Allow" {
 				return fail("Denied", "Gate", "")
 			}
-			gateAllowed = true
+			gateAllowedAction = gateAction
 
 		case contract.StepTypeTool:
-			if !gateAllowed {
-				return fail("Denied", "Gate", "tool step reached without gate Allow")
+			if gateAllowedAction != contract.GateActionApply {
+				return fail("Denied", "Gate", "tool step reached without apply gate Allow")
 			}
 			if expected := contract.ProposalDigest(in, proposal); proposal.Digest == "" || proposal.Digest != expected {
 				return fail("Denied", "ProposalDigestCheck", fmt.Sprintf("proposal digest mismatch before apply: got %q want %q", proposal.Digest, expected))
@@ -281,7 +282,7 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			return fail("Failed", "StepValidation", "unknown step type (fail-closed): "+step.Type)
 		}
 	}
-	if !gateAllowed {
+	if gateAllowedAction == "" {
 		return fail("Failed", "StepValidation", "workflow finished without gate Allow")
 	}
 	return fail("Succeeded", "EvidenceSealed", "")

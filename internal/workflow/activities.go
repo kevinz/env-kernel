@@ -70,9 +70,85 @@ func (Activities) MockAgentProposal(ctx context.Context, in contract.Input, atte
 	return p, nil
 }
 
+var scrubbedReadParamKeys = map[string]struct{}{
+	"agentprovider": {}, "modelendpoint": {}, "model": {},
+	"promptsystem": {}, "promptuser": {}, "promptcontextfile": {},
+	"validatortarget": {}, "validatorcontains": {}, "evidencedir": {},
+	"tool": {}, "tooltaskqueue": {}, "toolgrant": {},
+	"credentialbroker": {}, "credentialref": {}, "credentialscopes": {},
+	"credentialmaxttl": {}, "credentialsecret": {}, "brokerref": {},
+	"compiledpolicy": {}, "lockedpolicydigest": {}, "baselinepolicydigest": {},
+	"policysources": {}, "contextcontent": {}, "targetdir": {},
+	"proposaltarget": {}, "proposalfiles": {}, "proposalcontent": {},
+	"proposalsummary": {}, "proposalincompletesummary": {}, "mockincompleteattempts": {},
+	"approvalttl": {}, "approvalexpiresat": {}, "requestedby": {}, "previewdigest": {},
+	"readroot": {}, "readgroup": {}, "readfiles": {},
+	"verifythreshold": {},
+}
+
+func isScrubbedReadParamKey(k string) bool {
+	lk := strings.ToLower(k)
+	if _, ok := scrubbedReadParamKeys[lk]; ok {
+		return true
+	}
+	return strings.HasPrefix(lk, "verify.") || strings.HasPrefix(lk, "metrics.")
+}
+
+func hasReadParamControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// filterReadParams enforces default-deny allowlist filtering and reserved-key
+// scrubbing before params reach a ReadTool activity.
+func filterReadParams(params map[string]string, allowed []string) map[string]string {
+	if len(params) == 0 || len(allowed) == 0 {
+		return nil
+	}
+	allowSet := make(map[string]struct{}, len(allowed))
+	for _, k := range allowed {
+		allowSet[k] = struct{}{}
+	}
+	var out map[string]string
+	for k, v := range params {
+		if _, ok := allowSet[k]; !ok || isScrubbedReadParamKey(k) {
+			continue
+		}
+		if len(v) < 1 || len(v) > 1024 || hasReadParamControlChar(v) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// gateActionForSteps derives the Cedar data-plane action from the resolved
+// step plan: write paths (containing a Tool step) evaluate Action::"apply";
+// read-only paths evaluate Action::"propose". Empty steps default to apply
+// (fail-closed) when evaluated directly outside PathRunWorkflow.
+func gateActionForSteps(steps []contract.StepSpec) string {
+	if len(steps) == 0 {
+		return contract.GateActionApply
+	}
+	for _, s := range steps {
+		if s.Type == contract.StepTypeTool {
+			return contract.GateActionApply
+		}
+	}
+	return contract.GateActionPropose
+}
+
 func (Activities) CedarEvaluate(ctx context.Context, in contract.Input, p contract.Proposal, approved bool) (contract.GateResult, error) {
 	cedarIn := cedarpolicy.Input{
 		Principal:        in.Principal,
+		Action:           gateActionForSteps(in.Steps),
 		Resource:         in.Resource,
 		ResourceKind:     in.ResourceKind,
 		Environment:      in.Environment,
@@ -263,7 +339,10 @@ func processReadResult(step contract.StepSpec, res contract.ReadResult, remainin
 	return rc, ev, nil
 }
 
-func newPolicyDecisionRecord(attempt int, stage string, in contract.Input, p contract.Proposal, approved bool, gate contract.GateResult) contract.PolicyDecisionRecord {
+func newPolicyDecisionRecord(attempt int, stage, action string, in contract.Input, p contract.Proposal, approved bool, gate contract.GateResult) contract.PolicyDecisionRecord {
+	if action == "" {
+		action = contract.GateActionApply
+	}
 	paths := make([]string, len(p.Files))
 	copy(paths, p.Files)
 	return contract.PolicyDecisionRecord{
@@ -272,7 +351,7 @@ func newPolicyDecisionRecord(attempt int, stage string, in contract.Input, p con
 		PolicyDigest: gate.PolicyDigest,
 		Request: contract.PolicyEvalRequest{
 			Principal:        in.Principal,
-			Action:           "apply",
+			Action:           action,
 			ResourceKind:     in.ResourceKind,
 			Resource:         in.Resource,
 			Environment:      in.Environment,

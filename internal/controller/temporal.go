@@ -267,6 +267,7 @@ func (r *PathRunReconciler) buildWorkflowInput(run *v1alpha1.PathRun, resolved *
 			} else {
 				spec.Ref = s.Ref
 			}
+			spec.AllowedInputs = slices.Clone(path.Spec.AllowedInputs)
 		case v1alpha1.StepTool:
 			spec.Ref = resolved.Tool
 			if spec.Ref == "" {
