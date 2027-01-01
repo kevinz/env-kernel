@@ -43,6 +43,14 @@ func BenchmarkEvaluateCompiled(b *testing.B) {
 			in.Approved = true
 			in.ChangedPaths = append(in.ChangedPaths[:len(in.ChangedPaths)-1], "restricted/dir-0/secret.yaml")
 		}},
+		{name: "DenyWorstCase5Probes", mutate: func(in *Input) {
+			in.Approved = false
+			in.ProposalComplete = false
+			if in.FilesChanged < 2 {
+				in.FilesChanged = 2
+			}
+			in.ChangedPaths = append(in.ChangedPaths[:len(in.ChangedPaths)-1], "restricted/dir-0/secret.yaml")
+		}},
 	}
 
 	for _, rc := range ruleCounts {

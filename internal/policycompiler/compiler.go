@@ -10,6 +10,7 @@ package policycompiler
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"sort"
@@ -56,6 +57,11 @@ const (
 	// ReasonReadGrantEnvironmentDenied is returned when a ReadTool grant's
 	// conditions.environments allowlist excludes the effective environment.
 	ReasonReadGrantEnvironmentDenied = "ReadGrantEnvironmentDenied"
+
+	// ReasonGrantEnvironmentDenied is returned by control-plane resolution when
+	// a write ToolGrant's conditions.environments allowlist excludes the
+	// effective environment.
+	ReasonGrantEnvironmentDenied = "GrantEnvironmentDenied"
 )
 
 var (
@@ -544,11 +550,7 @@ func Compile(in CompileInput) (CompiledPolicy, error) {
 		var condSnap *contract.PolicyConditionsSnapshot
 		if g.Spec.Conditions != nil {
 			cond := g.Spec.Conditions
-			condSnap = &contract.PolicyConditionsSnapshot{
-				Environments: slices.Clone(cond.Environments),
-				ForbidPaths:  slices.Clone(cond.ForbidPaths),
-				AllowedPaths: slices.Clone(cond.AllowedPaths),
-			}
+			condSnap = &contract.PolicyConditionsSnapshot{}
 			if cond.RequireApproval != nil {
 				v := *cond.RequireApproval
 				condSnap.RequireApproval = &v
@@ -576,6 +578,7 @@ func Compile(in CompileInput) (CompiledPolicy, error) {
 					}
 				}
 				sort.Strings(envs)
+				condSnap.Environments = envs
 				clauses := make([]string, 0, len(envs))
 				for _, ev := range envs {
 					clauses = append(clauses, fmt.Sprintf("context.environment == %s", strconv.Quote(ev)))
@@ -619,29 +622,44 @@ func Compile(in CompileInput) (CompiledPolicy, error) {
 				)
 			}
 
-			// 4. forbidPaths (unioned with baseline secrets forbid)
+			// 4. forbidPaths (normalized, deduplicated, deterministically sorted,
+			// and unioned with baseline secrets forbid)
 			if len(cond.ForbidPaths) > MaxPathRules {
 				return CompiledPolicy{}, compileErr("toolGrant %q forbidPaths exceeds limit %d", g.Name, MaxPathRules)
 			}
-			for i, rawPat := range cond.ForbidPaths {
-				pat, err := validatePathPattern(rawPat)
-				if err != nil {
-					return CompiledPolicy{}, compileErr("toolGrant %q forbidPaths[%d]: %v", g.Name, i, err)
+			if len(cond.ForbidPaths) > 0 {
+				normForbids := make([]string, 0, len(cond.ForbidPaths))
+				seenForbids := make(map[string]struct{}, len(cond.ForbidPaths))
+				for i, rawPat := range cond.ForbidPaths {
+					pat, err := validatePathPattern(rawPat)
+					if err != nil {
+						return CompiledPolicy{}, compileErr("toolGrant %q forbidPaths[%d]: %v", g.Name, i, err)
+					}
+					if _, dup := seenForbids[pat]; !dup {
+						seenForbids[pat] = struct{}{}
+						normForbids = append(normForbids, pat)
+					}
 				}
-				writeApplyForbid(
-					fmt.Sprintf("grant:%s:forbid-path-%d", g.Name, i),
-					fmt.Sprintf("toolGrant %s forbids path %s", g.Name, pat),
-					fmt.Sprintf("when {\n    %s\n}", pathMatchExpr(pat)),
-				)
+				sort.Strings(normForbids)
+				condSnap.ForbidPaths = normForbids
+				for i, pat := range normForbids {
+					writeApplyForbid(
+						fmt.Sprintf("grant:%s:forbid-path-%d", g.Name, i),
+						fmt.Sprintf("toolGrant %s forbids path %s", g.Name, pat),
+						fmt.Sprintf("when {\n    %s\n}", pathMatchExpr(pat)),
+					)
+				}
 			}
 
-			// 5. allowedPaths (non-empty whitelist; empty context.path fails closed;
-			// targeting secrets is rejected as a baseline relaxation attempt)
+			// 5. allowedPaths (normalized, deduplicated, deterministically sorted
+			// non-empty whitelist; empty context.path fails closed; targeting
+			// secrets is rejected as a baseline relaxation attempt)
 			if len(cond.AllowedPaths) > MaxPathRules {
 				return CompiledPolicy{}, compileErr("toolGrant %q allowedPaths exceeds limit %d", g.Name, MaxPathRules)
 			}
 			if len(cond.AllowedPaths) > 0 {
-				exprs := make([]string, 0, len(cond.AllowedPaths))
+				normAllowed := make([]string, 0, len(cond.AllowedPaths))
+				seenAllowed := make(map[string]struct{}, len(cond.AllowedPaths))
 				for i, rawPat := range cond.AllowedPaths {
 					pat, err := validatePathPattern(rawPat)
 					if err != nil {
@@ -652,6 +670,15 @@ func Compile(in CompileInput) (CompiledPolicy, error) {
 							"toolGrant %q allowedPaths[%d]=%q attempts to allow secrets/** prohibited by platform baseline",
 							g.Name, i, rawPat)
 					}
+					if _, dup := seenAllowed[pat]; !dup {
+						seenAllowed[pat] = struct{}{}
+						normAllowed = append(normAllowed, pat)
+					}
+				}
+				sort.Strings(normAllowed)
+				condSnap.AllowedPaths = normAllowed
+				exprs := make([]string, 0, len(normAllowed))
+				for _, pat := range normAllowed {
 					exprs = append(exprs, "("+pathMatchExpr(pat)+")")
 				}
 				writeApplyForbid(
@@ -783,22 +810,23 @@ func validatePathPattern(raw string) (string, error) {
 	if strings.HasPrefix(pat, "/") {
 		return "", fmt.Errorf("absolute path pattern not allowed: %q", raw)
 	}
-	pat = strings.TrimPrefix(pat, "./")
-	if pat == "" || pat == "." {
-		return "", fmt.Errorf("invalid path pattern %q", raw)
-	}
 	for _, seg := range strings.Split(pat, "/") {
 		if seg == ".." {
 			return "", fmt.Errorf("parent traversal not allowed in path pattern %q", raw)
 		}
 	}
-	for strings.Contains(pat, "//") {
-		pat = strings.ReplaceAll(pat, "//", "/")
-	}
 	for strings.Contains(pat, "**") {
 		pat = strings.ReplaceAll(pat, "**", "*")
 	}
-	return pat, nil
+	clean := path.Clean(pat)
+	clean = strings.TrimPrefix(clean, "./")
+	for strings.Contains(clean, "**") {
+		clean = strings.ReplaceAll(clean, "**", "*")
+	}
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("invalid path pattern %q", raw)
+	}
+	return clean, nil
 }
 
 func pathMatchExpr(pat string) string {
@@ -816,10 +844,27 @@ func pathMatchExpr(pat string) string {
 
 func targetsSecrets(pat string) bool {
 	lower := strings.ToLower(strings.TrimSuffix(pat, "/"))
-	if lower == "secrets" || strings.HasPrefix(lower, "secrets/") ||
-		strings.HasPrefix(lower, "secrets*") ||
-		strings.HasSuffix(lower, "/secrets") || strings.Contains(lower, "/secrets/") {
+	if star := strings.IndexByte(lower, '*'); star >= 0 && strings.HasPrefix("secrets/", lower[:star]) {
 		return true
+	}
+	for i, seg := range strings.Split(lower, "/") {
+		if seg == "secrets" || strings.Contains(seg, "secrets") {
+			return true
+		}
+		if i == 0 {
+			if ok, _ := path.Match(seg, "secrets"); ok {
+				return true
+			}
+			continue
+		}
+		if seg != "*" {
+			if ok, _ := path.Match(seg, "secrets"); ok {
+				return true
+			}
+			if star := strings.IndexByte(seg, '*'); star > 0 && strings.HasPrefix("secrets", seg[:star]) {
+				return true
+			}
+		}
 	}
 	return false
 }

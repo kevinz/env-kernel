@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -381,6 +382,11 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 			break
 		}
 	}
+	_, prop, err := r.mockProposalForRun(ctx, run, resolved)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	propComplete, filesChanged, changedPaths := mockEvalFields(path, prop)
 	evalIn := cedarpolicy.Input{
 		Principal:        principal,
 		Action:           evalAction,
@@ -388,13 +394,11 @@ func (d *mockDriver) ReconcileRun(ctx context.Context, run *v1alpha1.PathRun, re
 		ResourceKind:     resourceKind,
 		Risk:             risk,
 		Environment:      environment,
-		ProposalComplete: true,
-		FilesChanged:     1,
+		ProposalComplete: propComplete,
+		FilesChanged:     filesChanged,
+		ChangedPaths:     changedPaths,
 	}
-	var (
-		result cedarpolicy.Result
-		err    error
-	)
+	var result cedarpolicy.Result
 	if resolved.Compiled != nil {
 		result, err = cedarpolicy.EvaluateCompiled(resolved.Compiled.Digest, resolved.Compiled.CedarText, evalIn)
 	} else {
@@ -464,6 +468,73 @@ func (r *PathRunReconciler) now() time.Time {
 		return r.Now()
 	}
 	return time.Now()
+}
+
+// mockEvalFields derives Cedar ProposalComplete, FilesChanged, and ChangedPaths
+// from GoldenPath mock-proposal annotations while preserving fallback defaults
+// (ProposalComplete=true, FilesChanged=1, ChangedPaths=nil) for minimal unit
+// test fixtures that declare no mock-proposal-* annotations.
+func mockEvalFields(path *v1alpha1.GoldenPath, prop contract.Proposal) (bool, int, []string) {
+	var ann map[string]string
+	if path != nil {
+		ann = path.Annotations
+	}
+	_, hasTarget := ann[mockProposalTargetAnnotation]
+	_, hasFiles := ann[mockProposalFilesAnnotation]
+	_, hasContent := ann[mockProposalContentAnnotation]
+	_, hasInc := ann[mockProposalIncompleteAttemptsAnnotation]
+	if !hasTarget && !hasFiles && !hasContent && !hasInc {
+		return true, 1, nil
+	}
+
+	complete := true
+	if rawInc := strings.TrimSpace(ann[mockProposalIncompleteAttemptsAnnotation]); rawInc != "" {
+		if n, err := strconv.Atoi(rawInc); err != nil || n > 0 {
+			complete = false
+		}
+	}
+	if hasContent && prop.Content == "" {
+		complete = false
+	}
+	if complete {
+		if strings.TrimSpace(prop.Target) == "" || len(prop.Files) == 0 {
+			complete = false
+		} else if normTarget, err := cedarpolicy.NormalizePath(prop.Target); err != nil {
+			complete = false
+		} else {
+			targetInFiles := false
+			for _, f := range prop.Files {
+				if nf, nerr := cedarpolicy.NormalizePath(f); nerr == nil && nf == normTarget {
+					targetInFiles = true
+					break
+				}
+			}
+			if !targetInFiles {
+				complete = false
+			}
+		}
+	}
+
+	seenNorm := make(map[string]struct{}, len(prop.Files)+1)
+	changedPaths := make([]string, 0, len(prop.Files)+1)
+	addPath := func(raw string) {
+		if norm, err := cedarpolicy.NormalizePath(raw); err == nil {
+			if _, dup := seenNorm[norm]; dup {
+				return
+			}
+			seenNorm[norm] = struct{}{}
+			changedPaths = append(changedPaths, norm)
+			return
+		}
+		changedPaths = append(changedPaths, raw)
+	}
+	for _, f := range prop.Files {
+		addPath(f)
+	}
+	if strings.TrimSpace(prop.Target) != "" {
+		addPath(prop.Target)
+	}
+	return complete, len(changedPaths), changedPaths
 }
 
 // mockProposalForPath builds the canonical Input and Proposal for the mock body

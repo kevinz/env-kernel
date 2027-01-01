@@ -364,6 +364,18 @@ func (r *PathRunReconciler) resolveRefs(ctx context.Context, run *v1alpha1.PathR
 		}
 		return nil, &refLookupError{step: "PolicyCompile", reason: policycompiler.ReasonCompileFailed, err: err}
 	}
+	if resolved.Grant != nil && compiled.Sources != nil && compiled.Sources.ToolGrant != nil &&
+		compiled.Sources.ToolGrant.Conditions != nil && len(compiled.Sources.ToolGrant.Conditions.Environments) > 0 {
+		envs := compiled.Sources.ToolGrant.Conditions.Environments
+		if !slices.Contains(envs, compiled.EffectiveEnvironment) {
+			return nil, &refLookupError{
+				step:   "PolicyCompile",
+				reason: policycompiler.ReasonGrantEnvironmentDenied,
+				err: fmt.Errorf("toolGrant %q conditions.environments %v do not permit effective environment %q",
+					resolved.Grant.Name, envs, compiled.EffectiveEnvironment),
+			}
+		}
+	}
 	resolved.Compiled = &compiled
 	return resolved, nil
 }
@@ -614,10 +626,27 @@ func (r *PathRunReconciler) verifyToolGrantAlive(ctx context.Context, run *v1alp
 		return &grantRevokedError{err: fmt.Errorf("pinned ToolGrant %q has invalid maxRisk %q", grantName, g.Spec.MaxRisk)}
 	}
 
-	// Re-check against current effective risk when referenced objects are present.
+	// Re-check against current effective environment and risk when referenced objects are present.
 	nsMeta, err := r.readNamespaceMeta(ctx, run.Namespace)
 	if err != nil {
 		return err
+	}
+	effEnv := strings.TrimSpace(nsMeta.Environment)
+	if effEnv == "" {
+		effEnv = "prod"
+	}
+	if g.Spec.Conditions != nil && len(g.Spec.Conditions.Environments) > 0 {
+		matchedEnv := false
+		for _, rawEnv := range g.Spec.Conditions.Environments {
+			if strings.TrimSpace(rawEnv) == effEnv {
+				matchedEnv = true
+				break
+			}
+		}
+		if !matchedEnv {
+			return &grantRevokedError{err: fmt.Errorf("pinned ToolGrant %q conditions.environments %v no longer permit effective environment %q",
+				grantName, g.Spec.Conditions.Environments, effEnv)}
+		}
 	}
 	var path v1alpha1.GoldenPath
 	var pathPtr *v1alpha1.GoldenPath

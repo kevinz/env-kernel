@@ -12,8 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"envkernel.io/kernel/internal/cedarpolicy"
 	"envkernel.io/kernel/pkg/contract"
 )
+
+const maxProposalFiles = cedarpolicy.MaxEvaluatedPaths
 
 const defaultSystemPrompt = "You are an agent inside a governed Golden Path. Propose a structured change as a single JSON object with fields complete, files, target, content, and summary. Output JSON only; you never execute."
 
@@ -43,8 +46,15 @@ func escapeUntrustedReadTool(s string) string {
 	return b.String()
 }
 
+var fenceAttrReplacer = strings.NewReplacer("<", "&lt;", ">", "&gt;")
+
+func escapeFenceAttr(s string) string {
+	return fenceAttrReplacer.Replace(s)
+}
+
 // formatReadContexts renders ReadTool outputs strictly in slice order inside
-// explicit untrusted-data fences.
+// explicit untrusted-data fences, escaping angle brackets in attributes as well
+// as closing fence tags in payload data.
 func formatReadContexts(ctxs []contract.ReadContext) string {
 	var b strings.Builder
 	for i, rc := range ctxs {
@@ -52,7 +62,7 @@ func formatReadContexts(ctxs []contract.ReadContext) string {
 			b.WriteByte('\n')
 		}
 		fmt.Fprintf(&b, "<untrusted_read_tool step=%q tool=%q sha256=%q>\n%s\n</untrusted_read_tool>",
-			rc.Step, rc.Tool, rc.Digest, escapeUntrustedReadTool(rc.Data))
+			escapeFenceAttr(rc.Step), escapeFenceAttr(rc.Tool), escapeFenceAttr(rc.Digest), escapeUntrustedReadTool(rc.Data))
 	}
 	return b.String()
 }
@@ -119,6 +129,10 @@ func parseAndValidateLLMProposal(in contract.Input, attempt int, source, raw str
 	if err := json.Unmarshal([]byte(raw[start:end+1]), &parsed); err != nil {
 		return incompleteProposal(in, attempt, defaultTarget, source, "model JSON proposal did not parse: "+err.Error())
 	}
+	if len(parsed.Files) > maxProposalFiles {
+		return incompleteProposal(in, attempt, defaultTarget, source,
+			fmt.Sprintf("proposal lists %d files, exceeding max %d", len(parsed.Files), maxProposalFiles))
+	}
 	content := parsed.Content
 	if content != "" && !strings.HasSuffix(content, "\n") {
 		content += "\n"
@@ -136,9 +150,32 @@ func parseAndValidateLLMProposal(in contract.Input, attempt int, source, raw str
 		p.Files = []string{p.Target}
 	}
 	if p.Complete {
-		if p.Target == "" || len(p.Files) == 0 {
+		if strings.TrimSpace(p.Target) == "" || len(p.Files) == 0 {
 			return incompleteProposal(in, attempt, defaultTarget, source, "proposal missing target/files")
 		}
+		normTarget, err := cedarpolicy.NormalizePath(p.Target)
+		if err != nil {
+			return incompleteProposal(in, attempt, defaultTarget, source,
+				fmt.Sprintf("proposal target %q is invalid: %v", p.Target, err))
+		}
+		normFiles := make([]string, len(p.Files))
+		targetInFiles := false
+		for i, f := range p.Files {
+			if nf, nerr := cedarpolicy.NormalizePath(f); nerr == nil {
+				normFiles[i] = nf
+				if nf == normTarget {
+					targetInFiles = true
+				}
+			} else {
+				normFiles[i] = f
+			}
+		}
+		if !targetInFiles {
+			return incompleteProposal(in, attempt, defaultTarget, source,
+				fmt.Sprintf("proposal target %q must be included in proposal files", normTarget))
+		}
+		p.Target = normTarget
+		p.Files = normFiles
 		if p.Content == "" {
 			return incompleteProposal(in, attempt, defaultTarget, source, "proposal missing content")
 		}

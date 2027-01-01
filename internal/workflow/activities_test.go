@@ -115,6 +115,101 @@ func TestMockProposalCorrectionLoop(t *testing.T) {
 	}
 }
 
+func TestMockProposalAndCedarEvaluateEnforceTargetBinding(t *testing.T) {
+	act := Activities{}
+
+	t.Run("MockAgentProposal marks desynced or invalid target incomplete", func(t *testing.T) {
+		desyncIn := contract.Input{
+			ProposalTarget:  "secrets/api-key.yaml",
+			ProposalFiles:   []string{"config/app.yaml"},
+			ProposalContent: "api_key: pwned\n",
+			ProposalSummary: "desync mock",
+		}
+		p, err := act.MockAgentProposal(context.Background(), desyncIn, 1)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if p.Complete || !strings.Contains(p.Summary, "must be included in proposal files") {
+			t.Fatalf("expected incomplete proposal with readable reason, got %+v", p)
+		}
+
+		badIn := contract.Input{
+			ProposalTarget:  "../outside.yaml",
+			ProposalFiles:   []string{"../outside.yaml"},
+			ProposalContent: "k: v\n",
+		}
+		pBad, err := act.MockAgentProposal(context.Background(), badIn, 1)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if pBad.Complete || !strings.Contains(pBad.Summary, "is invalid") {
+			t.Fatalf("expected incomplete proposal on traversal target, got %+v", pBad)
+		}
+	})
+
+	t.Run("CedarEvaluate merges non-empty Target into ChangedPaths and union FilesChanged", func(t *testing.T) {
+		in := contract.Input{
+			Principal:    "demo-ns/agent",
+			Resource:     "demo-cfg",
+			ResourceKind: "GitRepository",
+			Environment:  "staging",
+			Risk:         "Low",
+		}
+		// Bypass proposal reaching CedarEvaluate directly with benign Files + secrets Target.
+		bypassSecrets := contract.Proposal{
+			Complete: true,
+			Target:   "secrets/api-key.yaml",
+			Files:    []string{"config/app.yaml"},
+			Content:  "secret: 1\n",
+		}
+		gate, err := act.CedarEvaluate(context.Background(), in, bypassSecrets, true)
+		if err != nil {
+			t.Fatalf("CedarEvaluate error: %v", err)
+		}
+		if gate.Decision != "Deny" || !strings.Contains(strings.Join(gate.Reasons, "; "), "forbid-secrets") {
+			t.Fatalf("expected hard Deny/forbid-secrets on merged Target, got %+v", gate)
+		}
+
+		// Union FilesChanged: 10 files in Files + 1 distinct non-empty Target = 11 > baseline 10 -> RejectWithFeedback.
+		tenFiles := []string{
+			"config/f1.yaml", "config/f2.yaml", "config/f3.yaml", "config/f4.yaml", "config/f5.yaml",
+			"config/f6.yaml", "config/f7.yaml", "config/f8.yaml", "config/f9.yaml", "config/f10.yaml",
+		}
+		union11 := contract.Proposal{
+			Complete: true,
+			Target:   "config/f11.yaml",
+			Files:    tenFiles,
+			Content:  "k: v\n",
+		}
+		gate11, err := act.CedarEvaluate(context.Background(), in, union11, true)
+		if err != nil {
+			t.Fatalf("CedarEvaluate union11 error: %v", err)
+		}
+		if gate11.Decision != "RejectWithFeedback" || !strings.Contains(strings.Join(gate11.Reasons, "; "), "filesChanged=11") {
+			t.Fatalf("expected RejectWithFeedback with filesChanged=11, got %+v", gate11)
+		}
+		rec11 := newPolicyDecisionRecord(1, "pre-approval", contract.GateActionApply, in, union11, true, gate11)
+		if rec11.Request.FilesChanged != 11 || len(rec11.Request.ChangedPaths) != 11 {
+			t.Fatalf("expected PolicyDecisionRecord to record union count 11, got %+v", rec11.Request)
+		}
+
+		// Equivalent Target ("./config/f1.yaml") deduplicates with "config/f1.yaml" -> union count stays 10 -> Allow.
+		dedup10 := contract.Proposal{
+			Complete: true,
+			Target:   "./config/f1.yaml",
+			Files:    tenFiles,
+			Content:  "k: v\n",
+		}
+		gate10, err := act.CedarEvaluate(context.Background(), in, dedup10, true)
+		if err != nil {
+			t.Fatalf("CedarEvaluate dedup10 error: %v", err)
+		}
+		if gate10.Decision != "Allow" {
+			t.Fatalf("expected Allow when Target deduplicates into 10 files, got %+v", gate10)
+		}
+	})
+}
+
 func TestWriteEvidenceUsesRevisionNoGitSemantics(t *testing.T) {
 	dir := t.TempDir()
 	in := contract.Input{

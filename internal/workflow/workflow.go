@@ -50,8 +50,8 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 	} else if in.ToolGrant != "" {
 		record("toolGrant=" + in.ToolGrant)
 	}
-	if len(in.Steps) == 0 {
-		return fail("Failed", "StepValidation", "steps empty (fail-closed)")
+	if err := contract.ValidateSteps(in.Steps); err != nil {
+		return fail("Failed", "StepValidation", err.Error())
 	}
 
 	proposalCtx := workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
@@ -111,6 +111,7 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			record(fmt.Sprintf("read tool step=%s tool=%s bytes=%d truncated=%t digest=%s", ev.Step, ev.Tool, ev.Bytes, ev.Truncated, ev.Digest))
 
 		case contract.StepTypeAgent:
+			gateAllowedAction, approved = "", false
 			agentIdx, attempt, state.Step = idx, attempt+1, "AgentProposal"
 			agentIn := in
 			agentIn.Prompt.ReadContexts = readContexts
@@ -182,9 +183,13 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			gateAllowedAction = gateAction
 
 		case contract.StepTypeTool:
+			if applied {
+				return fail("Failed", "StepValidation", "duplicate tool apply blocked")
+			}
 			if gateAllowedAction != contract.GateActionApply {
 				return fail("Denied", "Gate", "tool step reached without apply gate Allow")
 			}
+			gateAllowedAction = ""
 			if expected := contract.ProposalDigest(in, proposal); proposal.Digest == "" || proposal.Digest != expected {
 				return fail("Denied", "ProposalDigestCheck", fmt.Sprintf("proposal digest mismatch before apply: got %q want %q", proposal.Digest, expected))
 			}
@@ -282,16 +287,8 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			return fail("Failed", "StepValidation", "unknown step type (fail-closed): "+step.Type)
 		}
 	}
-	if gateAllowedAction == "" {
+	if (gateAction == contract.GateActionApply && !applied) || (gateAction != contract.GateActionApply && gateAllowedAction != gateAction) {
 		return fail("Failed", "StepValidation", "workflow finished without gate Allow")
 	}
 	return fail("Succeeded", "EvidenceSealed", "")
-}
-
-func seal(ctx workflow.Context, act *Activities, in contract.Input, out contract.Output) (contract.Output, error) {
-	var sealed contract.Output
-	if err := workflow.ExecuteActivity(ctx, act.WriteEvidence, in, out).Get(ctx, &sealed); err != nil {
-		return out, err
-	}
-	return sealed, nil
 }

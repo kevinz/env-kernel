@@ -15,6 +15,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"envkernel.io/kernel/api/v1alpha1"
+	"envkernel.io/kernel/internal/policycompiler"
 	"envkernel.io/kernel/pkg/contract"
 )
 
@@ -324,4 +325,223 @@ func TestBuildWorkflowInputParsesProposalFilesAndScrubsPolicyKeys(t *testing.T) 
 		}
 	}
 	_ = enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+}
+
+func TestWriteToolGrantEnvironmentMismatchFailsPreStartWithEvidence(t *testing.T) {
+	t.Run("mismatch fails closed before digest lock or workflow start", func(t *testing.T) {
+		scheme := newTestScheme(t)
+		_ = corev1.AddToScheme(scheme)
+
+		grant := validTestToolGrant()
+		grant.Spec.Conditions = &v1alpha1.ToolGrantConditions{
+			Environments: []string{"staging", "dev"},
+		}
+		run := &v1alpha1.PathRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "run-env-mismatch",
+				Namespace:   "payment-prod",
+				UID:         "uid-env-mismatch",
+				Annotations: map[string]string{submittedByAnnotation: "alice"},
+			},
+			Spec: validSpec(),
+		}
+		c := newMemClient(scheme, append(baseToolGrantTestObjects(), grant, run)...)
+		r := &PathRunReconciler{Client: c, Scheme: scheme}
+		assertReconcileFailsWithReason(t, r, c, run, "PolicyCompile", policycompiler.ReasonGrantEnvironmentDenied)
+
+		var got v1alpha1.PathRun
+		if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "run-env-mismatch"}, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.WorkflowID != "" || got.Status.Pinned != nil {
+			t.Fatalf("expected zero workflow and unlocked digests on GrantEnvironmentDenied, got wf=%q pinned=%+v",
+				got.Status.WorkflowID, got.Status.Pinned)
+		}
+		var msg string
+		for _, cond := range got.Status.Conditions {
+			if cond.Type == "Ready" {
+				msg = cond.Message
+			}
+		}
+		for _, want := range []string{grant.Name, "dev", "staging", "prod"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("expected %q in Ready condition message %q", want, msg)
+			}
+		}
+	})
+
+	t.Run("matching environment resolves and locks policy digest", func(t *testing.T) {
+		scheme := newTestScheme(t)
+		_ = corev1.AddToScheme(scheme)
+
+		ns := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   "payment-prod",
+				Labels: map[string]string{"envkernel.io/environment": "staging"},
+			},
+		}
+		grant := validTestToolGrant()
+		grant.Spec.Conditions = &v1alpha1.ToolGrantConditions{
+			Environments: []string{"staging"},
+		}
+		run := &v1alpha1.PathRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "run-env-match",
+				Namespace:   "payment-prod",
+				UID:         "uid-env-match",
+				Annotations: map[string]string{submittedByAnnotation: "alice"},
+			},
+			Spec: validSpec(),
+		}
+		c := newMemClient(scheme, append(baseToolGrantTestObjects(), ns, grant, run)...)
+		r := &PathRunReconciler{Client: c, Scheme: scheme}
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-prod", Name: "run-env-match"}}); err != nil {
+			t.Fatal(err)
+		}
+		var got v1alpha1.PathRun
+		if err := c.Get(context.Background(), types.NamespacedName{Namespace: "payment-prod", Name: "run-env-match"}, &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status.Pinned == nil {
+			t.Fatalf("expected digests locked when environments match, got %+v", got.Status)
+		}
+	})
+}
+
+func TestMockDriverEvaluatesRealProposalPathsAndCount(t *testing.T) {
+	runMockToTerminal := func(t *testing.T, ann map[string]string, cond *v1alpha1.ToolGrantConditions) v1alpha1.PathRun {
+		t.Helper()
+		scheme := newTestScheme(t)
+		_ = corev1.AddToScheme(scheme)
+		ns := &corev1.Namespace{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "payment-staging",
+				Labels: map[string]string{
+					"envkernel.io/environment": "staging",
+					"envkernel.io/risk":        "low",
+				},
+			},
+		}
+		gp := &v1alpha1.GoldenPath{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "gp-mock",
+				Namespace:   "payment-staging",
+				Annotations: ann,
+			},
+			Spec: v1alpha1.GoldenPathSpec{
+				Owner: "team",
+				Risk:  v1alpha1.RiskLow,
+				Steps: []v1alpha1.GoldenPathStep{
+					{Name: "propose", Type: v1alpha1.StepAgent},
+					{Name: "gate", Type: v1alpha1.StepGate},
+					{Name: "apply", Type: v1alpha1.StepTool, Ref: "git-config-rollback"},
+				},
+			},
+		}
+		ag := &v1alpha1.AgentDefinition{
+			ObjectMeta: metav1.ObjectMeta{Name: "sre-agent", Namespace: "payment-staging"},
+			Spec:       v1alpha1.AgentDefinitionSpec{ServiceAccount: "sre-agent", MaxRisk: v1alpha1.RiskLow},
+		}
+		rb := &v1alpha1.ResourceBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "payment-config", Namespace: "payment-staging"},
+			Spec: v1alpha1.ResourceBindingSpec{
+				Form:      v1alpha1.OwnershipNativeOwned,
+				TargetRef: v1alpha1.ResourceRef{Kind: "GitRepository", Name: "payment-api-config"},
+				Risk:      v1alpha1.RiskLow,
+			},
+		}
+		ta := &v1alpha1.ToolAdapter{
+			ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "payment-staging"},
+			Spec:       v1alpha1.ToolAdapterSpec{Tool: "git-config-rollback", TaskQueue: "q-sre", Risk: v1alpha1.RiskLow},
+		}
+		tg := &v1alpha1.ToolGrant{
+			ObjectMeta: metav1.ObjectMeta{Name: "grant-apply", Namespace: "payment-staging"},
+			Spec: v1alpha1.ToolGrantSpec{
+				SubjectRef: v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
+				Tool:       "git-config-rollback",
+				TargetRef:  v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
+				Actions:    []string{"apply"},
+				MaxRisk:    v1alpha1.RiskLow,
+				Conditions: cond,
+			},
+		}
+		run := &v1alpha1.PathRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "run-mock",
+				Namespace:   "payment-staging",
+				UID:         "uid-mock",
+				Annotations: map[string]string{submittedByAnnotation: "alice"},
+			},
+			Spec: v1alpha1.PathRunSpec{
+				GoldenPathRef: v1alpha1.ResourceRef{Kind: "GoldenPath", Name: "gp-mock"},
+				AgentRef:      v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
+				TargetRef:     v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
+				DedupeKey:     "dk-mock",
+			},
+		}
+		c := newMemClient(scheme, ns, gp, ag, rb, ta, tg, run)
+		r := &PathRunReconciler{Client: c, Scheme: scheme}
+		req := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "payment-staging", Name: "run-mock"}}
+		for i := 0; i < 3; i++ {
+			if _, err := r.Reconcile(context.Background(), req); err != nil {
+				t.Fatalf("reconcile %d: %v", i, err)
+			}
+		}
+		var got v1alpha1.PathRun
+		if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	t.Run("secrets target with forbidPaths must never Succeeded", func(t *testing.T) {
+		got := runMockToTerminal(t, map[string]string{
+			mockProposalTargetAnnotation:  "secrets/api-key.yaml",
+			mockProposalFilesAnnotation:   "secrets/api-key.yaml",
+			mockProposalContentAnnotation: "secret: leaked\n",
+		}, &v1alpha1.ToolGrantConditions{
+			ForbidPaths: []string{"secrets/"},
+		})
+		if got.Status.Phase == v1alpha1.PathRunSucceeded || got.Status.Phase != v1alpha1.PathRunFailed || got.Status.CurrentStep != "Gate" {
+			t.Fatalf("expected Failed/Gate on secrets mock proposal, got %s/%s", got.Status.Phase, got.Status.CurrentStep)
+		}
+	})
+
+	t.Run("forbidPaths blocks matching non-secrets mock target", func(t *testing.T) {
+		got := runMockToTerminal(t, map[string]string{
+			mockProposalTargetAnnotation:  "config/critical/db.yaml",
+			mockProposalFilesAnnotation:   "config/critical/db.yaml",
+			mockProposalContentAnnotation: "host: bad\n",
+		}, &v1alpha1.ToolGrantConditions{
+			ForbidPaths: []string{"config/./critical/"},
+		})
+		if got.Status.Phase != v1alpha1.PathRunFailed || got.Status.CurrentStep != "Gate" {
+			t.Fatalf("expected Failed/Gate on forbidPaths hit, got %s/%s", got.Status.Phase, got.Status.CurrentStep)
+		}
+	})
+
+	t.Run("allowedPaths permits matching mock target and blocks maxFilesChanged overflow", func(t *testing.T) {
+		okRun := runMockToTerminal(t, map[string]string{
+			mockProposalTargetAnnotation:  "config/payment.yaml",
+			mockProposalFilesAnnotation:   "config/payment.yaml",
+			mockProposalContentAnnotation: "timeout_ms: 3000\n",
+		}, &v1alpha1.ToolGrantConditions{
+			AllowedPaths: []string{"config/"},
+		})
+		if okRun.Status.Phase != v1alpha1.PathRunSucceeded {
+			t.Fatalf("expected Succeeded for allowed config/payment.yaml, got %s/%s", okRun.Status.Phase, okRun.Status.CurrentStep)
+		}
+
+		max1 := int64(1)
+		overRun := runMockToTerminal(t, map[string]string{
+			mockProposalTargetAnnotation:  "config/a.yaml",
+			mockProposalFilesAnnotation:   "config/a.yaml,config/b.yaml",
+			mockProposalContentAnnotation: "timeout_ms: 3000\n",
+		}, &v1alpha1.ToolGrantConditions{
+			MaxFilesChanged: &max1,
+		})
+		if overRun.Status.Phase != v1alpha1.PathRunFailed || overRun.Status.CurrentStep != "Gate" {
+			t.Fatalf("expected Failed/Gate when mock files exceed maxFilesChanged=1, got %s/%s", overRun.Status.Phase, overRun.Status.CurrentStep)
+		}
+	})
 }

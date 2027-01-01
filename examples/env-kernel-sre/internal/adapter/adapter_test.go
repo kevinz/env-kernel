@@ -93,3 +93,59 @@ func TestMockProposalInputs(t *testing.T) {
 		t.Fatalf("unexpected correction input: %+v", correction)
 	}
 }
+
+func TestApplyAndVerifyRejectOutOfRootAndGitTargets(t *testing.T) {
+	repo := t.TempDir()
+	outside := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	run("init", "-b", "main")
+	if err := os.MkdirAll(filepath.Join(repo, "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "config/payment.yaml"), []byte("timeout_ms: 3000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "escape.yaml"), []byte("outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "escape-link")); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "config/payment.yaml")
+	run("-c", "user.name=demo", "-c", "user.email=demo@envkernel.io", "commit", "-m", "init")
+
+	in := contract.Input{PathRunID: "test-bounds", ToolConfig: map[string]string{"targetDir": repo}}
+	act := Activities{}
+	badTargets := []string{
+		"",
+		".",
+		"./",
+		"../escape.yaml",
+		"config/../../escape.yaml",
+		filepath.Join(outside, "escape.yaml"),
+		".git/config",
+		".git/hooks/post-commit",
+		".GIT/config",
+		"sub/.git/config",
+		`config\payment.yaml`,
+		"escape-link/escape.yaml",
+	}
+	for _, target := range badTargets {
+		p := contract.Proposal{Complete: true, Files: []string{target}, Target: target, Content: "x: 1\n", Digest: "sha256:bad"}
+		if _, err := act.Apply(context.Background(), in, p); err == nil {
+			t.Fatalf("Apply must reject target %q", target)
+		}
+		vres, verr := act.Verify(context.Background(), in, p, contract.ApplyResult{Operation: "op"})
+		if verr != nil {
+			t.Fatalf("Verify returned unexpected error for %q: %v", target, verr)
+		}
+		if vres.OK {
+			t.Fatalf("Verify must return OK=false for target %q, got %+v", target, vres)
+		}
+	}
+}

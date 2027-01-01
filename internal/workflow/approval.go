@@ -243,3 +243,11 @@ func waitForVerifiedApproval(
 		return approvalOutcome{Approved: true}, nil
 	}
 }
+
+func seal(ctx workflow.Context, act *Activities, in contract.Input, out contract.Output) (contract.Output, error) {
+	var sealed contract.Output
+	if err := workflow.ExecuteActivity(ctx, act.WriteEvidence, in, out).Get(ctx, &sealed); err != nil {
+		return out, err
+	}
+	return sealed, nil
+}

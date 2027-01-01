@@ -954,3 +954,121 @@ func TestReadToolGrantConditionsFieldByField(t *testing.T) {
 		}
 	})
 }
+
+func TestPathPatternNormalizationTargetsSecretsAndCanonicalSortDedup(t *testing.T) {
+	t.Run("forbidPaths with embedded dot/slash normalizes and blocks runtime path", func(t *testing.T) {
+		cases := []struct {
+			forbidPat   string
+			runtimePath string
+		}{
+			{"config/./critical/", "config/critical/db.yaml"},
+			{"config/./payment.yaml", "config/payment.yaml"},
+			{"config/.", "config/payment.yaml"},
+			{"././config/critical/", "config/critical/db.yaml"},
+			{".//config/critical/", "config/critical/db.yaml"},
+			{"config//critical//", "config/critical/db.yaml"},
+		}
+		for _, tc := range cases {
+			in := sampleCompileInput()
+			in.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{ForbidPaths: []string{tc.forbidPat}}
+			compiled, err := Compile(in)
+			if err != nil {
+				t.Fatalf("Compile(%q) failed: %v", tc.forbidPat, err)
+			}
+			ci := cedarInputFor(in)
+			ci.Approved = true
+			ci.ChangedPaths = []string{tc.runtimePath}
+			res, err := cedarpolicy.EvaluateCompiled(compiled.Digest, compiled.CedarText, ci)
+			if err != nil {
+				t.Fatalf("EvaluateCompiled(%q vs %q): %v", tc.forbidPat, tc.runtimePath, err)
+			}
+			if res.Decision != cedarpolicy.Deny || !strings.Contains(strings.Join(res.Reasons, "; "), "forbid-path-0") {
+				t.Fatalf("forbidPaths=[%q] vs %q must Deny with forbid-path-0, got %s (%v)",
+					tc.forbidPat, tc.runtimePath, res.Decision, res.Reasons)
+			}
+		}
+
+		// Degenerate dot/slash patterns must fail compile.
+		for _, bad := range []string{"", " ", ".", "./", "./.", ".//", "/", "//", "../x", "config/../x"} {
+			in := sampleCompileInput()
+			in.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{ForbidPaths: []string{bad}}
+			if _, err := Compile(in); err == nil {
+				t.Fatalf("expected degenerate/traversal pattern %q to fail Compile", bad)
+			}
+		}
+	})
+
+	t.Run("targetsSecrets rejects wildcard/dot secret patterns without false positives", func(t *testing.T) {
+		mustReject := []string{
+			"*",
+			"sec*",
+			"s*",
+			"*secrets*",
+			"*/x",
+			"*/api-key.yaml",
+			"app/sec*",
+			"app/secrets*",
+			"././secrets*",
+			"Secrets/",
+			"SECRETS/*",
+			"app/Secrets/",
+		}
+		for _, pat := range mustReject {
+			in := sampleCompileInput()
+			in.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{AllowedPaths: []string{pat}}
+			_, err := Compile(in)
+			var ce *CompileError
+			if !errors.As(err, &ce) || ce.Reason != ReasonRelaxationRejected {
+				t.Fatalf("allowedPaths=[%q] must fail with PolicyRelaxationRejected, got %v", pat, err)
+			}
+		}
+
+		mustAllowCompile := []string{
+			"config/*",
+			"config/*.yaml",
+			"app/config/",
+			"config/service-*.yaml",
+		}
+		for _, pat := range mustAllowCompile {
+			in := sampleCompileInput()
+			in.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{AllowedPaths: []string{pat}}
+			if _, err := Compile(in); err != nil {
+				t.Fatalf("benign allowedPaths=[%q] must compile cleanly, got %v", pat, err)
+			}
+		}
+	})
+
+	t.Run("canonical sort and dedup stabilize digest and condSnap across equivalent inputs", func(t *testing.T) {
+		makeComp := func(forbids, allows []string) CompiledPolicy {
+			in := sampleCompileInput()
+			in.ToolGrant.Spec.Conditions = &v1alpha1.ToolGrantConditions{
+				ForbidPaths:  forbids,
+				AllowedPaths: allows,
+			}
+			cp, err := Compile(in)
+			if err != nil {
+				t.Fatalf("Compile(%v, %v) failed: %v", forbids, allows, err)
+			}
+			return cp
+		}
+
+		c1 := makeComp([]string{"a/", "b/"}, []string{"config/", "app/"})
+		c2 := makeComp([]string{"b", "a"}, []string{"app", "config"})
+		c3 := makeComp([]string{"./a/.", "a/", "b//"}, []string{"./config/", "config", "app/."})
+
+		if c1.Digest != c2.Digest || c1.Digest != c3.Digest {
+			t.Fatalf("expected identical digests for equivalent path sets, got c1=%s c2=%s c3=%s",
+				c1.Digest, c2.Digest, c3.Digest)
+		}
+		snap := c3.Sources.ToolGrant.Conditions
+		if snap == nil || strings.Join(snap.ForbidPaths, ",") != "a,b" || strings.Join(snap.AllowedPaths, ",") != "app,config" {
+			t.Fatalf("expected normalized sorted deduplicated condSnap, got %+v", snap)
+		}
+
+		// Single-element forbidPaths keeps forbid-path-0 index unchanged.
+		single := makeComp([]string{"config/critical/"}, nil)
+		if !strings.Contains(single.CedarText, `grant:git-config-rollback-payment-config:forbid-path-0`) {
+			t.Fatalf("expected forbid-path-0 in single-element compiled policy:\n%s", single.CedarText)
+		}
+	})
+}

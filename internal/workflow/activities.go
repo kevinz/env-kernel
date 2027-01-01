@@ -34,10 +34,20 @@ func digest(s string) string {
 // structured proposal supplied by the context bundle; it never learns domain
 // content or executes anything itself.
 func (Activities) MockAgentProposal(ctx context.Context, in contract.Input, attempt int) (contract.Proposal, error) {
-	if in.ProposalTarget == "" {
+	if strings.TrimSpace(in.ProposalTarget) == "" {
 		return contract.Proposal{}, fmt.Errorf("mock proposal requires proposalTarget in input")
 	}
+	defaultTarget := in.Validation.RequiredTarget
+	if defaultTarget != "" {
+		if _, err := cedarpolicy.NormalizePath(defaultTarget); err != nil {
+			defaultTarget = ""
+		}
+	}
 	files := in.ProposalFiles
+	if len(files) > maxProposalFiles {
+		return incompleteProposal(in, attempt, defaultTarget, "mock",
+			fmt.Sprintf("proposal lists %d files, exceeding max %d", len(files), maxProposalFiles)), nil
+	}
 	if len(files) == 0 {
 		files = []string{in.ProposalTarget}
 	}
@@ -57,11 +67,38 @@ func (Activities) MockAgentProposal(ctx context.Context, in contract.Input, atte
 		p.Digest = contract.ProposalDigest(in, p)
 		return p, nil
 	}
+	complete := in.ProposalContent != ""
+	target := in.ProposalTarget
+	if complete {
+		normTarget, err := cedarpolicy.NormalizePath(target)
+		if err != nil {
+			return incompleteProposal(in, attempt, defaultTarget, "mock",
+				fmt.Sprintf("proposal target %q is invalid: %v", target, err)), nil
+		}
+		normFiles := make([]string, len(files))
+		targetInFiles := false
+		for i, f := range files {
+			if nf, nerr := cedarpolicy.NormalizePath(f); nerr == nil {
+				normFiles[i] = nf
+				if nf == normTarget {
+					targetInFiles = true
+				}
+			} else {
+				normFiles[i] = f
+			}
+		}
+		if !targetInFiles {
+			return incompleteProposal(in, attempt, defaultTarget, "mock",
+				fmt.Sprintf("proposal target %q must be included in proposal files", normTarget)), nil
+		}
+		target = normTarget
+		files = normFiles
+	}
 	p := contract.Proposal{
 		Attempt:  attempt,
-		Complete: in.ProposalContent != "",
+		Complete: complete,
 		Files:    files,
-		Target:   in.ProposalTarget,
+		Target:   target,
 		Content:  in.ProposalContent,
 		Summary:  in.ProposalSummary,
 		Source:   "mock",
@@ -145,7 +182,39 @@ func gateActionForSteps(steps []contract.StepSpec) string {
 	return contract.GateActionPropose
 }
 
+// effectiveProposalPaths returns the deduplicated union of p.Files and any
+// non-empty p.Target so a proposal bypassing AgentProposal can never omit its
+// write Target from Cedar path and blast-radius evaluation. Valid relative
+// paths are deduplicated by normalized form; malformed paths are kept verbatim
+// so CedarEvaluate fails closed with hard Deny.
+func effectiveProposalPaths(p contract.Proposal) []string {
+	if len(p.Files) == 0 && strings.TrimSpace(p.Target) == "" {
+		return nil
+	}
+	seenNorm := make(map[string]struct{}, len(p.Files)+1)
+	out := make([]string, 0, len(p.Files)+1)
+	add := func(raw string) {
+		if norm, err := cedarpolicy.NormalizePath(raw); err == nil {
+			if _, dup := seenNorm[norm]; dup {
+				return
+			}
+			seenNorm[norm] = struct{}{}
+			out = append(out, norm)
+			return
+		}
+		out = append(out, raw)
+	}
+	for _, f := range p.Files {
+		add(f)
+	}
+	if strings.TrimSpace(p.Target) != "" {
+		add(p.Target)
+	}
+	return out
+}
+
 func (Activities) CedarEvaluate(ctx context.Context, in contract.Input, p contract.Proposal, approved bool) (contract.GateResult, error) {
+	evalPaths := effectiveProposalPaths(p)
 	cedarIn := cedarpolicy.Input{
 		Principal:        in.Principal,
 		Action:           gateActionForSteps(in.Steps),
@@ -155,8 +224,8 @@ func (Activities) CedarEvaluate(ctx context.Context, in contract.Input, p contra
 		Risk:             in.Risk,
 		Approved:         approved,
 		ProposalComplete: p.Complete,
-		FilesChanged:     len(p.Files),
-		ChangedPaths:     p.Files,
+		FilesChanged:     len(evalPaths),
+		ChangedPaths:     evalPaths,
 	}
 	var (
 		r   cedarpolicy.Result
@@ -343,8 +412,7 @@ func newPolicyDecisionRecord(attempt int, stage, action string, in contract.Inpu
 	if action == "" {
 		action = contract.GateActionApply
 	}
-	paths := make([]string, len(p.Files))
-	copy(paths, p.Files)
+	paths := effectiveProposalPaths(p)
 	return contract.PolicyDecisionRecord{
 		Attempt:      attempt,
 		Stage:        stage,
@@ -358,7 +426,7 @@ func newPolicyDecisionRecord(attempt int, stage, action string, in contract.Inpu
 			Risk:             in.Risk,
 			Approved:         approved,
 			ProposalComplete: p.Complete,
-			FilesChanged:     len(p.Files),
+			FilesChanged:     len(paths),
 			ChangedPaths:     paths,
 		},
 		Decision:           gate.Decision,

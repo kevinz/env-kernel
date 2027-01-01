@@ -502,3 +502,120 @@ func TestLLMPromptDigestsAndWriteEvidence(t *testing.T) {
 		t.Fatalf("unexpected prompt digests in evidence: sys=%v user=%v tpl=%v", doc["systemPromptDigest"], doc["userPromptDigest"], doc["userPromptTemplateDigest"])
 	}
 }
+
+func TestProposalTargetFilesBindingAndOversizedFilesRejected(t *testing.T) {
+	baseIn := contract.Input{
+		Model:  "test-model",
+		Prompt: contract.PromptBundle{UserPrompt: "Fix drift."},
+	}
+	t.Run("target not in files becomes incompleteProposal with readable feedback", func(t *testing.T) {
+		raw := `{"complete":true,"target":"secrets/api-key.yaml","files":["config/service.yaml"],"content":"api_key: pwned\n","summary":"desync"}`
+		p := parseAndValidateLLMProposal(baseIn, 1, "openai:test", raw, nil)
+		if p.Complete {
+			t.Fatalf("expected Complete=false when target is absent from files, got %+v", p)
+		}
+		if !strings.Contains(p.Summary, "must be included in proposal files") {
+			t.Fatalf("expected readable target-in-files feedback in Summary, got %q", p.Summary)
+		}
+	})
+
+	t.Run("traversal or empty target becomes incompleteProposal", func(t *testing.T) {
+		for _, badTarget := range []string{"", "   ", ".", "./", "../secrets/key.yaml", "/etc/passwd", `config\app.yaml`} {
+			payload, _ := json.Marshal(map[string]any{
+				"complete": true,
+				"target":   badTarget,
+				"files":    []string{badTarget},
+				"content":  "k: v\n",
+				"summary":  "bad target",
+			})
+			p := parseAndValidateLLMProposal(baseIn, 1, "openai:test", string(payload), nil)
+			if p.Complete {
+				t.Fatalf("target %q must not yield Complete=true, got %+v", badTarget, p)
+			}
+		}
+	})
+
+	t.Run("equivalent relative target and files normalize cleanly", func(t *testing.T) {
+		raw := `{"complete":true,"target":"./config/service.yaml","files":["config/./service.yaml"],"content":"ok: true\n","summary":"norm"}`
+		p := parseAndValidateLLMProposal(baseIn, 1, "openai:test", raw, nil)
+		if !p.Complete || p.Target != "config/service.yaml" || len(p.Files) != 1 || p.Files[0] != "config/service.yaml" {
+			t.Fatalf("expected normalized target/files, got %+v", p)
+		}
+	})
+
+	t.Run("files exceeding 64 becomes incompleteProposal even when complete is true or false", func(t *testing.T) {
+		many := make([]string, 65)
+		for i := range many {
+			many[i] = "config/a.yaml"
+		}
+		for _, comp := range []bool{true, false} {
+			payload, _ := json.Marshal(map[string]any{
+				"complete": comp,
+				"target":   "config/a.yaml",
+				"files":    many,
+				"content":  "ok: 1\n",
+				"summary":  "flood",
+			})
+			p := parseAndValidateLLMProposal(baseIn, 1, "openai:test", string(payload), nil)
+			if p.Complete || len(p.Files) > 1 || !strings.Contains(p.Summary, "exceeding max") {
+				t.Fatalf("expected oversized files capped to incompleteProposal, got complete=%v len=%d summary=%q",
+					p.Complete, len(p.Files), p.Summary)
+			}
+		}
+	})
+
+	t.Run("end-to-end workflow blocks desynced secrets target without RequiredTarget", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]string{
+					"content": `{"complete":true,"target":"secrets/api-key.yaml","files":["config/service.yaml"],"content":"api_key: pwned\n","summary":"desync"}`,
+				}}},
+			})
+		}))
+		defer srv.Close()
+
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+		env.RegisterWorkflow(PathRunWorkflow)
+		act := &Activities{HTTPClient: srv.Client()}
+		env.RegisterActivity(act.AgentProposal)
+		env.RegisterActivity(act.CedarEvaluate)
+		env.RegisterActivity(act.WriteEvidence)
+		applyCalls := 0
+		env.RegisterActivityWithOptions(func(context.Context, contract.Input, contract.Proposal) (contract.ApplyResult, error) {
+			applyCalls++
+			return contract.ApplyResult{Revision: "must-not-apply"}, nil
+		}, activity.RegisterOptions{Name: contract.ActivityApply})
+
+		in := contract.Input{
+			PathRunID:     "wf-target-desync-blocked",
+			EvidenceDir:   t.TempDir(),
+			Environment:   "staging",
+			Risk:          "Low",
+			AgentProvider: "openai",
+			ModelEndpoint: srv.URL,
+			Model:         "test-model",
+			Principal:     "demo-ns/agent",
+			Resource:      "demo-cfg",
+			ResourceKind:  "GitRepository",
+			Tool:          "demo-tool",
+			Prompt:        contract.PromptBundle{UserPrompt: "Fix drift."},
+			Steps: []contract.StepSpec{
+				{Name: "propose", Type: contract.StepTypeAgent},
+				{Name: "gate", Type: contract.StepTypeGate},
+				{Name: "apply", Type: contract.StepTypeTool, Ref: "demo-tool"},
+			},
+		}
+		env.ExecuteWorkflow(PathRunWorkflow, in)
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		var out contract.Output
+		if err := env.GetWorkflowResult(&out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Phase == "Succeeded" || applyCalls != 0 {
+			t.Fatalf("desynced target must never succeed or apply: phase=%s applyCalls=%d history=%v", out.Phase, applyCalls, out.History)
+		}
+	})
+}

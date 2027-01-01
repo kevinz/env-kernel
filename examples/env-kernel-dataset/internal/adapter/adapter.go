@@ -79,6 +79,75 @@ func git(ctx context.Context, repo string, args ...string) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+func resolveTargetWithinRoot(targetDir, rawTarget string) (string, string, error) {
+	if rawTarget == "" || strings.TrimSpace(rawTarget) == "" {
+		return "", "", fmt.Errorf("proposal target is empty")
+	}
+	for i := 0; i < len(rawTarget); i++ {
+		if rawTarget[i] < 0x20 || rawTarget[i] == 0x7f {
+			return "", "", fmt.Errorf("control character in target %q", rawTarget)
+		}
+	}
+	if strings.Contains(rawTarget, "\\") {
+		return "", "", fmt.Errorf("backslash not allowed in target %q", rawTarget)
+	}
+	if strings.HasPrefix(rawTarget, "/") || filepath.IsAbs(rawTarget) {
+		return "", "", fmt.Errorf("absolute target path not allowed: %q", rawTarget)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rawTarget), "/") {
+		if seg == ".." {
+			return "", "", fmt.Errorf("parent traversal not allowed in target %q", rawTarget)
+		}
+		if strings.EqualFold(seg, ".git") {
+			return "", "", fmt.Errorf(".git path not allowed in target %q", rawTarget)
+		}
+	}
+	cleanRel := filepath.Clean(rawTarget)
+	cleanSlash := filepath.ToSlash(cleanRel)
+	if cleanSlash == "" || cleanSlash == "." || cleanSlash == ".." ||
+		strings.HasPrefix(cleanSlash, "../") || strings.HasPrefix(cleanSlash, "/") {
+		return "", "", fmt.Errorf("target %q escapes targetDir", rawTarget)
+	}
+	absRoot, err := filepath.Abs(targetDir)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve targetDir: %w", err)
+	}
+	absTarget, err := filepath.Abs(filepath.Join(absRoot, cleanRel))
+	if err != nil {
+		return "", "", fmt.Errorf("resolve target %q: %w", rawTarget, err)
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", "", fmt.Errorf("target %q escapes targetDir", rawTarget)
+	}
+	if realRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+		cur := absTarget
+		for {
+			fi, lerr := os.Lstat(cur)
+			if lerr == nil {
+				if cur == absTarget && fi.Mode()&os.ModeSymlink != 0 {
+					return "", "", fmt.Errorf("symlink target %q not allowed", rawTarget)
+				}
+				realCur, serr := filepath.EvalSymlinks(cur)
+				if serr != nil {
+					return "", "", fmt.Errorf("resolve symlink for %q: %w", rawTarget, serr)
+				}
+				realRel, rerr := filepath.Rel(realRoot, realCur)
+				if rerr != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) || filepath.IsAbs(realRel) {
+					return "", "", fmt.Errorf("target %q escapes targetDir via symlink", rawTarget)
+				}
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	return absTarget, cleanSlash, nil
+}
+
 // Apply is the generic apply activity (registered as contract.ActivityApply).
 // Idempotent by operation ID: a retry after commit returns the same revision.
 func (Activities) Apply(ctx context.Context, in contract.Input, p contract.Proposal) (contract.ApplyResult, error) {
@@ -92,6 +161,10 @@ func (Activities) Apply(ctx context.Context, in contract.Input, p contract.Propo
 	if targetDir == "" {
 		return contract.ApplyResult{}, fmt.Errorf("toolConfig.targetDir is required")
 	}
+	target, relTarget, err := resolveTargetWithinRoot(targetDir, p.Target)
+	if err != nil {
+		return contract.ApplyResult{}, err
+	}
 	operation := in.PathRunID + ":" + p.Digest
 	if _, err := os.Stat(filepath.Join(targetDir, ".git")); err != nil {
 		return contract.ApplyResult{}, fmt.Errorf("dataset repo not found at %s", targetDir)
@@ -99,14 +172,13 @@ func (Activities) Apply(ctx context.Context, in contract.Input, p contract.Propo
 	if log, err := git(ctx, targetDir, "log", "--all", "--grep", "envkernel-operation: "+operation, "--format=%H"); err == nil && log != "" {
 		return contract.ApplyResult{Revision: strings.Split(log, "\n")[0], Operation: operation, Duplicate: true}, nil
 	}
-	target := filepath.Join(targetDir, p.Target)
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return contract.ApplyResult{}, err
 	}
 	if err := os.WriteFile(target, []byte(p.Content), 0o644); err != nil {
 		return contract.ApplyResult{}, err
 	}
-	if _, err := git(ctx, targetDir, "add", p.Target); err != nil {
+	if _, err := git(ctx, targetDir, "add", "--", relTarget); err != nil {
 		return contract.ApplyResult{}, err
 	}
 	status, err := git(ctx, targetDir, "status", "--porcelain")
@@ -146,7 +218,22 @@ func (Activities) Verify(ctx context.Context, in contract.Input, p contract.Prop
 			Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: "missing-targetDir", Threshold: threshold, Passed: false}},
 		}, nil
 	}
-	data, err := os.ReadFile(filepath.Join(targetDir, p.Target))
+	target, _, err := resolveTargetWithinRoot(targetDir, p.Target)
+	if err != nil {
+		return contract.VerifyResult{
+			OK:     false,
+			Detail: fmt.Sprintf("invalid target %q: %v", p.Target, err),
+			Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: "invalid-target", Threshold: threshold, Passed: false}},
+		}, nil
+	}
+	if p.Target != "data/orders_daily.csv" {
+		return contract.VerifyResult{
+			OK:     false,
+			Detail: fmt.Sprintf("dataset adapter only verifies data/orders_daily.csv, got %q", p.Target),
+			Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: "invalid-target", Threshold: threshold, Passed: false}},
+		}, nil
+	}
+	data, err := os.ReadFile(target)
 	if err != nil {
 		return contract.VerifyResult{
 			OK:     false,

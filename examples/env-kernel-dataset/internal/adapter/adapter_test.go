@@ -77,4 +77,17 @@ func TestApplyIdempotentAndVerified(t *testing.T) {
 	if _, err := act.Apply(context.Background(), in, bad2); err == nil {
 		t.Fatal("duplicate-date proposal must be rejected by the adapter")
 	}
+
+	outside := t.TempDir()
+	for _, badTarget := range []string{"", "../escape.csv", filepath.Join(outside, "orders_daily.csv"), ".git/config", "data/../.git/config"} {
+		badT := p
+		badT.Target = badTarget
+		if _, err := act.Apply(context.Background(), in, badT); err == nil {
+			t.Fatalf("Apply must reject target %q", badTarget)
+		}
+		vres, verr := act.Verify(context.Background(), in, badT, first)
+		if verr != nil || vres.OK {
+			t.Fatalf("Verify must return OK=false without error for target %q, got res=%+v err=%v", badTarget, vres, verr)
+		}
+	}
 }

@@ -20,6 +20,11 @@ var policyText string
 // matches policy.cedar.
 const BaselineMaxFilesChanged int64 = 10
 
+// MaxEvaluatedPaths caps the number of deduplicated normalized paths sent into
+// Cedar PolicySet evaluation per Gate call after scanning all raw ChangedPaths
+// for path-traversal and touchesSecrets violations.
+const MaxEvaluatedPaths = 64
+
 const (
 	ActionApply         = "apply"
 	ActionPropose       = "propose"
@@ -155,10 +160,9 @@ func NormalizePath(raw string) (string, error) {
 	return clean, nil
 }
 
-func touchesSecrets(paths []string) bool {
-	for _, p := range paths {
-		clean := strings.TrimPrefix(p, "./")
-		if clean == "secrets" || strings.HasPrefix(clean, "secrets/") || strings.Contains(clean, "/secrets/") || strings.HasSuffix(clean, "/secrets") {
+func touchesSecrets(p string) bool {
+	for _, seg := range strings.Split(strings.TrimPrefix(p, "./"), "/") {
+		if strings.EqualFold(seg, "secrets") {
 			return true
 		}
 	}
@@ -213,8 +217,14 @@ func (e *Evaluator) Evaluate(in Input) (Result, error) {
 	}
 
 	var paths []string
+	secrets := false
 	if len(in.ChangedPaths) > 0 {
-		paths = make([]string, 0, len(in.ChangedPaths))
+		capHint := len(in.ChangedPaths)
+		if capHint > MaxEvaluatedPaths {
+			capHint = MaxEvaluatedPaths
+		}
+		uniquePaths := make([]string, 0, capHint)
+		seenPaths := make(map[string]struct{}, capHint)
 		for _, raw := range in.ChangedPaths {
 			norm, err := NormalizePath(raw)
 			if err != nil {
@@ -223,13 +233,30 @@ func (e *Evaluator) Evaluate(in Input) (Result, error) {
 					Reasons:  []string{"invalid path (traversal rejected): " + err.Error()},
 				}), nil
 			}
-			paths = append(paths, norm)
+			if touchesSecrets(norm) {
+				secrets = true
+			}
+			if _, dup := seenPaths[norm]; !dup {
+				seenPaths[norm] = struct{}{}
+				uniquePaths = append(uniquePaths, norm)
+			}
+		}
+		// Enforce FilesChanged >= deduplicated normalized ChangedPaths count
+		// (measured before MaxEvaluatedPaths capping): equivalent spellings of
+		// the same file (e.g. "config/a.yaml" and "./config/a.yaml") count as 1
+		// file rather than inflating blast radius, while a caller supplying N
+		// distinct paths can never under-report FilesChanged < N to bypass
+		// maxFilesChanged. Explicit higher FilesChanged values are preserved.
+		if len(uniquePaths) > in.FilesChanged {
+			in.FilesChanged = len(uniquePaths)
+		}
+		paths = uniquePaths
+		if len(paths) > MaxEvaluatedPaths {
+			paths = paths[:MaxEvaluatedPaths]
 		}
 	} else {
 		paths = []string{""}
 	}
-
-	secrets := touchesSecrets(paths)
 
 	// Step 1: evaluate the actual request against the compiled PolicySet.
 	allAllowed, matched1, reasons1, err := e.evalAllPaths(in, paths, secrets, in.Approved, in.ProposalComplete, in.FilesChanged)

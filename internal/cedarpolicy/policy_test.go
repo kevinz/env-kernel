@@ -1,6 +1,7 @@
 package cedarpolicy
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -471,4 +472,127 @@ func TestProposeActionSemanticsAndIsolation(t *testing.T) {
 	if _, err := Evaluate(badIn); err == nil {
 		t.Fatal("expected error for unsupported Cedar action")
 	}
+}
+
+func TestTouchesSecretsCaseInsensitiveAndBaselineDigestImmutable(t *testing.T) {
+	// Baseline policy.cedar must remain byte-for-byte unchanged.
+	const wantBaselineDigest = "sha256:ff92c583232b9186a36d73f9fdc6cba6ff469ed7917e02c211fa8e1ad93c53e0"
+	if got := PolicyDigest(); got != wantBaselineDigest {
+		t.Fatalf("BaselinePolicyDigest changed: got %q want %q", got, wantBaselineDigest)
+	}
+
+	for _, secretPath := range []string{
+		"Secrets/api-key.yaml",
+		"SECRETS/api-key.yaml",
+		"app/Secrets/token.yaml",
+		"app/SECRETS",
+		"Secrets",
+		"./Secrets/db.yaml",
+	} {
+		for _, act := range []string{ActionApply, ActionPropose} {
+			in := baseInput()
+			in.Action = act
+			in.Environment = "staging"
+			in.Risk = "Low"
+			in.Approved = true
+			in.ChangedPaths = []string{secretPath}
+			r, err := Evaluate(in)
+			if err != nil {
+				t.Fatalf("Evaluate(%s, %q) failed: %v", act, secretPath, err)
+			}
+			if r.Decision != Deny || !strings.Contains(strings.Join(r.Reasons, "; "), "forbid-secrets") {
+				t.Fatalf("path %q (%s) expected Deny with forbid-secrets, got %s (%v)",
+					secretPath, act, r.Decision, r.Reasons)
+			}
+		}
+	}
+}
+
+func TestEvaluateFilesChangedFloorAndMaxEvaluatedPathsCap(t *testing.T) {
+	t.Run("FilesChanged lifted to deduplicated ChangedPaths count without inflating duplicates", func(t *testing.T) {
+		// Under-reported FilesChanged=1 with 11 distinct paths must hit baseline >10 RejectWithFeedback.
+		distinct11 := make([]string, 11)
+		for i := range distinct11 {
+			distinct11[i] = fmt.Sprintf("config/svc-%d.yaml", i)
+		}
+		in := baseInput()
+		in.Approved = true
+		in.FilesChanged = 1
+		in.ChangedPaths = distinct11
+		res, err := Evaluate(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Decision != RejectWithFeedback || !strings.Contains(strings.Join(res.Reasons, "; "), "filesChanged=11") {
+			t.Fatalf("expected RejectWithFeedback with filesChanged=11, got %s (%v)", res.Decision, res.Reasons)
+		}
+
+		// Equivalent spellings of 1 file with FilesChanged=1 stay 1 file (Allow).
+		inDup := baseInput()
+		inDup.Approved = true
+		inDup.FilesChanged = 1
+		inDup.ChangedPaths = []string{"config/payment.yaml", "./config/./payment.yaml"}
+		resDup, err := Evaluate(inDup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resDup.Decision != Allow {
+			t.Fatalf("expected Allow for deduplicated single path, got %s (%v)", resDup.Decision, resDup.Reasons)
+		}
+	})
+
+	t.Run("paths beyond MaxEvaluatedPaths still scanned for traversal and secrets before capping", func(t *testing.T) {
+		makeMany := func(n int) []string {
+			out := make([]string, n)
+			for i := 0; i < n; i++ {
+				out[i] = fmt.Sprintf("config/item-%d.yaml", i)
+			}
+			return out
+		}
+
+		// 1. 5,000 benign paths capped cleanly -> RejectWithFeedback (not Allow, fast).
+		benign := makeMany(5000)
+		inBenign := baseInput()
+		inBenign.Approved = false
+		inBenign.ProposalComplete = false
+		inBenign.FilesChanged = 1 // under-reported; must lift to 5000
+		inBenign.ChangedPaths = benign
+		resBenign, err := Evaluate(inBenign)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resBenign.Decision != RejectWithFeedback {
+			t.Fatalf("expected RejectWithFeedback for 5000 benign paths, got %s (%v)", resBenign.Decision, resBenign.Reasons)
+		}
+
+		// 2. Trailing secrets path at index 200 (> MaxEvaluatedPaths=64) MUST remain hard Deny!
+		withTrailingSecret := makeMany(201)
+		withTrailingSecret[200] = "Secrets/api-key.yaml"
+		inSec := baseInput()
+		inSec.Approved = false
+		inSec.ProposalComplete = false
+		inSec.FilesChanged = len(withTrailingSecret)
+		inSec.ChangedPaths = withTrailingSecret
+		resSec, err := Evaluate(inSec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resSec.Decision != Deny || !strings.Contains(strings.Join(resSec.Reasons, "; "), "forbid-secrets") {
+			t.Fatalf("trailing secret beyond cap must still hard Deny, got %s (%v)", resSec.Decision, resSec.Reasons)
+		}
+
+		// 3. Trailing traversal path at index 200 (> MaxEvaluatedPaths=64) MUST remain hard Deny!
+		withTrailingTraversal := makeMany(201)
+		withTrailingTraversal[200] = "config/../../etc/passwd"
+		inTrav := baseInput()
+		inTrav.Approved = true
+		inTrav.ChangedPaths = withTrailingTraversal
+		resTrav, err := Evaluate(inTrav)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resTrav.Decision != Deny || !strings.Contains(strings.Join(resTrav.Reasons, "; "), "invalid path") {
+			t.Fatalf("trailing traversal beyond cap must still hard Deny, got %s (%v)", resTrav.Decision, resTrav.Reasons)
+		}
+	})
 }
