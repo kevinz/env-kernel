@@ -19,31 +19,9 @@ import (
 )
 
 func main() {
-	demo := flag.Bool("demo", false, "run the in-memory mock demo instead of the controller manager")
 	temporalAddr := flag.String("temporal", "127.0.0.1:7233", "Temporal frontend address; empty disables workflow integration")
 	evidenceDir := flag.String("evidence", "", "default evidence directory")
 	flag.Parse()
-
-	if *demo {
-		spec := v1alpha1.PathRunSpec{
-			GoldenPathRef: v1alpha1.ResourceRef{Kind: "GoldenPath", Name: "config-rollback"},
-			AgentRef:      v1alpha1.ResourceRef{Kind: "AgentDefinition", Name: "sre-agent"},
-			TargetRef:     v1alpha1.ResourceRef{Kind: "ResourceBinding", Name: "payment-config"},
-			DedupeKey:     "demo:payment-prod:config-rollback",
-		}
-		status, _, err := controller.ReconcileMock(spec, v1alpha1.PathRunStatus{}, v1alpha1.RiskHigh, "prod")
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		status, result, err := controller.ReconcileMock(spec, status, v1alpha1.RiskHigh, "prod")
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		fmt.Printf("phase=%s step=%s gate=%s reasons=%v\n", status.Phase, status.CurrentStep, result.Decision, result.Reasons)
-		return
-	}
 
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))

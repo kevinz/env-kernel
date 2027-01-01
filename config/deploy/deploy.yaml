@@ -317,7 +317,8 @@ spec:
             - -temporal
             - temporal.envkernel-system.svc.cluster.local:7233
           volumeMounts:
-            - {name: data, mountPath: /data}
+            # Scope the extension Executor to the payment-config subtree only; it cannot see /data/evidence.
+            - {name: data, mountPath: /data/payment-config, subPath: payment-config}
           resources:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {memory: 256Mi}
@@ -325,9 +326,11 @@ spec:
         - name: data
           persistentVolumeClaim: {claimName: envkernel-demo-data}
 ---
-# Scene 5 default agent body: an unauthenticated OpenAI-compatible endpoint
-# with no GPU or key required. Override with MODEL_ENDPOINT to use a real
-# unauthenticated model (API-key auth is not yet supported).
+# Scene 5 default agent body: an in-cluster OpenAI-compatible fake-model
+# endpoint requiring no GPU or API key. Override with MODEL_ENDPOINT (+ MODEL)
+# to use a real endpoint; when ENVKERNEL_LLM_API_KEY (or OPENAI_API_KEY) is
+# injected into the Executor (envkernel-worker) pod, internal/workflow/llm.go
+# sends it as an Authorization: Bearer header.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

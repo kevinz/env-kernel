@@ -759,19 +759,9 @@ func TestProjectWorkflowStateHandlesCanceledAndTerminated(t *testing.T) {
 	}
 }
 
-func TestSuspendedMockDriverAndReconcileMockTwoPhase(t *testing.T) {
+func TestSuspendedMockDriverTwoPhase(t *testing.T) {
 	spec := validSpec()
 	spec.Suspended = true
-
-	// ReconcileMock: unstarted -> Pending/Suspended; started -> Cancelled/EmergencyStopped.
-	st1, _, err := ReconcileMock(spec, v1alpha1.PathRunStatus{}, v1alpha1.RiskHigh, "prod")
-	if err != nil || st1.Phase != v1alpha1.PathRunPending || st1.CurrentStep != "Suspended" {
-		t.Fatalf("ReconcileMock unstarted suspended got status=%+v err=%v", st1, err)
-	}
-	st2, _, err := ReconcileMock(spec, v1alpha1.PathRunStatus{Phase: v1alpha1.PathRunRunning, WorkflowID: "pathrun-mock"}, v1alpha1.RiskHigh, "prod")
-	if err != nil || st2.Phase != v1alpha1.PathRunCancelled || st2.CurrentStep != "EmergencyStopped" {
-		t.Fatalf("ReconcileMock started suspended should reach Cancelled/EmergencyStopped, got status=%+v err=%v", st2, err)
-	}
 
 	// Reconciler mockDriver: started -> Cancelled/EmergencyStopped (winning over Approved); unstarted -> Pending/Suspended.
 	scheme := newTestScheme(t)

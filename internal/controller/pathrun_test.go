@@ -135,21 +135,6 @@ func TestPathRunSpecImmutableExceptSuspend(t *testing.T) {
 	}
 }
 
-func TestMockHighRiskProdWaitsApproval(t *testing.T) {
-	spec := validSpec()
-	status, _, err := ReconcileMock(spec, v1alpha1.PathRunStatus{}, v1alpha1.RiskHigh, "prod")
-	if err != nil {
-		t.Fatal(err)
-	}
-	status, result, err := ReconcileMock(spec, status, v1alpha1.RiskHigh, "prod")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status.Phase != v1alpha1.PathRunWaitingApproval || result.Decision != cedarpolicy.RequireApproval {
-		t.Fatalf("got phase=%s decision=%s", status.Phase, result.Decision)
-	}
-}
-
 func TestCedarGateDeniesSecrets(t *testing.T) {
 	result, err := cedarpolicy.Evaluate(cedarpolicy.Input{
 		Principal:        "payment-prod/sre-agent",
@@ -448,8 +433,8 @@ func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
 	if err := c.Get(context.Background(), req.NamespacedName, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status.Phase != v1alpha1.PathRunWaitingApproval || got.Status.ApprovalRef == nil {
-		t.Fatalf("expected WaitingApproval with ApprovalRef, got %+v", got.Status)
+	if got.Status.Phase != v1alpha1.PathRunWaitingApproval || got.Status.CurrentStep != "Approval" || got.Status.ApprovalRef == nil {
+		t.Fatalf("expected WaitingApproval/Approval with ApprovalRef, got %+v", got.Status)
 	}
 
 	// Approve -> Succeeded.

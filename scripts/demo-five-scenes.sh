@@ -7,10 +7,10 @@
 #
 # Everything runs inside the local cluster created by scripts/up.sh:
 # controller, worker, Temporal and the demo Git repo are in-cluster.
-# Scene 5 swaps the agent body mock -> unauthenticated (no-API-key)
-# OpenAI-compatible endpoint (in-cluster fake-model by default; set
-# MODEL_ENDPOINT + MODEL to use a real no-key model reachable from the
-# Executor (envkernel-worker) pod).
+# Scene 5 swaps the agent body mock -> OpenAI-compatible endpoint (in-cluster
+# fake-model by default, requiring no API key; set MODEL_ENDPOINT + MODEL to
+# use a real endpoint reachable from the Executor (envkernel-worker) pod — when
+# ENVKERNEL_LLM_API_KEY is injected into that pod, llm.go sends Authorization: Bearer).
 #
 # Safety: creates only timestamped PathRuns in payment-prod, scales the
 # demo worker deployment in scene 4 and restores it. Nothing else is touched.

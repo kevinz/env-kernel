@@ -2,10 +2,10 @@
 
 ## Status
 
-- **Run status:** `PENDING` (no live model evidence committed yet)
-- **Date:** `TBD`
-- **Model:** `TBD`
-- **Endpoint:** `TBD` (do not record credentials or private internal keys)
+- **Run status:** `VERIFIED` (evidence committed in repo: [`evidence.json`](evidence.json) + [`prompt.txt`](prompt.txt); `phase=Succeeded` across 2 rounds: `attempt=1` `RejectWithFeedback` on `filesChanged=2` → `attempt=2` `Allow` on `filesChanged=1`, 2 digest-only `readResults`)
+- **Date:** not recorded in `evidence.json` (evidence committed in repo)
+- **Model:** `nvidia/nemotron-3.5-lightning-30b-a3b` (`agentProvider=openai`)
+- **Endpoint:** OpenAI-compatible authenticated endpoint (endpoint URL and credentials not recorded)
 - **CI replay fixture:** `internal/workflow/testdata/batchc_real_model_replay.json` (**constructed synthetic sample**, not live LLM output)
 
 ## Honest Scope & Boundaries

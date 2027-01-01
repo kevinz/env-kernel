@@ -1,7 +1,7 @@
 GO ?= go
 IMAGE_TAG ?= dev
 
-.PHONY: test vet demo mock-demo up down fmt build images verify ci release
+.PHONY: test vet demo up down fmt build images verify ci release
 # One command, out of the box: local cluster + in-cluster kernel + five scenes.
 # Requires Docker, bash, and curl/wget (if tools are missing); reuses host kubectl/k3d/kind or fetches pinned copies into .tools/.
 demo:
@@ -13,9 +13,6 @@ up:
 
 down:
 	./scripts/down.sh
-
-mock-demo:
-	$(GO) run ./cmd/envkernel-controller -demo
 
 test:
 	$(GO) test ./...
@@ -31,7 +28,6 @@ build:
 	$(GO) build -o bin/envkernel-worker ./cmd/envkernel-worker
 	$(GO) build -o bin/sre-worker ./examples/env-kernel-sre/cmd/sre-worker
 	$(GO) build -o bin/fake-model ./cmd/fake-model
-	# Legacy M2 direct-to-Temporal debug CLI (cmd/envkernel-demo) is excluded from default builds.
 
 images:
 	@build_args=""; host_net=""; \

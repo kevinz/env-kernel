@@ -39,7 +39,10 @@
     "namespace": "payment-prod",
     "annotations": {
       "envkernel.io/prompt-system": "You are an SRE agent inside a governed Golden Path. You only propose structured JSON; you never execute. Output JSON only.",
-      "envkernel.io/prompt-user": "Incident: payment-prod latency SLO breached after a config change.\nCurrent config/payment.yaml:\n{{context}}\nLast known good values: timeout_ms 3000, retries 2, feature_flag stable.\nPropose rolling back ONLY config/payment.yaml to the last known good values.\nReturn ONLY a JSON object, no markdown, with fields:\n{\"complete\":true,\"files\":[\"config/payment.yaml\"],\"target\":\"config/payment.yaml\",\"content\":\"<full file content>\",\"summary\":\"<one line>\"}",
+      # prompt-user intentionally omits target answer values; validator-* and
+      # mock-proposal-* below are platform-side deterministic fixtures that are
+      # never injected into the LLM prompt.
+      "envkernel.io/prompt-user": "Incident: payment-prod latency SLO breached after a config change.\nCurrent config/payment.yaml:\n{{context}}\nPropose a conservative rollback for ONLY config/payment.yaml to restore latency and retry stability.\nReturn ONLY a JSON object, no markdown, with fields:\n{\"complete\":true,\"files\":[\"config/payment.yaml\"],\"target\":\"config/payment.yaml\",\"content\":\"<full file content>\",\"summary\":\"<one line>\"}",
       "envkernel.io/prompt-context-file": "config/payment.yaml",
       "envkernel.io/validator-target": "config/payment.yaml",
       "envkernel.io/validator-contains": "timeout_ms: 3000\nretries: 2\nfeature_flag: stable",
