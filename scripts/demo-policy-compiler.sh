@@ -169,7 +169,7 @@ act1_max_files() {
 
   patch_conditions '{"maxFilesChanged":3}'
   apply_pathrun "$NS" "$r_tight" "config/a.yaml" "$files"
-  wait_for "$NS" "$r_tight" "Failed/Failed" || return 1
+  wait_for "$NS" "$r_tight" "Failed/Gate" || return 1
   local d_tight b_tight ev
   d_tight="$(field "$NS" "$r_tight" '{.status.pinned.policyDigest}')"
   b_tight="$(field "$NS" "$r_tight" '{.status.pinned.baselinePolicyDigest}')"
