@@ -67,7 +67,8 @@ func resolvedFixture() (*v1alpha1.PathRun, *resolvedRefs) {
 		},
 		Adapter: &v1alpha1.ToolAdapter{
 			ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "payment-prod"},
-			Spec:       v1alpha1.ToolAdapterSpec{Tool: "git-config-rollback", TaskQueue: "env-kernel-tools-sre"},
+			Spec: v1alpha1.ToolAdapterSpec{Tool: "git-config-rollback", TaskQueue: "env-kernel-tools-sre",
+				Verify: v1alpha1.CapabilityDeclaration{Supported: true, Activity: "Verify"}},
 		},
 		Tool: "git-config-rollback",
 	}
@@ -213,7 +214,8 @@ func baseToolGrantTestObjects() []client.Object {
 		},
 		&v1alpha1.ToolAdapter{
 			ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "payment-prod"},
-			Spec:       v1alpha1.ToolAdapterSpec{Tool: "git-config-rollback", TaskQueue: "env-kernel-tools-sre"},
+			Spec: v1alpha1.ToolAdapterSpec{Tool: "git-config-rollback", TaskQueue: "env-kernel-tools-sre",
+				Verify: v1alpha1.CapabilityDeclaration{Supported: true, Activity: "Verify"}},
 		},
 	}
 }

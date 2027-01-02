@@ -403,6 +403,19 @@ func TestNegativeRelaxationAndInjectionCases(t *testing.T) {
 	}
 }
 
+func decisionRank(d cedarpolicy.Decision) int {
+	switch d {
+	case cedarpolicy.Allow:
+		return 3
+	case cedarpolicy.RequireApproval:
+		return 2
+	case cedarpolicy.RejectWithFeedback:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func TestMonotonicityProperty1000(t *testing.T) {
 	const seed int64 = 20261225
 	const trials = 1000
@@ -424,9 +437,14 @@ func TestMonotonicityProperty1000(t *testing.T) {
 		"secrets/key.yaml",
 		"app/secrets/tok.yaml",
 		"docs/readme.md",
+		"Secrets/api-key.yaml",
+		"app/Secrets/tok.yaml",
+		"config/./app.yaml",
+		"config/prod/deep/nested.yaml",
 	}
-	forbidPool := []string{"config/critical/", "infra/", "docs/", "app/service.yaml", "config/*.tmp"}
-	allowPool := []string{"config/", "app/", "infra/", "docs/"}
+	forbidPool := []string{"config/critical/", "infra/", "docs/", "app/service.yaml", "config/*.tmp",
+		"config/./critical/", "./infra/", "config//critical/", "CONFIG/"}
+	allowPool := []string{"config/", "app/", "infra/", "docs/", "config/*.yaml", "./config/", "config/./", "app/*.yaml"}
 
 	for i := 0; i < trials; i++ {
 		env := envs[rng.Intn(len(envs))]
@@ -535,14 +553,39 @@ func TestMonotonicityProperty1000(t *testing.T) {
 			if err != nil {
 				t.Fatalf("trial %d (%s) compiled eval error: %v", i, act, err)
 			}
-			// Monotonicity invariants:
-			// 1. If baseline != Allow, compiled must NEVER be Allow.
-			if baseRes.Decision != cedarpolicy.Allow && compRes.Decision == cedarpolicy.Allow {
-				t.Fatalf("trial %d (%s) RELAXATION: baseline=%s compiled=Allow req=%+v cond=%+v", i, act, baseRes.Decision, req, cond)
+			// Monotonicity invariant (four-state total order): pure-forbid
+			// compilation can only move Allow > RequireApproval >
+			// RejectWithFeedback > Deny downward, never upward. This subsumes
+			// "baseline != Allow => compiled != Allow" and "Deny stays Deny",
+			// and also forbids RejectWithFeedback -> RequireApproval.
+			if decisionRank(compRes.Decision) > decisionRank(baseRes.Decision) {
+				t.Fatalf("trial %d (%s) RELAXATION: baseline=%s compiled=%s req=%+v cond=%+v", i, act, baseRes.Decision, compRes.Decision, req, cond)
 			}
-			// 2. If baseline == Deny, compiled MUST remain Deny.
-			if baseRes.Decision == cedarpolicy.Deny && compRes.Decision != cedarpolicy.Deny {
-				t.Fatalf("trial %d (%s) RELAXATION: baseline=Deny compiled=%s req=%+v cond=%+v", i, act, compRes.Decision, req, cond)
+			// Progressive tightening (every 10th trial): adding conditions
+			// must never raise the decision rank either.
+			if i%10 == 0 {
+				tighter := *cond
+				tighter.RequireApproval = boolPtr(true)
+				tighter.ForbidPaths = append(append([]string{}, cond.ForbidPaths...), "docs/")
+				inT := in
+				grantT := *in.ToolGrant
+				grantT.Spec.Conditions = &tighter
+				inT.ToolGrant = &grantT
+				compiledT, err := Compile(inT)
+				if err != nil {
+					t.Fatalf("trial %d tighter compile failed: %v", i, err)
+				}
+				evT, err := cedarpolicy.NewEvaluator(fmt.Sprintf("prop-tight-%d", i), compiledT.CedarText)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tightRes, err := evT.Evaluate(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if decisionRank(tightRes.Decision) > decisionRank(compRes.Decision) {
+					t.Fatalf("trial %d (%s) PROGRESSIVE RELAXATION: compiled=%s tighter=%s req=%+v", i, act, compRes.Decision, tightRes.Decision, req)
+				}
 			}
 		}
 	}

@@ -149,7 +149,6 @@ spec:
     - {name: approve, type: Approval}
     - {name: apply, type: Tool, ref: dataset-correction}
     - {name: verify, type: Verify}
-    - {name: compensate, type: Compensate}
 ---
 # ToolAdapter registration for the dataset-correction tool (ADR-0005 C1).
 # Platform/provider-managed; routing comes from here, never PathRun inputs.

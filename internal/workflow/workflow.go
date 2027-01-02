@@ -37,7 +37,16 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			record(msg)
 		}
 		out.Phase, state.Phase, state.Step = phase, phase, step
+		out.TerminalStep, out.TerminalReason = step, msg
 		return seal(ctx, &act, in, out)
+	}
+	// activityFail seals Evidence on activity error (retries exhausted);
+	// external cancellation returns the raw error (sealing cannot complete).
+	activityFail := func(step string, err error) (contract.Output, error) {
+		if ctx.Err() != nil {
+			return out, err
+		}
+		return fail("Failed", step, "activity failed at "+step+": "+err.Error())
 	}
 	stop := newStopController(ctx, &act, in.PathRunID, record)
 	if in.LockedGoldenPathDigest != "" {
@@ -49,7 +58,7 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 		record(msg)
 	} else if in.ToolGrant != "" {
 		record("toolGrant=" + in.ToolGrant)
-	}
+	} // digest provenance record
 	if err := contract.ValidateSteps(in.Steps); err != nil {
 		return fail("Failed", "StepValidation", err.Error())
 	}
@@ -58,16 +67,7 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 		StartToCloseTimeout: 180 * time.Second,
 		RetryPolicy:         &temporal.RetryPolicy{InitialInterval: time.Second, BackoffCoefficient: 2, MaximumAttempts: 2},
 	})
-	toolOpts := func(q string) workflow.Context {
-		opts := workflow.ActivityOptions{
-			StartToCloseTimeout: 120 * time.Second,
-			RetryPolicy:         &temporal.RetryPolicy{InitialInterval: time.Second, BackoffCoefficient: 2, MaximumAttempts: 3},
-		}
-		if q != "" {
-			opts.TaskQueue = q
-		}
-		return workflow.WithActivityOptions(ctx, opts)
-	}
+	toolOpts := func(q string) workflow.Context { return toolActivityCtx(ctx, q) }
 
 	var (
 		readContexts                                []contract.ReadContext
@@ -97,7 +97,7 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			readIn.ToolGrant, readIn.ToolConfig = step.ToolGrant, step.ToolConfig
 			var res contract.ReadResult
 			if stopped, err := stop.runActivity(ctx, toolOpts(step.ToolTaskQueue), contract.ActivityRead, &res, readIn, step); err != nil {
-				return out, err
+				return activityFail(step.Name, err)
 			} else if stopped {
 				return stop.finishPreApply(ctx, in, out, &state, step.Name)
 			}
@@ -116,7 +116,7 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			agentIn := in
 			agentIn.Prompt.ReadContexts = readContexts
 			if stopped, err := stop.runActivity(ctx, proposalCtx, act.AgentProposal, &proposal, agentIn, attempt, feedback); err != nil {
-				return out, err
+				return activityFail("AgentProposal", err)
 			} else if stopped {
 				return stop.finishPreApply(ctx, in, out, &state, "AgentProposal")
 			}
@@ -127,7 +127,7 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			state.Step = "Gate"
 			var gate contract.GateResult
 			if stopped, err := stop.runActivity(ctx, ctx, act.CedarEvaluate, &gate, in, proposal, approved); err != nil {
-				return out, err
+				return activityFail("Gate", err)
 			} else if stopped {
 				return stop.finishPreApply(ctx, in, out, &state, "Gate")
 			}
@@ -137,7 +137,7 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			case "Allow":
 				gateAllowedAction = gateAction
 			case "Deny":
-				return fail("Denied", "Gate", "")
+				return fail("Denied", "Gate", strings.Join(gate.Reasons, "; "))
 			case "RejectWithFeedback":
 				feedback = strings.Join(gate.Reasons, "; ")
 				record("gate feedback: " + feedback)
@@ -156,11 +156,12 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 
 		case contract.StepTypeApproval:
 			if !needsApproval {
+				record("approval skipped step=" + step.Name + " (not required by gate)")
 				continue
 			}
 			res, err := waitForVerifiedApproval(ctx, &act, stop, in, proposal, &state, record)
 			if err != nil {
-				return out, err
+				return activityFail("Approval", err)
 			}
 			if res.Stopped {
 				return stop.finishPreApply(ctx, in, out, &state, "Approval")
@@ -171,14 +172,14 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 			approved, needsApproval, state.Phase = true, false, "Running"
 			var gate2 contract.GateResult
 			if stopped, err := stop.runActivity(ctx, ctx, act.CedarEvaluate, &gate2, in, proposal, approved); err != nil {
-				return out, err
+				return activityFail("Gate", err)
 			} else if stopped {
 				return stop.finishPreApply(ctx, in, out, &state, "Gate")
 			}
 			record(formatGateRecord("gate after approval", gate2))
 			out.PolicyDecisions = append(out.PolicyDecisions, newPolicyDecisionRecord(attempt, "post-approval", gateAction, in, proposal, approved, gate2))
 			if gate2.Decision != "Allow" {
-				return fail("Denied", "Gate", "")
+				return fail("Denied", "Gate", strings.Join(gate2.Reasons, "; "))
 			}
 			gateAllowedAction = gateAction
 
@@ -215,10 +216,9 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 				if stop.checkPending(ctx) {
 					return stop.finishPostApply(ctx, toolCtx, in, proposal, apply, false, out, &state, "ToolApply")
 				}
-				if in.Credential != nil && in.Credential.Required {
-					return fail("Failed", "CredentialBroker", "credential broker failed: "+err.Error())
-				}
-				return out, err
+				// Broker refusals arrive as CredentialDenied (err == nil); a
+				// non-nil err is the tool's own failure, not the broker's.
+				return activityFail("ToolApply", err)
 			}
 			if apply.CredentialDenied != "" {
 				if stop.checkPending(ctx) {
@@ -267,10 +267,11 @@ func PathRunWorkflow(ctx workflow.Context, in contract.Input) (contract.Output, 
 
 		case contract.StepTypeCompensate:
 			if !verFailed {
+				record("compensate skipped step=" + step.Name + " (verify passed)")
 				continue
 			}
+			state.Step = "Compensate"
 			if in.CompensateDeclared {
-				state.Step = "Compensate"
 				var comp contract.CompensateResult
 				compErr := workflow.ExecuteActivity(toolCtx, contract.ActivityCompensate, in, proposal, applyRes, verifyRes).Get(ctx, &comp)
 				if compErr != nil || !comp.OK {

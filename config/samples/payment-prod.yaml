@@ -97,10 +97,6 @@
       {
         "name": "verify",
         "type": "Verify"
-      },
-      {
-        "name": "compensate",
-        "type": "Compensate"
       }
     ]
   }

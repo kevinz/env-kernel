@@ -153,6 +153,7 @@
                     "properties": {
                       "environments": {
                         "type": "array",
+                        "maxItems": 32,
                         "items": {
                           "type": "string"
                         }
@@ -166,12 +167,14 @@
                       },
                       "forbidPaths": {
                         "type": "array",
+                        "maxItems": 64,
                         "items": {
                           "type": "string"
                         }
                       },
                       "allowedPaths": {
                         "type": "array",
+                        "maxItems": 64,
                         "items": {
                           "type": "string"
                         }

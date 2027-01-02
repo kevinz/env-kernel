@@ -105,6 +105,13 @@ func hasControlChar(s string) bool {
 // allowedInputs list contains only valid, unique (case-insensitive),
 // non-reserved input keys.
 func ValidateGoldenPathAllowedInputs(allowedInputs []string) error {
+	if len(allowedInputs) > maxPathRunInputKeys {
+		return &refLookupError{
+			step:   "InputValidation",
+			reason: "AllowedInputsInvalid",
+			err:    fmt.Errorf("goldenPath allowedInputs has %d entries (max %d)", len(allowedInputs), maxPathRunInputKeys),
+		}
+	}
 	if len(allowedInputs) == 0 {
 		return nil
 	}

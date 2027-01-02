@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
 	"envkernel.io/kernel/pkg/contract"
@@ -250,4 +251,16 @@ func seal(ctx workflow.Context, act *Activities, in contract.Input, out contract
 		return out, err
 	}
 	return sealed, nil
+}
+
+// toolActivityCtx builds bounded-retry activity options for tool queues.
+func toolActivityCtx(ctx workflow.Context, queue string) workflow.Context {
+	opts := workflow.ActivityOptions{
+		StartToCloseTimeout: 120 * time.Second,
+		RetryPolicy:         &temporal.RetryPolicy{InitialInterval: time.Second, BackoffCoefficient: 2, MaximumAttempts: 3},
+	}
+	if queue != "" {
+		opts.TaskQueue = queue
+	}
+	return workflow.WithActivityOptions(ctx, opts)
 }

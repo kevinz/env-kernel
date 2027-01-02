@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"regexp"
+	"strings"
 )
 
 const (
@@ -113,6 +114,16 @@ func BytesDigest(data []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+const expectedStepGrammar = "expected: ReadTool{0,4} -> Agent -> Gate [-> Approval] -> Tool [-> Verify [-> Compensate]] (or ReadTool{0,4} -> Agent -> Gate)"
+
+func formatStepSeq(steps []StepSpec) string {
+	parts := make([]string, len(steps))
+	for i, st := range steps {
+		parts[i] = fmt.Sprintf("%d:%s(%s)", i, st.Name, st.Type)
+	}
+	return "actual: [" + strings.Join(parts, " -> ") + "]; " + expectedStepGrammar
+}
+
 // ValidateSteps enforces the single-track GoldenPath step grammar and
 // identifier rules (ReadTool{0,4} Agent Gate [Approval] Tool [Verify [Compensate]]
 // or ReadTool{0,4} Agent Gate). Both the controller and PathRunWorkflow call
@@ -137,7 +148,7 @@ func ValidateSteps(steps []StepSpec) error {
 		if _, dup := seen[s.Name]; dup {
 			return &StepValidationError{
 				Reason:  ReasonStepNameDuplicate,
-				Message: fmt.Sprintf("duplicate step name %q", s.Name),
+				Message: fmt.Sprintf("duplicate step name %q at step[%d]; %s", s.Name, i, formatStepSeq(steps)),
 			}
 		}
 		seen[s.Name] = struct{}{}
@@ -169,7 +180,7 @@ func ValidateSteps(steps []StepSpec) error {
 		default:
 			return &StepValidationError{
 				Reason:  ReasonStepTypeUnknown,
-				Message: fmt.Sprintf("step %q has unknown type %q", s.Name, s.Type),
+				Message: fmt.Sprintf("step[%d] %q has unknown type %q; %s", i, s.Name, s.Type, formatStepSeq(steps)),
 			}
 		}
 		counts[s.Type]++
@@ -181,20 +192,20 @@ func ValidateSteps(steps []StepSpec) error {
 	if agentN != 1 || gateN != 1 || gateIdx != agentIdx+1 {
 		return &StepValidationError{
 			Reason:  ReasonStepOrderInvalid,
-			Message: "steps must contain one Agent immediately followed by one Gate",
+			Message: "steps must contain one Agent immediately followed by one Gate; " + formatStepSeq(steps),
 		}
 	}
 	if len(readIdxs) > MaxReadToolSteps {
 		return &StepValidationError{
 			Reason:  ReasonStepOrderInvalid,
-			Message: fmt.Sprintf("steps declare %d ReadTool steps (max %d)", len(readIdxs), MaxReadToolSteps),
+			Message: fmt.Sprintf("steps declare %d ReadTool steps (max %d); %s", len(readIdxs), MaxReadToolSteps, formatStepSeq(steps)),
 		}
 	}
 	for _, ri := range readIdxs {
 		if ri >= agentIdx {
 			return &StepValidationError{
 				Reason:  ReasonStepOrderInvalid,
-				Message: "ReadTool step must appear before Agent",
+				Message: "ReadTool step must appear before Agent; " + formatStepSeq(steps),
 			}
 		}
 	}
@@ -203,37 +214,37 @@ func ValidateSteps(steps []StepSpec) error {
 	if toolN > 1 || (toolN == 1 && toolIdx <= gateIdx) {
 		return &StepValidationError{
 			Reason:  ReasonStepOrderInvalid,
-			Message: "steps allow at most one Tool step after Gate",
+			Message: "steps allow at most one Tool step after Gate; " + formatStepSeq(steps),
 		}
 	}
 	if toolN == 0 && (appN > 0 || verN > 0 || compN > 0) {
 		return &StepValidationError{
 			Reason:  ReasonStepRequiresTool,
-			Message: "Approval/Verify/Compensate steps require a Tool step",
+			Message: "Approval/Verify/Compensate steps require a Tool step; " + formatStepSeq(steps),
 		}
 	}
 	if appN > 1 || (appN == 1 && (appIdx != gateIdx+1 || toolIdx != appIdx+1)) {
 		return &StepValidationError{
 			Reason:  ReasonStepOrderInvalid,
-			Message: "Approval must appear immediately between Gate and Tool",
+			Message: "Approval must appear immediately between Gate and Tool; " + formatStepSeq(steps),
 		}
 	}
 	if toolN == 1 && appN == 0 && toolIdx != gateIdx+1 {
 		return &StepValidationError{
 			Reason:  ReasonStepOrderInvalid,
-			Message: "Tool must immediately follow Gate (or Approval)",
+			Message: "Tool must immediately follow Gate (or Approval); " + formatStepSeq(steps),
 		}
 	}
 	if verN > 1 || (verN == 1 && verIdx != toolIdx+1) {
 		return &StepValidationError{
 			Reason:  ReasonStepOrderInvalid,
-			Message: "Verify must immediately follow Tool",
+			Message: "Verify must immediately follow Tool; " + formatStepSeq(steps),
 		}
 	}
 	if compN > 1 || (compN == 1 && (verN == 0 || compIdx != verIdx+1)) {
 		return &StepValidationError{
 			Reason:  ReasonStepOrderInvalid,
-			Message: "Compensate must immediately follow Verify",
+			Message: "Compensate must immediately follow Verify; " + formatStepSeq(steps),
 		}
 	}
 	return nil

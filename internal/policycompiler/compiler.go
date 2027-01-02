@@ -438,7 +438,7 @@ func Compile(in CompileInput) (CompiledPolicy, error) {
 			if cond.RequireApproval != nil {
 				if !*cond.RequireApproval {
 					return CompiledPolicy{}, relaxationErr(
-						"read toolGrant %q sets conditions.requireApproval=false, which attempts to relax the platform baseline", rg.Name)
+						"read toolGrant %q sets conditions.requireApproval=false, which attempts to relax the platform baseline; omit the field to inherit the baseline or set it to true to tighten", rg.Name)
 				}
 				return CompiledPolicy{}, readCondUnsupportedErr(
 					"read toolGrant %q sets conditions.requireApproval=true, unsupported for ReadTool (runs before Gate/Approval); split into dedicated read and apply ToolGrants", rg.Name)
@@ -477,10 +477,10 @@ func Compile(in CompileInput) (CompiledPolicy, error) {
 			if len(cond.Environments) > 0 {
 				envs := make([]string, 0, len(cond.Environments))
 				seen := map[string]struct{}{}
-				for _, rawEnv := range cond.Environments {
+				for i, rawEnv := range cond.Environments {
 					ev := strings.TrimSpace(rawEnv)
 					if ev == "" || !envRe.MatchString(ev) {
-						return CompiledPolicy{}, compileErr("read toolGrant %q contains invalid environment %q", rg.Name, rawEnv)
+						return CompiledPolicy{}, compileErr("read toolGrant %q conditions.environments[%d]=%q is invalid (must match ^[A-Za-z0-9._-]+$)", rg.Name, i, rawEnv)
 					}
 					if _, dup := seen[ev]; !dup {
 						seen[ev] = struct{}{}
@@ -567,10 +567,10 @@ func Compile(in CompileInput) (CompiledPolicy, error) {
 			if len(cond.Environments) > 0 {
 				envs := make([]string, 0, len(cond.Environments))
 				seen := map[string]struct{}{}
-				for _, rawEnv := range cond.Environments {
+				for i, rawEnv := range cond.Environments {
 					ev := strings.TrimSpace(rawEnv)
 					if ev == "" || !envRe.MatchString(ev) {
-						return CompiledPolicy{}, compileErr("toolGrant %q contains invalid environment %q", g.Name, rawEnv)
+						return CompiledPolicy{}, compileErr("toolGrant %q conditions.environments[%d]=%q is invalid (must match ^[A-Za-z0-9._-]+$)", g.Name, i, rawEnv)
 					}
 					if _, dup := seen[ev]; !dup {
 						seen[ev] = struct{}{}
@@ -594,7 +594,7 @@ func Compile(in CompileInput) (CompiledPolicy, error) {
 			if cond.RequireApproval != nil {
 				if !*cond.RequireApproval {
 					return CompiledPolicy{}, relaxationErr(
-						"toolGrant %q sets conditions.requireApproval=false, which attempts to relax the platform baseline", g.Name)
+						"toolGrant %q sets conditions.requireApproval=false, which attempts to relax the platform baseline; omit the field to inherit the baseline or set it to true to tighten", g.Name)
 				}
 				writeApplyForbid(
 					fmt.Sprintf("grant:%s:require-approval", g.Name),
@@ -683,7 +683,7 @@ func Compile(in CompileInput) (CompiledPolicy, error) {
 				}
 				writeApplyForbid(
 					fmt.Sprintf("grant:%s:allowed-paths", g.Name),
-					fmt.Sprintf("toolGrant %s restricts paths to allowlist", g.Name),
+					fmt.Sprintf("toolGrant %s restricts paths to allowlist [%s] (* matches across / recursively; exclude subtrees via forbidPaths)", g.Name, strings.Join(normAllowed, ", ")),
 					fmt.Sprintf("unless {\n    context.path != \"\" &&\n    (%s)\n}", strings.Join(exprs, " ||\n    ")),
 				)
 			}

@@ -267,7 +267,8 @@ func (Activities) Verify(ctx context.Context, in contract.Input, p contract.Prop
 	if log != "" {
 		count = len(strings.Split(log, "\n"))
 	}
-	if count != 1 {
+	// No-op duplicate apply creates no operation commit (see sre adapter).
+	if count != 1 && !(apply.Duplicate && count == 0) {
 		return contract.VerifyResult{
 			OK:     false,
 			Detail: fmt.Sprintf("operation revision count=%d, want 1", count),
@@ -276,8 +277,8 @@ func (Activities) Verify(ctx context.Context, in contract.Input, p contract.Prop
 	}
 	return contract.VerifyResult{
 		OK:     true,
-		Detail: fmt.Sprintf("re-read %s: CSV schema valid, content matches proposal, and 1 operation commit found", p.Target),
-		Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: "valid, commits=1", Threshold: threshold, Passed: true}},
+		Detail: fmt.Sprintf("re-read %s: CSV schema valid, content matches proposal, and %d operation commit(s) found (duplicate=%t)", p.Target, count, apply.Duplicate),
+		Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: fmt.Sprintf("valid, commits=%d", count), Threshold: threshold, Passed: true}},
 	}, nil
 }
 

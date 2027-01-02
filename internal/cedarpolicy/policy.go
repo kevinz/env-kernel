@@ -375,7 +375,13 @@ func (e *Evaluator) evalAllPaths(in Input, paths []string, secrets, approved, co
 			}
 			seen[mp.PolicyID] = struct{}{}
 			matched = append(matched, mp)
-			reasons = append(reasons, formatMatchedPolicy(mp))
+			reason := formatMatchedPolicy(mp)
+			if dec != cedar.Allow && p != "" {
+				// Name the first path that triggered this policy so multi-file
+				// denials are diagnosable without replaying every path.
+				reason += " [path=" + p + "]"
+			}
+			reasons = append(reasons, reason)
 		}
 	}
 	return allAllowed, matched, reasons, nil

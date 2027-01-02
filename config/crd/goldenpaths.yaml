@@ -127,6 +127,8 @@
                   },
                   "steps": {
                     "type": "array",
+                    "minItems": 2,
+                    "maxItems": 10,
                     "items": {
                       "type": "object",
                       "required": [
@@ -135,7 +137,9 @@
                       ],
                       "properties": {
                         "name": {
-                          "type": "string"
+                          "type": "string",
+                          "maxLength": 64,
+                          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
                         },
                         "type": {
                           "type": "string",
@@ -150,15 +154,18 @@
                           ]
                         },
                         "ref": {
-                          "type": "string"
+                          "type": "string",
+                          "maxLength": 64
                         }
                       }
                     }
                   },
                   "allowedInputs": {
                     "type": "array",
+                    "maxItems": 16,
                     "items": {
-                      "type": "string"
+                      "type": "string",
+                      "pattern": "^[a-z][a-zA-Z0-9_-]{0,63}$"
                     }
                   }
                 }

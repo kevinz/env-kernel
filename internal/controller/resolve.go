@@ -290,6 +290,9 @@ func (r *PathRunReconciler) resolveRefs(ctx context.Context, run *v1alpha1.PathR
 			if err != nil {
 				return nil, err
 			}
+			if err := validateToolAdapterCapabilities(adapter, parsed); err != nil {
+				return nil, err
+			}
 			resolved.Adapter = adapter
 			resolved.Tool = adapter.Spec.Tool
 		}

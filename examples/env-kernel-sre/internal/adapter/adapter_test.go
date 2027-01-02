@@ -149,3 +149,39 @@ func TestApplyAndVerifyRejectOutOfRootAndGitTargets(t *testing.T) {
 		}
 	}
 }
+
+// S-06: when the target already holds the proposal content, Apply is a no-op
+// duplicate with no operation commit; Verify must accept that outcome.
+func TestVerifyAcceptsNoOpDuplicateApply(t *testing.T) {
+	repo := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	run("init", "-b", "main")
+	if err := os.MkdirAll(filepath.Join(repo, "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "config/payment.yaml"), []byte("timeout_ms: 3000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "-A")
+	run("-c", "user.name=demo", "-c", "user.email=demo@envkernel.io", "commit", "-m", "already rolled back")
+
+	in := contract.Input{PathRunID: "test-noop", ToolConfig: map[string]string{"targetDir": repo}}
+	p := contract.Proposal{Complete: true, Files: []string{"config/payment.yaml"}, Target: "config/payment.yaml", Content: "timeout_ms: 3000\n", Digest: "sha256:test"}
+	act := Activities{}
+	apply, err := act.Apply(context.Background(), in, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !apply.Duplicate {
+		t.Fatalf("expected no-op duplicate apply, got %+v", apply)
+	}
+	res, err := act.Verify(context.Background(), in, p, apply)
+	if err != nil || !res.OK {
+		t.Fatalf("verify must accept no-op duplicate: res=%+v err=%v", res, err)
+	}
+}

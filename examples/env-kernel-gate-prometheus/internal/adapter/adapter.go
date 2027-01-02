@@ -396,7 +396,8 @@ func (a Activities) Verify(ctx context.Context, in contract.Input, p contract.Pr
 	if logOut != "" {
 		count = len(strings.Split(logOut, "\n"))
 	}
-	if count != 1 {
+	// No-op duplicate apply creates no operation commit (see sre adapter).
+	if count != 1 && !(apply.Duplicate && count == 0) {
 		return contract.VerifyResult{
 			OK:     false,
 			Detail: fmt.Sprintf("operation revision count=%d, want 1", count),
@@ -406,7 +407,7 @@ func (a Activities) Verify(ctx context.Context, in contract.Input, p contract.Pr
 	fileCheck := contract.VerifyCheck{
 		Name:       fileCheckName,
 		Expression: p.Target,
-		Observed:   "matched, commits=1",
+		Observed:   fmt.Sprintf("matched, commits=%d", count),
 		Threshold:  fileThreshold,
 		Passed:     true,
 	}

@@ -195,13 +195,18 @@ type Output struct {
 	ReadResults        []ReadEvidenceRecord   `json:"readResults,omitempty"`
 	Revision           string
 	Duplicate          bool
-	CredentialRef      *CredentialRef       `json:"credentialRef,omitempty"`
-	SystemPromptDigest string               `json:"systemPromptDigest,omitempty"`
-	UserPromptDigest   string               `json:"userPromptDigest,omitempty"`
-	CancelStep         string               `json:"cancelStep,omitempty"`
-	EmergencyStop      *EmergencyStopRecord `json:"emergencyStop,omitempty"`
-	Evidence           string
-	Digest             string
+	CredentialRef      *CredentialRef `json:"credentialRef,omitempty"`
+	SystemPromptDigest string         `json:"systemPromptDigest,omitempty"`
+	UserPromptDigest   string         `json:"userPromptDigest,omitempty"`
+	CancelStep         string         `json:"cancelStep,omitempty"`
+	// TerminalStep/TerminalReason carry the workflow's terminal step and
+	// human-readable reason so the controller can project them onto
+	// PathRun.status instead of flattening every failure to GateDenied/Failed.
+	TerminalStep   string               `json:"terminalStep,omitempty"`
+	TerminalReason string               `json:"terminalReason,omitempty"`
+	EmergencyStop  *EmergencyStopRecord `json:"emergencyStop,omitempty"`
+	Evidence       string
+	Digest         string
 }
 
 // Approval is the human approval signal forwarded from an Approval resource.

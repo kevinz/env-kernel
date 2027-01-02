@@ -724,20 +724,43 @@ func (r *PathRunReconciler) projectTerminalState(ctx context.Context, run *v1alp
 			Reason:  step,
 			Message: msg,
 		})
-	case "Denied":
+	case "Denied", "Failed":
+		// Project the workflow's real terminal step/reason; only a Gate-step
+		// denial keeps the historical GateDenied label demo scripts assert.
 		run.Status.Phase = v1alpha1.PathRunFailed
-		step := "GateDenied"
-		if out.CancelStep != "" {
+		step := out.TerminalStep
+		if step == "" {
 			step = out.CancelStep
-		} else if run.Spec.Suspended {
+		}
+		if step == "" || (out.Phase == "Denied" && step == "Gate") {
+			if out.Phase == "Denied" {
+				step = "GateDenied"
+			} else if step == "" {
+				step = "Failed"
+			}
+		}
+		run.Status.CurrentStep = step
+		msg := out.TerminalReason
+		if msg == "" {
+			msg = fmt.Sprintf("workflow completed with %s at %s", out.Phase, step)
+		}
+		if len(msg) > 512 {
+			msg = msg[:512]
+		}
+		setCondition(run, v1alpha1.Condition{
+			Type:    "Ready",
+			Status:  "False",
+			Reason:  step,
+			Message: msg,
+		})
+		if run.Spec.Suspended {
 			setCondition(run, v1alpha1.Condition{
 				Type:    "EmergencyStopLate",
 				Status:  "True",
 				Reason:  "WorkflowAlreadyCompleted",
-				Message: "workflow completed with Denied before emergency stop took effect",
+				Message: fmt.Sprintf("workflow completed with %s before emergency stop took effect", out.Phase),
 			})
 		}
-		run.Status.CurrentStep = step
 	default:
 		run.Status.Phase = v1alpha1.PathRunFailed
 		run.Status.CurrentStep = "Failed"

@@ -336,6 +336,24 @@ func (Activities) WriteEvidence(ctx context.Context, in contract.Input, out cont
 	if out.CancelStep != "" {
 		doc["cancelStep"] = out.CancelStep
 	}
+	if out.TerminalStep != "" {
+		doc["terminalStep"] = out.TerminalStep
+	}
+	if out.TerminalReason != "" {
+		doc["terminalReason"] = out.TerminalReason
+	}
+	if len(in.Steps) > 0 {
+		// Seal the resolved execution plan (summary projection only;
+		// ToolConfig may carry platform-internal paths and stays out).
+		steps := make([]map[string]string, 0, len(in.Steps))
+		for _, st := range in.Steps {
+			steps = append(steps, map[string]string{
+				"name": st.Name, "type": st.Type, "ref": st.Ref,
+				"toolAdapter": st.ToolAdapter, "toolGrant": st.ToolGrant,
+			})
+		}
+		doc["steps"] = steps
+	}
 	if out.EmergencyStop != nil {
 		doc["emergencyStop"] = out.EmergencyStop
 	}

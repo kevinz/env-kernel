@@ -281,7 +281,9 @@ func (Activities) Verify(ctx context.Context, in contract.Input, p contract.Prop
 	if log != "" {
 		count = len(strings.Split(log, "\n"))
 	}
-	if count != 1 {
+	// A no-op duplicate apply (target already at proposal content) creates no
+	// operation commit; content match + Duplicate is a valid verify outcome.
+	if count != 1 && !(apply.Duplicate && count == 0) {
 		return contract.VerifyResult{
 			OK:     false,
 			Detail: fmt.Sprintf("operation revision count=%d, want 1", count),
@@ -290,8 +292,8 @@ func (Activities) Verify(ctx context.Context, in contract.Input, p contract.Prop
 	}
 	return contract.VerifyResult{
 		OK:     true,
-		Detail: fmt.Sprintf("re-read %s: content matches proposal and 1 operation commit found", p.Target),
-		Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: "matched, commits=1", Threshold: threshold, Passed: true}},
+		Detail: fmt.Sprintf("re-read %s: content matches proposal and %d operation commit(s) found (duplicate=%t)", p.Target, count, apply.Duplicate),
+		Checks: []contract.VerifyCheck{{Name: checkName, Expression: p.Target, Observed: fmt.Sprintf("matched, commits=%d", count), Threshold: threshold, Passed: true}},
 	}, nil
 }
 

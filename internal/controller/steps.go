@@ -16,9 +16,11 @@ type resolvedReadStep struct {
 }
 
 type parsedSteps struct {
-	ReadSteps   []v1alpha1.GoldenPathStep
-	ToolStep    *v1alpha1.GoldenPathStep
-	HasApproval bool
+	ReadSteps     []v1alpha1.GoldenPathStep
+	ToolStep      *v1alpha1.GoldenPathStep
+	HasApproval   bool
+	HasVerify     bool
+	HasCompensate bool
 }
 
 func stepErr(reason, format string, args ...any) error {
@@ -51,6 +53,10 @@ func validateGoldenPathSteps(pathName string, steps []v1alpha1.GoldenPathStep) (
 			out.ToolStep = &cp
 		case v1alpha1.StepApproval:
 			out.HasApproval = true
+		case v1alpha1.StepVerify:
+			out.HasVerify = true
+		case v1alpha1.StepCompensate:
+			out.HasCompensate = true
 		}
 	}
 	return out, nil
@@ -88,6 +94,21 @@ func validateReadToolAdapter(a *v1alpha1.ToolAdapter) error {
 	if a.Spec.Credential != nil && a.Spec.Credential.Required {
 		return &refLookupError{step: "ToolAdapterLookup", reason: "ReadToolCredentialUnsupported",
 			err: fmt.Errorf("toolAdapter %q requires credentials, unsupported for ReadTool", a.Name)}
+	}
+	return nil
+}
+
+// validateToolAdapterCapabilities fails closed before workflow start when the
+// GoldenPath declares Verify/Compensate steps the ToolAdapter does not
+// support, so a decorative Compensate step can never masquerade as rollback.
+func validateToolAdapterCapabilities(a *v1alpha1.ToolAdapter, parsed parsedSteps) error {
+	if parsed.HasVerify && !a.Spec.Verify.Supported {
+		return &refLookupError{step: "ToolAdapterLookup", reason: "VerifyCapabilityUnsupported",
+			err: fmt.Errorf("toolAdapter %q does not declare spec.verify.supported=true but GoldenPath declares a Verify step", a.Name)}
+	}
+	if parsed.HasCompensate && !a.Spec.Compensate.Supported {
+		return &refLookupError{step: "ToolAdapterLookup", reason: "CompensateCapabilityUnsupported",
+			err: fmt.Errorf("toolAdapter %q does not declare spec.compensate.supported=true but GoldenPath declares a Compensate step; remove the step or register a compensating adapter", a.Name)}
 	}
 	return nil
 }

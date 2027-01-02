@@ -272,7 +272,8 @@ func TestResolveRefsFailsExplicitlyOnMissingRefs(t *testing.T) {
 	}
 	adapter := &v1alpha1.ToolAdapter{
 		ObjectMeta: metav1.ObjectMeta{Name: "dataset-correction", Namespace: "analytics-prod"},
-		Spec:       v1alpha1.ToolAdapterSpec{Tool: "dataset-correction", TaskQueue: "env-kernel-tools-dataset"},
+		Spec: v1alpha1.ToolAdapterSpec{Tool: "dataset-correction", TaskQueue: "env-kernel-tools-dataset",
+			Verify: v1alpha1.CapabilityDeclaration{Supported: true, Activity: "Verify"}},
 	}
 	if err := c.Create(context.Background(), adapter); err != nil {
 		t.Fatal(err)
@@ -382,7 +383,8 @@ func TestMockDriverReconcilesApprovalFlowViaCedar(t *testing.T) {
 	}
 	adapter := &v1alpha1.ToolAdapter{
 		ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback", Namespace: "analytics-prod"},
-		Spec:       v1alpha1.ToolAdapterSpec{Tool: "git-config-rollback", TaskQueue: "env-kernel-tools-sre"},
+		Spec: v1alpha1.ToolAdapterSpec{Tool: "git-config-rollback", TaskQueue: "env-kernel-tools-sre",
+			Verify: v1alpha1.CapabilityDeclaration{Supported: true, Activity: "Verify"}},
 	}
 	grant := &v1alpha1.ToolGrant{
 		ObjectMeta: metav1.ObjectMeta{Name: "git-config-rollback-payment-config", Namespace: "analytics-prod"},
