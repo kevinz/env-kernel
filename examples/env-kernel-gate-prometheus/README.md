@@ -50,7 +50,7 @@ up; `prom/prometheus:v2.54.1` is pulled into local Docker if missing):
    approval, `Apply` commits the rollback, `Verify` polls Prometheus until the
    10s average drops to `<= 0.05`, and sealed evidence records the full PromQL,
    observed value, threshold, and `passed=true`.
-2. **Act B (metric stuck -> `Failed/Failed` + compensated)**: writes `0.20` to
+2. **Act B (metric stuck -> `Failed/Compensate` + compensated)**: writes `0.20` to
    the override file, resets the repo to bad config, and runs a `PathRun`
    (again with `inputs` override attempts). After approval, `Apply` commits the
    rollback, `Verify` polls until timeout and returns `(VerifyResult{OK:false},
